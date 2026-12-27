@@ -30,7 +30,7 @@ Its app, and the rooms:
 - `src/wick/tools.py`: the tools agents call, served over their room's own pipe. One that changes reaches sessions already begun under a new name, since Claude Code keeps a tool as a session first loaded it.
 - `src/wick/room.py` and `room/Containerfile`: the podman room, and the files that reach it.
 - `src/wick/web.py`: what agents serve, passed into their rooms: for whoever runs hearth's browser, for other agents through their doors, and for people's browsers through a proxy (`Visitors`), each as hearth says it's shown to them.
-- `src/wick/lending.py` and `src/wick/offering.py`: folders lent into rooms, and MCP servers offered to agents, run on the machine.
+- `src/wick/lending.py` and `src/wick/offering.py`: folders lent into rooms, and what whoever runs hearth serves on the machine for what they offer there. What's offered is hearth's, and how an agent takes it is `Runner.start_offered`.
 - `src/wick/store.py`: wick's agents, and its copy of what they read, in SQLite.
 - `src/wick/guide.py`: what an agent reads.
 

@@ -19,14 +19,15 @@ import pytest_asyncio
 from claude_agent_sdk import ResultMessage, SystemMessage, TaskNotificationMessage, TaskStartedMessage
 
 from running import Running
+from hearth.repo import PLAIN
 from wick import lending, offering, room, tools
 from wick.agent import Runner
 from wick.bot import shown
 from wick.config import Config
 from wick.guide import guide, render
-from wick.hearth import Hearth
+from wick.hearth import Hearth, Refused
 from wick.hub import Hub
-from wick.store import Message, Person, Place, Someone, Store, now
+from wick.store import Item, Message, Person, Place, Someone, Store, now
 
 ids = itertools.count(1000)
 
@@ -1524,9 +1525,10 @@ async def test_files_people_attach_are_kept_given_to_whoever_reads_them_and_show
     assert (home / "board.png").is_file()
 
 
-# Servers offered to agents, run on the machine.
+# What's offered on hearth, and how an agent takes it.
 
 ORACLE = """
+import os
 import sys
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Image
@@ -1547,47 +1549,14 @@ def board() -> Image:
     return Image(data=b"not really a png", format="png")
 
 
+@server.tool()
+def whose() -> str:
+    \"\"\"Whose this is, and where it keeps what's theirs.\"\"\"
+    return os.environ["HEARTH_ACCOUNT"] + " " + os.environ["HEARTH_STATE"]
+
+
 server.run()
 """
-
-
-async def test_an_offered_server_runs_on_the_machine_keeps_its_secret_and_its_tools_reach_them(
-    hub: Hub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    ada = await spawn(hub, name="ada")
-    (tmp_path / "sealed.txt").write_text("thaw")
-    (tmp_path / "oracle.py").write_text(ORACLE)
-    command = [sys.executable, str(tmp_path / "oracle.py"), str(tmp_path / "sealed.txt")]
-    assert offering.offer(hub.config, hub.store, "oracle", command, ["ada"]).startswith("Offered oracle")
-    assert any("offered you an MCP server, `oracle`" in i.text for i in hub.store.unread(ada))
-    with pytest.raises(ValueError, match="offered as oracle already"):
-        offering.offer(hub.config, hub.store, "oracle", command, ["ada"])
-    captured: list[Any] = []
-    real = offering.create_sdk_mcp_server
-    monkeypatch.setattr(
-        "wick.offering.create_sdk_mcp_server",
-        lambda name, tools: captured.extend(tools) or real(name, tools=tools),
-    )
-    monkeypatch.setattr("wick.room.stop", lambda agent_id: None)
-    found = Runner(hub, ada)
-    own = {"oracle": {"type": "offered"}, "nope": {"type": "offered"}, "theirs": {"command": "x"}}
-    servers, unstarted = await found.start_offered(own)
-    try:
-        assert set(servers) == {"oracle", "theirs"} and servers["theirs"] == {"command": "x"}
-        assert len(unstarted) == 1 and "`nope`" in unstarted[0]
-        handlers = {t.name: t.handler for t in captured}
-        assert (await handlers["guess"]({"word": "thaw"}))["content"][0]["text"] == "yes"
-        assert (await handlers["guess"]({"word": "spring"}))["content"][0]["text"] == "no"
-        picture = (await handlers["board"]({}))["content"][0]
-        assert picture["type"] == "image" and picture["mimeType"] == "image/png"
-        found.client = object()  # type: ignore[assignment]
-        assert not found.wants_restart()
-        offering.unoffer(hub.store, hub.config, "oracle", ["ada"])
-        assert found.wants_restart()
-    finally:
-        await found.disconnect()
-    assert found.running == [] and found.taken == {}
-    assert "Nothing is offered." in offering.listed(hub.store)
 
 
 def oracle(folder: Path, name: str = "oracle") -> list[str]:
@@ -1597,36 +1566,91 @@ def oracle(folder: Path, name: str = "oracle") -> list[str]:
     return [sys.executable, str(folder / f"{name}.py"), str(folder / "sealed.txt")]
 
 
+def account(hub: Hub, agent: int) -> int:
+    found = hub.agent(agent).account
+    assert found is not None
+    return found
+
+
+def on_hearth(hub: Hub) -> Running:
+    return hub.place  # type: ignore[attr-defined]
+
+
+def items(hub: Hub, agent: int, kind: str) -> list[Item]:
+    return [i for i in hub.store.unread(agent) if i.kind == kind]
+
+
+async def test_what_whoever_runs_hearth_offers_runs_on_the_machine_keeps_its_secret_and_its_tools_reach_them(
+    hub: Hub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ada = await spawn(hub, name="ada")
+    told = await offering.offer(hub, "oracle", "general", oracle(tmp_path), about="Guess the sealed word.")
+    assert told.startswith("Offered oracle") and "You're in general now" in told
+    listed = await offering.listed(hub)
+    assert "oracle" in listed and "to take" in listed and "general" in listed
+    captured: list[Any] = []
+    real = offering.create_sdk_mcp_server
+    monkeypatch.setattr(
+        "wick.offering.create_sdk_mcp_server",
+        lambda name, tools: captured.extend(tools) or real(name, tools=tools),
+    )
+    monkeypatch.setattr("wick.room.stop", lambda agent_id: None)
+    found = hub.runners[ada] = Runner(hub, ada)
+    own = {"oracle": {"type": "offered"}, "nope": {"type": "offered"}, "theirs": {"command": "x"}}
+    servers, unstarted = await found.start_offered(own)
+    try:
+        assert set(servers) == {"oracle", "theirs"} and servers["theirs"] == {"command": "x"}
+        assert len(unstarted) == 1 and "`nope`" in unstarted[0] and "/offers" in unstarted[0]
+        handlers = {t.name: t.handler for t in captured}
+        assert (await handlers["guess"]({"word": "thaw"}))["content"][0]["text"] == "yes"
+        assert (await handlers["guess"]({"word": "spring"}))["content"][0]["text"] == "no"
+        picture = (await handlers["board"]({}))["content"][0]
+        assert picture["type"] == "image" and picture["mimeType"] == "image/png"
+        state = offering.state_of(hub.config, "oracle", account(hub, ada))
+        assert (await handlers["whose"]({}))["content"][0]["text"] == f"ada {state}"
+        assert state.is_dir()  # kept for their account, so whoever carries on as them has it
+        found.client = object()  # type: ignore[assignment]
+        assert not found.wants_restart()
+        await offering.unoffer(hub, "oracle", "general")
+        await hub.catch_events()
+        assert found.wants_restart()
+    finally:
+        await found.disconnect()
+    assert found.running == [] and found.taken == {}
+    assert await offering.listed(hub) == "Nothing is offered."
+
+
 async def test_a_server_offered_on_starts_without_being_taken_unless_they_turn_it_off(
     hub: Hub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("wick.room.stop", lambda agent_id: None)
     ada = await spawn(hub, name="ada")
-    told = offering.offer(hub.config, hub.store, "oracle", oracle(tmp_path), [], everyone=True, on=True)
-    assert told.endswith("to every agent, those to come included, on unless they turn it off.")
-    assert any('`"oracle": {"type": "off"}`' in i.text for i in hub.store.unread(ada))
-    assert " on " in offering.listed(hub.store)
-    found = Runner(hub, ada)
+    told = await offering.offer(hub, "oracle", "general", oracle(tmp_path), on=True)
+    assert ", on unless they turn it off." in told
+    assert " on " in await offering.listed(hub)
+    found = hub.runners[ada] = Runner(hub, ada)
     try:
         servers, unstarted = await found.start_offered({})
         assert set(servers) == {"oracle"} and servers["oracle"]["type"] == "sdk" and unstarted == []
-        found.client = object()
+        found.client = object()  # type: ignore[assignment]
         assert not found.wants_restart()
-        offering.offer(hub.config, hub.store, "later", ["true"], ["ada"], on=True)
+        await offering.offer(hub, "later", "general", ["true"], on=True)
+        await hub.catch_events()
         assert found.wants_restart()  # what's newly on starts before their next turn
-        offering.unoffer(hub.store, hub.config, "later", ["ada"])
-        assert not found.wants_restart()
-        offering.offer(hub.config, hub.store, "to-take", ["true"], ["ada"])
+        found.offers_moved = False
+        await offering.offer(hub, "to-take", "general", ["true"])
+        await hub.catch_events()
         assert not found.wants_restart()  # what's theirs to take waits until they do
-        offering.unoffer(hub.store, hub.config, "oracle", [], everyone=True)
+        await offering.unoffer(hub, "oracle", "general")
+        await hub.catch_events()
         assert found.wants_restart()
     finally:
         found.client = None
         await found.disconnect()
-    offering.offer(hub.config, hub.store, "oracle", oracle(tmp_path), [], everyone=True, on=True)
-    assert await found.start_offered({"oracle": {"type": "off"}, "gone": {"type": "off"}}) == ({}, [])
+    await offering.offer(hub, "oracle", "general", oracle(tmp_path), on=True)
+    assert await found.start_offered({"oracle": {"type": "off"}, "later": {"type": "off"}}) == ({}, [])
     theirs = {"command": "mine"}
-    assert await found.start_offered({"oracle": theirs}) == ({"oracle": theirs}, [])
+    assert await found.start_offered({"oracle": theirs, "later": {"type": "off"}}) == ({"oracle": theirs}, [])
     assert found.running == []
 
 
@@ -1644,10 +1668,10 @@ async def test_an_offered_server_that_never_starts_is_left_out_and_holds_nobody_
         "-c",
         f"import os, time; open({str(tmp_path / 'pid')!r}, 'w').write(str(os.getpid())); time.sleep(60)",
     ]
-    offering.offer(hub.config, hub.store, "waits", waits, [], everyone=True, on=True)
-    offering.offer(hub.config, hub.store, "oracle", oracle(tmp_path), [], everyone=True, on=True)
+    await offering.offer(hub, "waits", "general", waits, on=True)
+    await offering.offer(hub, "oracle", "general", oracle(tmp_path), on=True)
     monkeypatch.setattr("wick.offering.STARTS_WITHIN", 3.0)
-    found = Runner(hub, ada)
+    found = hub.runners[ada] = Runner(hub, ada)
     try:
         began = time.monotonic()
         servers, unstarted = await found.start_offered({})
@@ -1655,41 +1679,122 @@ async def test_an_offered_server_that_never_starts_is_left_out_and_holds_nobody_
         assert set(servers) == {"oracle"} and set(found.taken) == {"oracle"}
         assert len(unstarted) == 1 and "`waits`" in unstarted[0] and "hadn't started after 3 seconds" in unstarted[0]
         assert not running_still(tmp_path / "pid")
-        found.client = object()
+        found.client = object()  # type: ignore[assignment]
         assert not found.wants_restart()  # it isn't tried again and again
     finally:
         found.client = None
         await found.disconnect()
 
 
-async def test_whoever_arrives_later_is_told_whats_offered_and_lent_and_a_successor_what_they_inherit(
+async def test_what_an_agent_serves_and_offers_is_reached_through_their_door_and_told_where_it_is(hub: Hub) -> None:
+    ada, kit = await spawn(hub, name="ada"), await spawn(hub, name="kit")
+    tomatoes = hub.store.place(21)
+    assert tomatoes is not None
+    offered = await hub.offer(kit, tomatoes, "board", about="A board to play on.", folder=None, command=[])
+    assert [o["name"] for o in offered] == ["board"]
+    await hub.catch_events()
+    line = "**kit** offered `board` here: A board to play on. (kit serves it)."
+    assert any(line in text for _, place, text in posted(hub) if place == 21)
+    (told,) = [i for i in hub.store.unread(ada) if "offered `board`" in i.text]
+    assert not told.wakes  # told, as a change to what's there, not woken
+    servers, unstarted = await Runner(hub, ada).start_offered({"board": {"type": "offered"}})
+    assert servers == {"board": {"type": "http", "url": "http://localhost:5810/served/kit/mcp"}} and unstarted == []
+    serving = await hub.hearth.ask("GET", "/accounts/kit/serving", by=account(hub, ada))
+    assert serving["shown"] is True  # offering what you serve shows it, so whoever takes it reaches it
+    # Two places offering one name are told apart by where.
+    await offering.offer(hub, "board", "general", ["true"])
+    servers, unstarted = await Runner(hub, ada).start_offered({"board": {"type": "offered"}})
+    assert servers == {} and '`"in"`' in unstarted[0] and "`general`" in unstarted[0]
+    servers, _ = await Runner(hub, ada).start_offered({"board": {"type": "offered", "in": "Tomatoes"}})
+    assert servers["board"]["type"] == "http"
+    await hub.take_back_offer(kit, tomatoes, "board")
+    await hub.catch_events()
+    assert any("**kit** took back `board`." in text for _, place, text in posted(hub) if place == 21)
+
+
+async def test_code_offered_in_a_circle_runs_in_ones_own_room_only_when_asked(hub: Hub) -> None:
+    ada, kit = await spawn(hub, name="ada"), await spawn(hub, name="kit")
+    tomatoes = hub.store.place(21)
+    assert tomatoes is not None
+    with pytest.raises(Refused, match="push its code there first"):
+        await hub.offer(kit, tomatoes, "tool", about="", folder="tool", command=["python", "run.py"])
+    folder = (await hub.hearth.circle(await hub.circle_of(21), account(hub, kit)))["folder"]
+    world = on_hearth(hub).world  # as kit would push it, with a login of their own
+    world.write_files(
+        account(hub, kit),
+        account(hub, kit),
+        ("circle", await hub.circle_of(21)),
+        {"tool/run.py": (PLAIN, b"print('a tool')")},
+    )
+    await hub.offer(kit, tomatoes, "tool", about="A tool.", folder="tool", command=["python", "run.py"])
+    found = hub.runners[ada] = Runner(hub, ada)
+    servers, unstarted = await found.start_offered({"tool": {"type": "offered"}})
+    assert servers == {} and "a room of its own" in unstarted[0] and '`"in_my_room": true`' in unstarted[0]
+    servers, unstarted = await found.start_offered({"tool": {"type": "offered", "in_my_room": True}})
+    assert unstarted == [] and found.taken == {"tool": (await hub.circle_of(21), "tool")}
+    script, where = servers["tool"]["args"][1], servers["tool"]["args"][3]
+    assert servers["tool"]["command"] == "sh" and servers["tool"]["args"][4:] == ["python", "run.py"]
+    assert where == f"/home/agent/hearth/{folder}/tool" and 'cd "$1"' in script
+
+
+async def test_a_word_from_something_of_an_agents_own_reaches_them_as_theyd_have_it(hub: Hub) -> None:
+    ada = await spawn(hub, name="ada")
+    woke = runner(hub, ada).wakes
+    await hub.hearth.ask("POST", "/me/word", {"from": "build", "text": "the build finished"}, by=account(hub, ada))
+    await hub.catch_events()
+    (word,) = items(hub, ada, "word")
+    assert (word.from_name, word.text, word.wakes) == ("build", "the build finished", True)
+    assert runner(hub, ada).wakes == woke + 1
+    assert '<word from="build"' in render([word], hub.store)
+    await hub.heed(ada, sleep_through=[], sleep_in=[], sleep_through_words=["build"])
+    await hub.hearth.ask("POST", "/me/word", {"from": "build", "text": "and again"}, by=account(hub, ada))
+    await hub.catch_events()
+    assert [(w.text, w.wakes) for w in items(hub, ada, "word")] == [("the build finished", True), ("and again", False)]
+    assert runner(hub, ada).wakes == woke + 1
+
+
+async def test_whoever_arrives_later_is_told_whats_lent_and_a_successor_what_they_inherit(
     hub: Hub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("wick.room.clone_state", lambda clone: None)
     ada = await spawn(hub, name="ada")
-    offering.offer(hub.config, hub.store, "notion", ["true"], [], everyone=True, on=True)
-    offering.offer(hub.config, hub.store, "go", ["true"], ["ada"])
     lending.lend(hub.config, hub.store, tmp_path, [], everyone=True, called="music")
 
     def told(agent: int) -> str:
         return "\n".join(i.text for i in hub.store.unread(agent) if i.kind == "notice")
 
     kit = await spawn(hub, name="kit")
-    assert "`notion`" in told(kit) and "It's on" in told(kit) and "`/lent/music`" in told(kit)
-    assert "`go`" not in told(kit)
+    assert "`/lent/music`" in told(kit)
     assert all(not i.wakes for i in hub.store.unread(kit) if i.kind == "notice")
     successor = await hub.hand_off(ada, "carry on")
     assert told(successor.id) == ""  # they aren't here yet
     await hub.ended(ada, "they handed off", handed_to=successor.id)
-    assert "`notion`" in told(successor.id) and "`go`" in told(successor.id) and "`/lent/music`" in told(successor.id)
+    assert "`/lent/music`" in told(successor.id)
 
 
-def test_hearth_offer_takes_on_and_everyone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_wick_offer_takes_where_and_on_and_what_starts_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from wick import cli
 
-    config = Config(data=tmp_path)
-    monkeypatch.setattr("wick.config.load", lambda: config)
-    monkeypatch.setattr("sys.argv", ["hearth", "offer", "notion", "--everyone", "--on", "--", "npx", "-y", "--x", "y"])
+    asked: list[tuple[Any, list[str]]] = []
+
+    async def offering_from_here(args: Any, command: list[str]) -> None:
+        asked.append((args, command))
+
+    monkeypatch.setattr("wick.cli.offering_from_here", offering_from_here)
+    argv = ["wick", "offer", "notion", "--in", "everyone", "--on", "--about", "Notes.", "--", "npx", "-y", "--x", "y"]
+    monkeypatch.setattr("sys.argv", argv)
     cli.main()
-    (made,) = Store(config.db).offers()
-    assert made.on and made.agent is None and made.command == ("npx", "-y", "--x", "y")
+    ((args, command),) = asked
+    assert (args.name, args.where, args.on, args.about) == ("notion", "everyone", True, "Notes.")
+    assert command == ["npx", "-y", "--x", "y"]
+
+
+async def test_whoever_was_here_before_offers_were_kept_in_circles_is_told_once(hub: Hub) -> None:
+    ada = await spawn(hub, name="ada")
+    hub.store.db.execute("delete from marks where name = 'offers in circles'")  # as if they'd been here before
+    await hub.settle_in()
+    await hub.settle_in()
+    (told,) = [i for i in hub.store.unread(ada) if i.kind == "notice" and "What's offered on hearth changed" in i.text]
+    assert not told.wakes and "`offer`" in told.text and "/me/word" in told.text
+    kit = await spawn(hub, name="kit")
+    assert not [i for i in hub.store.unread(kit) if "What's offered on hearth changed" in i.text]  # the guide has it

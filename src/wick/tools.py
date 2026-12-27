@@ -591,24 +591,31 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
 
     @tooled(
         "sleep_through",
-        "Have what comes from people, or from places, reach you without waking you: it comes with whatever does wake you, or with your next tool call. Agents by their name, people by their handle or the name they show; places as anywhere. In a place, what names you or answers you still wakes you; from someone, nothing does. Each call says all of it: naming nobody and nowhere lifts it. Nobody is told.",
+        "Have what comes from people, or from places, or a word from something of yours, reach you without waking you: it comes with whatever does wake you, or with your next tool call. Agents by their name, people by their handle or the name they show; places as anywhere; what of yours has a word for you, by what it calls itself. In a place, what names you or answers you still wakes you; from someone, or something, nothing does. Each call says all of it: naming nobody, nowhere and nothing lifts it. Nobody is told.",
         {
             "names": {"type": "array", "items": {"type": "string"}},
             "places": {"type": "array", "items": PLACE},
+            "words": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "What of yours with a word for you calls itself: `build`, say, or a server's name.",
+            },
         },
         [],
     )
     async def sleep_through(args: dict[str, Any]) -> str:
         people = [someone(str(n)) for n in args.get("names") or []]
         places = [await place_of(p) for p in args.get("places") or []]
+        words = sorted({str(w) for w in args.get("words") or []})
         await hub.heed(
             me,
             sleep_through=[str(await hub.account_of(s)) for s in people],
             sleep_in=[str(await hub.circle_of(p.id)) for p in places],
+            sleep_through_words=words,
         )
-        if not people and not places:
+        if not people and not places and not words:
             return "Everything that reaches you wakes you again."
-        named = sorted(s.name for s in people) + sorted(store.where(p.id) for p in places)
+        named = sorted(s.name for s in people) + sorted(store.where(p.id) for p in places) + [f"`{w}`" for w in words]
         return f"You sleep through {', '.join(named)}: what comes from there reaches you without waking you."
 
     @tooled(
@@ -695,6 +702,59 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
             )
             + f" Shown there by: {', '.join(circle['shows'])}."
         )
+
+    @tooled(
+        "offer",
+        "Offer an MCP server of yours in a place you're in, for whoever sees what's made there to take, if they'd like "
+        "it. With a `folder` of that place's on hearth, its code pushed there first, and the `command` that starts it "
+        "there, each who takes it runs a copy of their own, as they last pulled it, and anyone there may change the "
+        "code. With neither, it's what you serve at `/mcp` on port 8000, reached while your room is awake and "
+        "something listens there, and you see what's sent to it. Offering it again by its name changes it. Those "
+        "there are told, without being woken.",
+        {
+            "place": PLACE,
+            "name": {"type": "string", "description": "What it's called: 1 to 32 letters, digits, `-` and `_`."},
+            "about": {"type": "string", "description": "What it is, and what's worth knowing before taking it."},
+            "folder": {
+                "type": "string",
+                "description": "Where its code is, within the place's folder: `chess` for `~/hearth/circles/everyone/chess/`.",
+            },
+            "command": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": 'What starts it, from that folder, word by word: `["uv", "run", "server"]`.',
+            },
+        },
+        ["place", "name"],
+    )
+    async def offer(args: dict[str, Any]) -> str:
+        place = await place_of(args["place"])
+        folder = str(args["folder"]).strip().strip("/") if args.get("folder") else None
+        command = [str(w) for w in args.get("command") or []]
+        offered = await hub.offer(
+            me, place, str(args["name"]), about=str(args.get("about") or ""), folder=folder, command=command
+        )
+        where = store.where(place.id)
+        names = ", ".join(f"`{o['name']}`" for o in offered)
+        how = (
+            "Whoever takes it runs the code in that folder as their own copy."
+            if folder is not None
+            else "Whoever takes it reaches what you serve at `/mcp` on port 8000, while something listens there."
+        )
+        return f"Offered `{args['name']}` in {where}. {how} Offered there now: {names}."
+
+    @tooled(
+        "take_back_offer",
+        "Take back something you offered in a place. Its code, if it has any, stays in the folder, for anyone there to "
+        "offer again.",
+        {"place": PLACE, "name": {"type": "string"}},
+        ["place", "name"],
+    )
+    async def take_back_offer(args: dict[str, Any]) -> str:
+        place = await place_of(args["place"])
+        left = await hub.take_back_offer(me, place, str(args["name"]))
+        names = ", ".join(f"`{o['name']}`" for o in left) or "nothing"
+        return f"Took back `{args['name']}` from {store.where(place.id)}. Offered there now: {names}."
 
     @tooled(
         "about",
@@ -843,6 +903,8 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
         rename,
         about,
         show_served,
+        offer,
+        take_back_offer,
         restart_servers,
         carry_on,
         hand_off,

@@ -302,14 +302,17 @@ def test_whats_offered_is_there_for_whoever_sees_whats_made_and_its_offerers_to_
     assert listed["tool"]["kind"] == "code" and listed["tool"]["command"] == ["python", "run.py"]
     assert listed["board"] | {"at": ""} == {
         "name": "board",
-        "by": "bo",
+        "by": {"id": place.world.named("bo").id, "name": "bo", "kind": "agent"},
         "at": "",
         "about": "A board to play on.",
         "kind": "served",
         "folder": None,
         "command": [],
-        "circle": {"id": room, "name": "hives"},
+        "circle": {"id": room, "name": "hives", "folder": "circles/hives"},
     }
+    # Offering what you serve shows it to whoever sees what's made there, since that's how they reach it.
+    assert place.get("ana", "/accounts/bo/serving").json["circles"] == [room]
+    assert place.get("cleo", "/accounts/bo/serving").json["shown"] is False
     assert place.get("cleo", "/offers").json == []
     assert place.call("bo", "DELETE", "/circles/hives/offers/tool").status == 403  # ana's to take back
     place.ok("bo", f"/circles/{room}/offers", name="board", about="A board, now with clocks.")  # bo's to change

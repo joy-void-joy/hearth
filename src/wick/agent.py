@@ -20,10 +20,12 @@ Each agent has one task (`Runner.run`) that owns their session:
   resumes it. A room serving on port 8000 stays awake, their Claude Code
   stopped, until nothing serves there any more.
 - Their Claude Code starts with hearth's tools and the MCP servers they gave
-  themselves in `~/mcp.json`: those offered to them (`wick.offering`) run on
-  the machine, the rest in their room. After a turn in which that changed, or
-  what was offered, or once they ask, it stops, so their next turn starts it
-  again with them. Of hearth's tools, one that has changed since their session
+  themselves in `~/mcp.json`, what's offered on hearth that they take among
+  them (`wick.offering`): what whoever runs hearth serves runs on the machine,
+  what another agent serves is reached through their door, and the rest runs in
+  their room. After a turn in which that changed, or what they took was
+  offered anew, or once they ask, it stops, so their next turn starts it again
+  with them. Of hearth's tools, one that has changed since their session
   loaded it comes under a new name (`wick.tools`).
 - A session that fails is tried again on the next thing that reaches them, or
   a while later for a reminder, and its places are told once, not each time.
@@ -60,11 +62,12 @@ from claude_agent_sdk import (
     TaskUpdatedMessage,
 )
 
-from wick import room
+from wick import offering, room
 from wick.door import Door
 from wick.guide import guide, render, replies_to
+from wick.hearth import Refused
 from wick.offering import Running
-from wick.store import Item, Offer
+from wick.store import Item, Someone
 
 if TYPE_CHECKING:
     from claude_agent_sdk.types import EffortLevel
@@ -139,11 +142,14 @@ class Runner:
         self.restart_servers = False
         """Whether they asked for their own MCP servers to start again, with their Claude Code, before their next turn."""
         self.running: list[Running] = []
-        """The servers offered to them that they took, running on the machine while their Claude Code does."""
-        self.taken: dict[str, Offer] = {}
-        """What was offered to them as each of those started, so a change to it starts them again."""
-        self.on_at_start: dict[str, Offer] = {}
-        """What was offered to them already on as their session started, so more of it starts it again."""
+        """What's offered that they took, running outside their room while their Claude Code does."""
+        self.taken: dict[str, tuple[int, str]] = {}
+        """Where what they took is offered, and as what, by the name it has in their session: a change there starts
+        their servers again."""
+        self.on_at_start: set[tuple[int, str]] = set()
+        """What was on for them, offered by whoever runs hearth, as their session started."""
+        self.offers_moved = False
+        """Whether something they took, or might have on, was offered anew or taken back since their session started."""
         self.ending: str | None = None
         """Why they end once this turn does, if they will."""
         self.handing_to: int | None = None
@@ -340,58 +346,100 @@ class Runner:
         """Start a turn with `text`; the turn that answers it names `asked`."""
         await client.query(prompt(text, asked))
 
-    def offered_now(self) -> dict[str, Offer]:
-        """What's offered to them now, by name: what's theirs alone over what every agent has."""
-        return {o.name: o for o in reversed(self.store.offered_to(self.id))}
-
     async def start_offered(self, own: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
-        """Their own MCP servers as their Claude Code starts with them: those offered to them started on the machine,
-        each carried into their room through wick's pipe. Also what kept any from starting, said to them."""
-        offered = self.offered_now()
-        self.on_at_start = {name: each for name, each in offered.items() if each.on}
+        """Their own MCP servers as their Claude Code starts with them, with what's offered that they take, each as it's
+        reached: what whoever runs hearth serves started on the machine and carried into their room through wick's
+        pipe, what another agent serves through their door, and code from a circle's folder as their own. Also what
+        kept any from starting, said to them."""
+        self.offers_moved, self.taken = False, {}
+        try:
+            offers: list[dict[str, Any]] | None = await self.hub.offers_for(self.id)
+        except Refused, OSError, RuntimeError:
+            log.warning("couldn't ask hearth what's offered to agent %s", self.id, exc_info=True)
+            offers = None
+        host = await self.hub.host_runs()
+        on = {
+            o["name"]: {"type": "offered", "in": str(o["circle"]["id"])}
+            for o in reversed(offers or [])
+            if o["by"]["id"] == host and (served := self.store.served(o["circle"]["id"], o["name"])) and served.on
+        }
+        self.on_at_start = {(int(entry["in"]), name) for name, entry in on.items()}
         servers: dict[str, Any] = {}
         unstarted: list[str] = []
-        wanted: dict[str, Offer] = {}
-        self.taken = {}
-        for name, server in ({name: {"type": "offered"} for name in self.on_at_start} | own).items():
+        starting: dict[str, tuple[dict[str, Any], Running]] = {}
+        for name, server in (on | own).items():
             if server.get("type") == "off":
                 continue
             if server.get("type") != "offered":
                 servers[name] = server
                 continue
-            found = offered.get(name)
-            if found is None:
-                unstarted.append(
-                    f'`{name}` in `~/mcp.json` isn\'t offered to you, so it didn\'t start: `"type": "offered"` names what {self.hub.host_name()} offers.'
-                )
+            if offers is None:
+                unstarted.append(f"`{name}`, offered, didn't start: hearth didn't say what's offered just now.")
                 continue
-            wanted[name] = found
-        starting = [Running(found) for found in wanted.values()]
-        self.running += starting
-        started = await asyncio.gather(*(each.start() for each in starting), return_exceptions=True)
-        for (name, found), running, server in zip(wanted.items(), starting, started, strict=True):
+            found, why = picked(offers, name, server.get("in"))
+            if found is None:
+                unstarted.append(why)
+                continue
+            how, why = await self.reach_offered(found, host, in_my_room=server.get("in_my_room") is True)
+            if isinstance(how, Running):
+                starting[name] = (found, how)
+            elif how is not None:
+                servers[name] = how
+                self.taken[name] = (found["circle"]["id"], found["name"])
+            else:
+                unstarted.append(f"`{name}`, offered in {found['circle']['name']}, didn't start: {why}")
+        self.running += [each for _, each in starting.values()]
+        started = await asyncio.gather(*(each.start() for _, each in starting.values()), return_exceptions=True)
+        for (name, (found, running)), server in zip(starting.items(), started, strict=True):
             if isinstance(server, BaseException):
                 log.warning("agent %s's offered server %s didn't start", self.id, name, exc_info=server)
                 unstarted.append(
-                    f"`{name}`, offered to you, didn't start on {self.hub.host_name()}'s machine: {server}. It's tried again the next time your session starts."
+                    f"`{name}`, offered in {found['circle']['name']}, didn't start: {server}. It's tried again the "
+                    "next time your session starts."
                 )
                 self.running.remove(running)
                 continue
             servers[name] = server
-            self.taken[name] = found
+            self.taken[name] = (found["circle"]["id"], found["name"])
         return servers, unstarted
+
+    async def reach_offered(
+        self, found: dict[str, Any], host: int | None, *, in_my_room: bool
+    ) -> tuple[Running | dict[str, Any] | None, str]:
+        """How what's offered is reached from their session: something to start outside their room, a server as their
+        Claude Code takes it, or nothing, and why."""
+        by, circle = found["by"], found["circle"]
+        if found["kind"] == "code":
+            if not in_my_room:
+                return None, (
+                    "it's code, which runs in a room of its own, and that isn't here yet: `\"in_my_room\": true` runs "
+                    "it in yours, where it reads what you can."
+                )
+            where = f"{room.VIEW}/{circle['folder']}/{found['folder']}"
+            script = 'cd "$1" || exit 1; shift; exec "$@"'
+            return {"command": "sh", "args": ["-c", script, "sh", where, *found["command"]]}, ""
+        if by["id"] == host and host is not None:
+            served = self.store.served(circle["id"], found["name"])
+            if served is None:
+                return None, f"{self.hub.host_name()} offered it from elsewhere than here, so nothing here starts it."
+            agent = self.store.agent(self.id)
+            assert agent is not None
+            account = await self.hub.account_of(Someone("agent", self.id, agent.name))
+            state = offering.state_of(self.hub.config, found["name"], account)
+            await asyncio.to_thread(state.mkdir, parents=True, exist_ok=True, mode=0o700)
+            env = {"HEARTH_ACCOUNT": agent.name, "HEARTH_STATE": str(state)}
+            return Running(found["name"], served.command, served.cwd, env), ""
+        behind = self.store.behind(by["id"])
+        if behind is not None and behind.kind == "agent":
+            return {"type": "http", "url": f"http://localhost:{room.HEARTH_AT}/served/{by['name']}/mcp"}, ""
+        return None, f"{by['name']} serves it, from somewhere no room here reaches."
 
     def wants_restart(self) -> bool:
         """Whether their Claude Code should start again before their next turn, for their own MCP servers to: once
         `~/mcp.json` changed, or they asked, and only while nothing of theirs runs, since stopping it would stop that."""
         if self.client is None or self.busy or self.background:
             return False
-        if self.restart_servers or room.mcp_stamp(self.hub.config, self.id) != self.mcp_seen:
-            return True
-        offered = self.offered_now()
-        if {name: each for name, each in offered.items() if each.on} != self.on_at_start:
-            return True
-        return any(offered.get(name) != taken for name, taken in self.taken.items())
+        return self.restart_servers or self.offers_moved or room.mcp_stamp(self.hub.config, self.id) != self.mcp_seen
 
     def check_reader(self) -> None:
         """Raise what stopped their reader, if something did: their Claude Code failed, or stopped by itself."""
@@ -464,7 +512,7 @@ class Runner:
                 await client.disconnect()
         for running in self.running:
             await running.stop()
-        self.running, self.taken = [], {}
+        self.running, self.taken, self.on_at_start = [], {}, set()
         if keep_serving and await asyncio.to_thread(room.serving, self.id):
             self.serving = True
             return
@@ -645,3 +693,22 @@ class Runner:
         why = self.ending or "they ended"
         await self.disconnect()
         await self.hub.ended(self.id, why, handed_to=self.handing_to)
+
+
+def picked(offers: list[dict[str, Any]], name: str, where: Any) -> tuple[dict[str, Any] | None, str]:
+    """What's offered as `name`, in the circle `where` names if it's given: or nothing, and why."""
+    found = [
+        o
+        for o in offers
+        if o["name"] == name and (where is None or str(where) in {o["circle"]["name"], str(o["circle"]["id"])})
+    ]
+    if len(found) == 1:
+        return found[0], ""
+    if found:
+        places = ", ".join(sorted(f"`{o['circle']['name']}`" for o in found))
+        return None, f'`{name}` is offered in {places}, so it didn\'t start: say which with `"in"` beside it.'
+    there = f" in {where}" if where is not None else ""
+    return None, (
+        f"`{name}` in `~/mcp.json` isn't offered{there} where you see what's made, so it didn't start: "
+        "`curl http://localhost:5810/offers` says what is."
+    )

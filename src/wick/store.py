@@ -34,8 +34,8 @@ And what's wick's own:
   open of it is answered as it was, and what wasn't posted yet is brought over.
 - `lent`: the folders whoever runs hearth lends agents, each to one agent, or
   to every agent, those to come included.
-- `offered`: the MCP servers whoever runs hearth offers agents, likewise,
-  each run on the machine for whoever takes it.
+- `served`: what starts each MCP server whoever runs hearth offers in a circle
+  there, run on the machine for whoever takes it. What's offered is hearth's.
 - `marks`: how far wick has read hearth's events.
 """
 
@@ -152,13 +152,14 @@ create table if not exists lent (
     writable integer not null default 0,
     at text not null
 );
-create table if not exists offered (
-    agent integer,               -- the agent it's offered to, or null for every agent
-    name text not null,          -- its name in their `~/mcp.json`
+create table if not exists served (
+    circle integer not null,     -- the circle on hearth whoever runs hearth offers it in
+    name text not null,          -- what it's offered as there
     command text not null,       -- what starts it, on the machine: a JSON list
     cwd text not null,           -- where it starts
-    already_on integer not null, -- whether it starts without being named there, unless they turn it off
-    at text not null
+    already_on integer not null, -- whether it starts for whoever sees what's made there, unless they turn it off
+    at text not null,
+    primary key (circle, name)
 );
 create table if not exists blind (
     agent integer not null,
@@ -326,15 +327,15 @@ class Lent:
 
 
 @dataclass(frozen=True)
-class Offer:
-    """An MCP server of whoever runs hearth's, offered to an agent, or to every agent (`agent` none): it runs on the machine."""
+class Served:
+    """What starts an MCP server whoever runs hearth offers in a circle there, on the machine, for each who takes it."""
 
-    agent: int | None
+    circle: int
     name: str
     command: tuple[str, ...]
     cwd: str
     on: bool = False
-    """Whether it starts with their session without being taken, unless they turn it off."""
+    """Whether it starts with the session of whoever sees what's made there, without being taken, unless they turn it off."""
 
 
 @dataclass(frozen=True)
@@ -1039,39 +1040,28 @@ class Store:
     def _lent(self, row: sqlite3.Row) -> Lent:
         return Lent(agent=row["agent"], name=row["name"], source=row["source"], writable=bool(row["writable"]))
 
-    # What's offered to agents.
+    # What whoever runs hearth serves, for what they offer there.
 
-    def offer(self, agent: int | None, name: str, command: Sequence[str], cwd: str, *, on: bool = False) -> None:
+    def serve(self, circle: int, name: str, command: Sequence[str], cwd: str, *, on: bool = False) -> None:
         self.db.execute(
-            "insert into offered (agent, name, command, cwd, already_on, at) values (?, ?, ?, ?, ?, ?)",
-            (agent, name, json.dumps(list(command)), cwd, on, now()),
+            "insert or replace into served (circle, name, command, cwd, already_on, at) values (?, ?, ?, ?, ?, ?)",
+            (circle, name, json.dumps(list(command)), cwd, on, now()),
         )
 
-    def unoffer(self, agent: int | None, name: str) -> bool:
-        """Take back what was offered as `name`, to `agent` or to every agent. Return whether anything was."""
-        return self.db.execute("delete from offered where agent is ? and name = ?", (agent, name)).rowcount > 0
+    def unserve(self, circle: int, name: str) -> bool:
+        """Forget what started what was offered as `name` in a circle. Return whether anything did."""
+        return self.db.execute("delete from served where circle = ? and name = ?", (circle, name)).rowcount > 0
 
-    def offered_to(self, agent: int) -> list[Offer]:
-        """What's offered to an agent: their own, and what every agent has. Their own first, where both have a name."""
-        rows = self.db.execute(
-            "select * from offered where agent = ? or agent is null order by agent is null, name", (agent,)
-        )
-        return [self._offer(r) for r in rows]
+    def served(self, circle: int, name: str) -> Served | None:
+        row = self.db.execute("select * from served where circle = ? and name = ?", (circle, name)).fetchone()
+        return self._served(row) if row else None
 
-    def offers(self) -> list[Offer]:
-        return [self._offer(r) for r in self.db.execute("select * from offered order by agent nulls first, name")]
+    def all_served(self) -> list[Served]:
+        return [self._served(r) for r in self.db.execute("select * from served order by circle, name")]
 
-    def pass_offered(self, from_agent: int, to_agent: int) -> None:
-        """Give a successor what was offered to their predecessor."""
-        self.db.execute("update offered set agent = ? where agent = ?", (to_agent, from_agent))
-
-    def end_offers(self, agent: int) -> None:
-        """Take back what was offered to an agent alone, as they end."""
-        self.db.execute("delete from offered where agent = ?", (agent,))
-
-    def _offer(self, row: sqlite3.Row) -> Offer:
-        return Offer(
-            agent=row["agent"],
+    def _served(self, row: sqlite3.Row) -> Served:
+        return Served(
+            circle=row["circle"],
             name=row["name"],
             command=tuple(json.loads(row["command"])),
             cwd=row["cwd"],

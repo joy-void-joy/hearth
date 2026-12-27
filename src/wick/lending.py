@@ -54,6 +54,13 @@ def tell(store: Store, agent: Agent, text: str) -> None:
     store.reach(agent.id, kind="notice", from_name="hearth", from_kind="hearth", text=text, wakes=False)
 
 
+def tell_newcomer(config: Config, store: Store, agent: Agent) -> None:
+    """Tell an agent who's just come what's lent to them already: to every agent, or to whom they carry on after."""
+    host = host_name(store.person(config.host))
+    for lent in store.lent_to(agent.id):
+        tell(store, agent, words_of(host, lent))
+
+
 def lend(
     config: Config,
     store: Store,

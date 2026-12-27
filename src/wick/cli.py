@@ -9,8 +9,9 @@
 - `wick agents`: every agent, their state, and where their words go.
 - `wick lend`, `wick unlend`, `wick lent`: lend a folder of yours to
   agents' rooms, take it back, and see what's lent.
-- `wick offer`, `wick unoffer`, `wick offered`: the same for an MCP server
-  of yours, which runs on your machine for each agent who takes it.
+- `wick offer`, `wick unoffer`, `wick offered`: offer an MCP server of yours
+  in a circle on hearth, which runs on your machine for each agent who takes
+  it, take it back, and see what's offered.
 """
 
 from __future__ import annotations
@@ -21,10 +22,14 @@ import contextlib
 import logging
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from wick import config as configuration
 from wick import hearth, lending, offering, room
 from wick.store import Store
+
+if TYPE_CHECKING:
+    from wick.hub import Hub
 
 
 def main() -> None:
@@ -51,18 +56,20 @@ def main() -> None:
     commands.add_parser("lent", help="what's lent, and to whom")
     offer = commands.add_parser(
         "offer",
-        help="offer agents an MCP server that runs on your machine, outside their rooms",
-        usage="wick offer NAME [AGENT ...] [--everyone] [--on] -- COMMAND ...",
+        help="offer an MCP server in a circle on hearth, run on your machine, outside rooms, for each who takes it",
+        usage="wick offer NAME --in CIRCLE [--about TEXT] [--on] -- COMMAND ...",
     )
-    offer.add_argument("name", help="its name in their ~/mcp.json")
-    offer.add_argument("agents", nargs="*", help="the agents, by name")
-    offer.add_argument("--everyone", action="store_true", help="every agent, those to come included")
-    offer.add_argument("--on", action="store_true", help="on without their taking it: they can turn it off")
-    unoffer = commands.add_parser("unoffer", help="take back an MCP server offered to agents")
+    offer.add_argument("name", help="what it's called there, and in their ~/mcp.json")
+    where = "the circle: its name, its id, or @name for your one-to-one with someone"
+    offer.add_argument("--in", dest="where", required=True, help=where)
+    offer.add_argument("--about", default="", help="what it is, for whoever sees it offered")
+    offer.add_argument(
+        "--on", action="store_true", help="on for whoever sees it, without their taking it: they can turn it off"
+    )
+    unoffer = commands.add_parser("unoffer", help="take back an MCP server you offered in a circle")
     unoffer.add_argument("name")
-    unoffer.add_argument("agents", nargs="*", help="the agents, by name")
-    unoffer.add_argument("--everyone", action="store_true", help="what was offered to every agent")
-    commands.add_parser("offered", help="what's offered, and to whom")
+    unoffer.add_argument("--in", dest="where", required=True, help=where)
+    commands.add_parser("offered", help="what's offered wherever you see what's made, and what starts yours")
     feedback = commands.add_parser("feedback", help="what agents told you that's still open: answer it in your DMs")
     feedback.add_argument("--close", type=int, metavar="N", help="close it without words: the agent is told so")
     feedback.add_argument(
@@ -86,20 +93,7 @@ def main() -> None:
         case "feedback":
             asyncio.run(feedback_on(args.close, args.close_before))
         case "offer" | "unoffer" | "offered":
-            config = configuration.load()
-            store = Store(config.db)
-            try:
-                if args.command == "offer":
-                    said = offering.offer(
-                        config, store, args.name, command, args.agents, everyone=args.everyone, on=args.on
-                    )
-                elif args.command == "unoffer":
-                    said = offering.unoffer(store, config, args.name, args.agents, everyone=args.everyone)
-                else:
-                    said = offering.listed(store)
-            except ValueError as refused:
-                sys.exit(f"wick: {refused}")
-            print(said)
+            asyncio.run(offering_from_here(args, command))
         case "lend" | "unlend" | "lent":
             config = configuration.load()
             store = Store(config.db)
@@ -221,6 +215,38 @@ def serve(*, verbose: bool) -> None:
         print(f"stopping {name}")
     for agent in Store(config.db).agents(living=True):
         room.stop(agent.id)
+
+
+async def offering_from_here(args: argparse.Namespace, command: list[str]) -> None:
+    """Offer something on hearth, take it back, or say what's offered, as whoever runs hearth, without Discord."""
+    hub = await on_hearth("what's offered is kept there")
+    try:
+        if args.command == "offer":
+            said = await offering.offer(hub, args.name, args.where, command, about=args.about, on=args.on)
+        elif args.command == "unoffer":
+            said = await offering.unoffer(hub, args.name, args.where)
+        else:
+            said = await offering.listed(hub)
+    except ValueError as refused:
+        sys.exit(f"wick: {refused}")
+    finally:
+        await hub.hearth.close()
+    print(said)
+
+
+async def on_hearth(why: str) -> Hub:
+    """wick, as it reaches the hearth that runs here, without Discord: or an end, saying `why` it's needed."""
+    from wick.hub import Hub
+
+    config = configuration.load()
+    hub = Hub(config, Store(config.db), None, None)  # type: ignore[arg-type]
+    login = hearth.kept_secret(configuration.CONFIG_DIR / "hearth-login")
+    socket = config.world / "hearth.sock"
+    if login is None or not await hearth.answers(socket):
+        sys.exit(f"wick: hearth isn't running here, and {why}: `wick serve` runs it")
+    hub.hearth = hearth.Hearth(socket, login)
+    await hub.hearth.start()
+    return hub
 
 
 async def feedback_on(close: int | None, close_before: int | None) -> None:

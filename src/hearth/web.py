@@ -185,9 +185,10 @@ class Hearth:
     def offered(self, name: str, each: Offered) -> dict[str, Any]:
         """Something offered in a circle: code there that each who takes it runs as their own, or something its offerer
         serves."""
+        by = self.world.accounts[each.by]
         return {
             "name": name,
-            "by": self.world.accounts[each.by].name,
+            "by": {"id": by.id, "name": by.name, "kind": by.kind},
             "at": each.at,
             "about": each.about,
             "kind": "code" if each.folder is not None else "served",
@@ -836,8 +837,10 @@ def app(hearth: Hearth) -> Starlette:
         who = await caller(request)
 
         def listed() -> list[dict[str, Any]]:
+            folders = {scope: folder for folder, scope in hearth.views.paths(who.me).items()}
             return [
-                hearth.offered(name, each) | {"circle": {"id": c, "name": world.title(c, who.me)}}
+                hearth.offered(name, each)
+                | {"circle": {"id": c, "name": world.title(c, who.me), "folder": folders.get(("circle", c))}}
                 for c, name, each in world.offers_for(who.me)
             ]
 

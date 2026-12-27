@@ -718,11 +718,13 @@ class World:
 
     def shown_to(self, who: int, owner: int) -> list[int]:
         """The circles where what someone serves is shown to `who`: those of them that `who` sees what's made in. To the
-        one who serves it, every circle they show it in."""
+        one who serves it, every circle they show it in. Offering something you serve, with no code of its own here,
+        shows it, since that's how whoever takes it reaches it."""
         return [
             c.id
             for c in self.circles.values()
-            if owner in c.shows and (who == owner or self.sees_files(who, ("circle", c.id)))
+            if (owner in c.shows or any(o.by == owner and o.folder is None for o in self.offered_in(c.id).values()))
+            and (who == owner or self.sees_files(who, ("circle", c.id)))
         ]
 
     def sees_files(self, who: int, scope: Scope) -> bool:

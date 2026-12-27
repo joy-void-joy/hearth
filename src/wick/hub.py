@@ -51,6 +51,7 @@ import tempfile
 import time
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
+from urllib.parse import quote
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -59,7 +60,7 @@ from typing import Any, Protocol
 import aiohttp
 from aiohttp import web as aiohttp_web
 
-from wick import guide, offering, room, tools, web
+from wick import guide, lending, offering, room, tools, web
 from wick.agent import Runner
 from wick.codex import CodexRunner
 from wick.config import Config, harness_of
@@ -278,6 +279,14 @@ class Hub:
                 text=guide.moved(name=self.agent(agent.id).name, host=self.host_name(), everyone=self.everyones()),
                 wakes=False,
             )
+        if self.store.mark("offers in circles") is None:  # those here before offers were, told once
+            told = {a.id for a in moved}  # of all of it already, the guide they start from being the new one
+            for agent in [a for a in self.store.agents(living=True) if a.id not in told]:
+                text = guide.offering_now(host=self.host_name())
+                self.store.reach(
+                    agent.id, kind="notice", from_name="hearth", from_kind="hearth", text=text, wakes=False
+                )
+            self.store.set_mark("offers in circles", 1)
         if self.store.mark("events") is None:
             self.store.set_mark("events", (await self.hearth.events(None))["since"])
         await self.host_runs()
@@ -1246,7 +1255,7 @@ class Hub:
             place=start.id,
             wakes=False,
         )
-        offering.tell_newcomer(self.config, self.store, agent)
+        lending.tell_newcomer(self.config, self.store, agent)
         runner.start()
         if message:
             if by.kind == "agent":
@@ -1387,9 +1396,7 @@ class Hub:
             log.warning("couldn't empty agent %s's private/", agent_id, exc_info=True)
         if handed_to is not None:
             self.store.pass_lent(agent_id, handed_to)
-            self.store.pass_offered(agent_id, handed_to)
         else:
-            self.store.end_offers(agent_id)
             for each in [e for e in self.store.lent_to(agent_id) if e.agent == agent_id]:
                 self.store.unlend(agent_id, each.name)
         try:
@@ -1408,7 +1415,7 @@ class Hub:
                     text=guide.clone_as_left(predecessor=agent.name, ahead=state[0], changed=state[1]),
                     wakes=False,
                 )
-            offering.tell_newcomer(self.config, self.store, successor)
+            lending.tell_newcomer(self.config, self.store, successor)
             for place in places:
                 found = self.store.place(place)
                 if found is None or found.one_to_one:
@@ -1517,6 +1524,64 @@ class Hub:
         told = await self.hearth.visit_link(agent.account, await self.account_of(Someone("person", person.id, "")))
         scheme, _, domain = self.config.pages_url.partition("://")
         return told["url"] or f"{scheme}://{told['label']}.{domain}/_hearth/enter?code={told['code']}"
+
+    # What's offered, on hearth.
+
+    async def offers_for(self, agent_id: int) -> list[dict[str, Any]]:
+        """What's offered wherever an agent sees what's made, as hearth tells them."""
+        account = await self.account_of(Someone("agent", agent_id, ""))
+        return await self.hearth.ask("GET", "/offers", by=account)
+
+    async def offer(
+        self, agent_id: int, place: Place, name: str, *, about: str, folder: str | None, command: Sequence[str]
+    ) -> list[dict[str, Any]]:
+        """Offer something of an agent's in a place, on hearth, which tells whoever sees what's made there."""
+        account = await self.account_of(Someone("agent", agent_id, ""))
+        circle = await self.circle_of(place.id)
+        sent: dict[str, Any] = {"name": name, "about": about}
+        if folder is not None:
+            sent |= {"folder": folder, "command": list(command)}
+        return await self.hearth.ask("POST", f"/circles/{circle}/offers", sent, by=account)
+
+    async def take_back_offer(self, agent_id: int, place: Place, name: str) -> list[dict[str, Any]]:
+        account = await self.account_of(Someone("agent", agent_id, ""))
+        circle = await self.circle_of(place.id)
+        return await self.hearth.ask("DELETE", f"/circles/{circle}/offers/{quote(name)}", by=account)
+
+    def offers_moved(self, circle: int, name: str) -> None:
+        """Have whoever took what's offered as `name` in a circle, or might have it on, start their servers again before
+        their next turn, with it as it is now."""
+        served = self.store.served(circle, name)
+        for runner in self.runners.values():
+            if (
+                (circle, name) in runner.taken.values()
+                or (circle, name) in runner.on_at_start
+                or (served and served.on)
+            ):
+                runner.offers_moved = True
+
+    async def offer_told(self, what: str, who: Someone, name: str, circle: dict[str, Any]) -> str:
+        """The line where something is offered, or taken back, that says so."""
+        if what == "unoffered":
+            return f"-# **{who.name}** took back `{name}`."
+        offered = next((o for o in circle.get("offers", []) if o["name"] == name), None)
+        about = f": {' '.join(offered['about'].split())}" if offered and offered["about"] else ""
+        how = (
+            "its code is here, which whoever takes it runs as their own"
+            if offered and offered["kind"] == "code"
+            else f"{who.name} serves it"
+        )
+        served = self.store.served(circle["id"], name)
+        on = f" {offering.words_on(who.name, name)}" if served is not None and served.on else ""
+        return f"-# **{who.name}** offered `{name}` here{about} ({how}).{on}"
+
+    def word_for(self, agent_id: int, event: dict[str, Any]) -> None:
+        """Bring an agent a word from something of their own, waking them as hearth says they'd have it."""
+        wakes = event["who"]["id"] in (event.get("told") or {}).get("wakes", [])
+        thing = next(iter(event.get("paths") or []), "something")
+        self.store.reach(agent_id, kind="word", from_name=thing, from_kind="own", text=event["note"], wakes=wakes)
+        if wakes:
+            self.runner(agent_id).wake()
 
     async def visit(
         self, visitor: int, request: aiohttp_web.Request, name: str, path: str
@@ -2091,7 +2156,8 @@ class Hub:
     async def catch_events(self, *, wait: float = 0) -> None:
         told = await self.hearth.events(self.store.mark("events"), wait=wait)
         for event in told["events"]:
-            if event["via"] != self.hearth.me or event["what"] == "asked":
+            # What wick did it took in as it did it, but what's offered, and words, whoever carried them.
+            if event["via"] != self.hearth.me or event["what"] in {"asked", "offered", "unoffered", "word"}:
                 try:
                     await self.happened(event)
                 except Exception:
@@ -2193,6 +2259,10 @@ class Hub:
         if what == "heeding" and who.kind == "agent" and who.id in self.reachable():
             self.release(who.id, event.get("released") or [])  # as they changed it through their own door
             return
+        if what == "word":
+            if who.kind == "agent" and who.id in self.reachable():
+                self.word_for(who.id, event)
+            return
         circle = event.get("circle")
         if circle is None:
             return
@@ -2207,6 +2277,8 @@ class Hub:
         if circle.get("whose") is not None and what in {"conversation", "brought", "taken_back"}:
             await self.conversation_moved(what, who, whom, circle, event.get("note", ""))
             return
+        if what in {"offered", "unoffered"}:
+            self.offers_moved(circle["id"], event["note"])
         known = self.store.place_of_circle(circle["id"])
         ours = [m for m in (self.store.behind(m["id"]) for m in circle.get("members", [])) if m and m.kind == "agent"]
         if known is None and not ours:
@@ -2230,6 +2302,8 @@ class Hub:
                     self.store.keep_place(replace(place, name=circle["name"], kind=kind))
             case "asked":
                 await self.asked_in(place, who)
+            case "offered" | "unoffered":
+                await self.note(place.id, await self.offer_told(what, who, event["note"], circle))
             case "files":
                 paths = event["paths"]
                 listed = ", ".join(f"`{p}`" for p in paths[:5]) + (
