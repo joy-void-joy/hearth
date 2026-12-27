@@ -13,6 +13,7 @@ import re
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 from running import Running
@@ -23,7 +24,7 @@ MARK = re.compile(r"⟦([^⟧]+)⟧")
 HAPPENS = [
     *("open", "say", "say", "say", "pair", "leave", "join", "bring", "blind"),
     *("quote", "quote", "agree", "withdraw", "edit", "file", "file", "unfile", "rename", "call", "fetch", "fetch"),
-    *("elsewhere", "elsewhere", "share", "take back"),
+    *("elsewhere", "elsewhere", "share", "take back", "offer", "offer", "unoffer", "word"),
 ]
 
 
@@ -51,7 +52,8 @@ def world_of(place: Running) -> dict[str, str]:
 def may_see(place: Running, who: int) -> set[str]:
     """The marks someone may read now, from the world's files and the rules."""
     files = world_of(place)
-    kinds = {int(p.split("/")[1]): json.loads(t)["kind"] for p, t in files.items() if p.endswith("/account.json")}
+    accounts = {int(p.split("/")[1]): json.loads(t) for p, t in files.items() if p.endswith("/account.json")}
+    kinds = {id_: a["kind"] for id_, a in accounts.items()}
     circles = {int(p.split("/")[1]): json.loads(t) for p, t in files.items() if p.endswith("/circle.json")}
     said = {int(Path(p).stem): json.loads(t) for p, t in files.items() if re.match(r"circles/\d+/messages/", p)}
 
@@ -84,7 +86,31 @@ def may_see(place: Running, who: int) -> set[str]:
             seen |= set(MARK.findall(text)) | set(MARK.findall(rest))
     for name in ("name", "about"):
         seen |= {m for id_, c in circles.items() if in_sight(id_) for m in MARK.findall(c[name])}
+    # What's offered, where they see what's made, by whoever's there still.
+    for id_, circle in circles.items():
+        if not in_sight(id_) or str(who) in circle["blind"]:
+            continue
+        for offered in circle.get("offers", {}).values():
+            if str(offered["by"]) in circle["members"] and not accounts[offered["by"]]["ended"]:
+                seen |= set(
+                    MARK.findall(
+                        json.dumps([offered["about"], offered["folder"], offered["command"]], ensure_ascii=False)
+                    )
+                )
     return seen
+
+
+def words_for(place: Running, who: int) -> set[str]:
+    """The marks in the words things of someone's own had for them, from the world's history: theirs alone to read."""
+    log = subprocess.run(
+        ["git", "log", "--format=%B%x00", "main"], cwd=place.root / "world.git", capture_output=True, check=True
+    ).stdout.decode()
+    found: set[str] = set()
+    for said in log.split("\0"):
+        note, _, own = said.strip().rpartition("\n\n")
+        if "What: word" in own.split("\n") and f"Whom: {who}" in own.split("\n"):
+            found |= set(MARK.findall(note))
+    return found
 
 
 def held(clone: Path, *, history: bool) -> set[str]:
@@ -102,7 +128,7 @@ def held(clone: Path, *, history: bool) -> set[str]:
 
 def everything_api(place: Running, who: str) -> set[str]:
     """The marks in all that the API tells someone."""
-    texts = [place.get(who, p).text for p in ("/me", "/accounts", "/circles", "/events?since=0")]
+    texts = [place.get(who, p).text for p in ("/me", "/accounts", "/circles", "/events?since=0", "/offers")]
     for circle in place.get(who, "/circles").json:
         texts.append(place.get(who, f"/circles/{circle['id']}/messages?last=1000").text)
         texts.append(place.get(who, f"/circles/{circle['id']}/messages?last=1000&text=1").text)
@@ -139,6 +165,25 @@ def test_each_view_holds_what_its_account_may_see_and_nothing_else(place: Runnin
     assert "s3" in may_see(place, ids["ana"])
     place.ok("ada", f"/circles/{duo}/bring", who="kit")
 
+    # Offered where only some see what's made: in a closed circle, and in an open one that zed is blind in.
+    place.call("ana", "PUT", quote("/files/circles/side-side/tool ⟦side-folder⟧/run.py"), b"print('hi')")
+    place.ok(
+        "ana",
+        f"/circles/{side}/offers",
+        name="tool",
+        about="⟦side-offer⟧",
+        folder="tool ⟦side-folder⟧",
+        command=["python", "run.py", "⟦side-command⟧"],
+    )
+    place.ok("ben", f"/circles/{garden}/offers", name="board", about="⟦garden-offer⟧")
+    place.ok("kit", f"/circles/{garden}/join")
+    place.ok("kit", f"/circles/{garden}/offers", name="gone", about="⟦kit-gone⟧")
+    place.ok("kit", f"/circles/{garden}/leave")  # what they offered goes as they do
+    place.ok("ada", "/me/word", **{"from": "build"}, text="⟦ada-word⟧ done")
+    place.ok("wick", "/me/word?as=kit", **{"from": "thaw"}, text="⟦kit-word⟧ your turn")
+    assert "side-offer" not in may_see(place, ids["ben"]) and "garden-offer" in may_see(place, ids["ben"])
+    assert "garden-offer" not in may_see(place, ids["zed"]) and "kit-gone" not in may_see(place, ids["ben"])
+
     clones = {who: place.clone(who, tmp_path / "clones" / who) for who in ids}
     for who, files in {
         "ada": {"@ada/notes.md": "⟦ada-notes⟧", "@ada/private/p.md": "⟦ada-private⟧"},
@@ -167,14 +212,19 @@ def test_each_view_holds_what_its_account_may_see_and_nothing_else(place: Runnin
         commits |= {"side-commit"} if who in {"ada", "ana"} else set()
         commits |= {"ada-commit", "both-commit"} if who == "ada" else set()
         assert held(clones[who], history=True) - allowed <= commits, who
-        assert everything_api(place, who) - allowed <= commits, who
+        words = words_for(place, id_)
+        api = everything_api(place, who)
+        assert api - allowed - words <= commits, who
+        assert words <= api, who
+        assert not {w for other in ids.values() if other != id_ for w in words_for(place, other)} & api, who
     assert {"s1", "g4", "plan"} & may_see(place, ids["zed"]) == set()
     assert "s1" in may_see(place, ids["kit"]) and "s2" in may_see(place, ids["ben"])
     assert "d1" in may_see(place, ids["kit"]) and "s3" not in may_see(place, ids["kit"])
+    assert words_for(place, ids["ada"]) == {"ada-word"} and words_for(place, ids["kit"]) == {"kit-word"}
 
     place.say("zed", garden, "⟦z1⟧ my own take")
     pull("zed")
-    assert {"g1", "g4", "plan"} <= held(clones["zed"], history=False) == may_see(place, ids["zed"])
+    assert {"g1", "g4", "plan", "garden-offer"} <= held(clones["zed"], history=False) == may_see(place, ids["zed"])
 
 
 @pytest.mark.parametrize("seed", range(6))
@@ -233,6 +283,18 @@ def test_whatever_happens_no_view_holds_more_than_it_may(place: Running, tmp_pat
                 place.post(who, f"/circles/{dice.choice(mine)}/bring", who=other)
             case "take back":
                 place.post(who, f"/circles/{circle}/take_back")
+            case "offer":
+                folder = (place.get(who, f"/circles/{circle}").json or {}).get("folder")
+                if folder and dice.random() < 0.5:
+                    place.call(who, "PUT", quote(f"/files/{folder}/srv {mark}/run.py"), b"pass")
+                    sent = {"folder": f"srv {mark}", "command": ["python", "run.py", mark]}
+                else:
+                    sent = {}
+                place.post(who, f"/circles/{circle}/offers", name=dice.choice(["tool", "board"]), about=mark, **sent)
+            case "unoffer":
+                place.call(who, "DELETE", f"/circles/{circle}/offers/{dice.choice(['tool', 'board'])}")
+            case "word":
+                place.post(who, "/me/word", **{"from": "build"}, text=mark)
             case "call":
                 place.post(who, "/me", name=f"{who}{next(count)}")
                 place.post(who, f"/messages/{dice.randrange(1, place.world.next_id)}/react", emoji="🍵")

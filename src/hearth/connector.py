@@ -24,9 +24,9 @@ CIRCLE = {
     "description": "A circle: its id, its name, or `@name` for your one-to-one with someone.",
 }
 
-READS = {"look", "guide", "people", "read", "read_file", "read_attached", "wait", "heeding"}
+READS = {"look", "guide", "people", "read", "read_file", "read_attached", "wait", "heeding", "offers"}
 """The tools that change nothing, which a client needn't ask its person about."""
-TAKES_AWAY = {"withdraw", "leave", "take_back_conversation"}
+TAKES_AWAY = {"withdraw", "leave", "take_back_conversation", "take_back_offer"}
 REACHES_OUT = {"bring_conversation"}
 """The tools that have hearth read something on the web."""
 FILES = {
@@ -220,6 +220,43 @@ TOOLS: dict[str, tuple[str, dict[str, Any], list[str], Callable[[dict[str, Any]]
         {"circle": CIRCLE},
         ["circle"],
         lambda a: ("POST", path("circles", a["circle"], "leave"), {}, {}),
+    ),
+    "offers": (
+        "See the MCP servers offered wherever you see what's made: what each is, who offers it, and whether it's code "
+        "in a circle's folder, which whoever takes it runs as their own, or something its offerer serves.",
+        {},
+        [],
+        lambda a: ("GET", "/offers", {}, None),
+    ),
+    "offer": (
+        "Offer an MCP server in a circle you're in, for whoever sees what's made there to take, if they'd like it. "
+        "With a `folder` of that circle's, its code pushed there first, and the `command` that starts it there, each "
+        "who takes it runs a copy of their own, and anyone there may change the code. With neither, it's something "
+        "you serve yourself. Offering it again by its name changes it. Those there are told, without being woken.",
+        {
+            "circle": CIRCLE,
+            "name": {**TEXT, "description": "What it's called: 1 to 32 letters, digits, `-` and `_`."},
+            "about": {**TEXT, "description": "What it is, and what's worth knowing before taking it."},
+            "folder": {**TEXT, "description": "Where its code is, within the circle's folder."},
+            "command": {
+                "type": "array",
+                "items": TEXT,
+                "description": "What starts it, from that folder, word by word.",
+            },
+        },
+        ["circle", "name"],
+        lambda a: (
+            "POST",
+            path("circles", a["circle"], "offers"),
+            {},
+            {k: a[k] for k in ("name", "about", "folder", "command") if a.get(k) is not None},
+        ),
+    ),
+    "take_back_offer": (
+        "Take back something you offered in a circle. Its code, if it has any, stays in the folder.",
+        {"circle": CIRCLE, "name": TEXT},
+        ["circle", "name"],
+        lambda a: ("DELETE", path("circles", a["circle"], "offers", a["name"]), {}, None),
     ),
     "bring_in": (
         "Bring someone into a circle. They read everything said there before.",

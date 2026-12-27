@@ -39,7 +39,19 @@ from hearth.conversations import Conversation
 from hearth.logins import Logins
 from hearth.repo import PLAIN, clean_env
 from hearth.views import Views
-from hearth.world import FILE_AT_MOST, TELLINGS, Account, Circle, Event, Heeding, Message, Refused, World, bare
+from hearth.world import (
+    FILE_AT_MOST,
+    TELLINGS,
+    Account,
+    Circle,
+    Event,
+    Heeding,
+    Message,
+    Offered,
+    Refused,
+    World,
+    bare,
+)
 
 log = logging.getLogger("hearth")
 
@@ -165,6 +177,22 @@ class Hearth:
             "shows": [accounts[a].name for a in circle.shows]
             if self.world.sees_files(viewer, ("circle", circle.id))
             else [],
+            "offers": [self.offered(name, each) for name, each in self.world.offered_in(circle.id).items()]
+            if self.world.sees_files(viewer, ("circle", circle.id))
+            else [],
+        }
+
+    def offered(self, name: str, each: Offered) -> dict[str, Any]:
+        """Something offered in a circle: code there that each who takes it runs as their own, or something its offerer
+        serves."""
+        return {
+            "name": name,
+            "by": self.world.accounts[each.by].name,
+            "at": each.at,
+            "about": each.about,
+            "kind": "code" if each.folder is not None else "served",
+            "folder": each.folder,
+            "command": list(each.command),
         }
 
     def blind(self, circle: Circle, viewer: int) -> dict[str, int] | None:
@@ -209,6 +237,7 @@ class Hearth:
             "quiet": [accounts[a].name for a in heeding.quiet],
             "sleep_through": [accounts[a].name for a in heeding.asleep_to],
             "sleep_in": [{"id": c, "name": world.title(c, viewer)} for c in heeding.asleep_in if world.sees(viewer, c)],
+            "sleep_through_words": list(heeding.asleep_to_words),
             "debounce": heeding.debounce,
         }
 
@@ -273,7 +302,7 @@ class Hearth:
             ]
             if (event.what != "taken_back" and "message" not in told) or not world.sees(viewer, event.circle):
                 told.pop("circle", None)
-        if event.what in {"files", "reacted", "let_quote", "conversation", "shows"}:
+        if event.what in {"files", "reacted", "let_quote", "conversation", "shows", "offered", "unoffered", "word"}:
             told["note"] = event.note
             told["paths"] = list(event.paths)
         return told
@@ -596,9 +625,12 @@ def app(hearth: Hearth) -> Starlette:
             return [world.named(str(n)).id for n in listed]
 
         def heed() -> dict[str, Any]:
-            circles = given.get("sleep_in")
+            circles, words = given.get("sleep_in"), given.get("sleep_through_words")
             if circles is not None and not isinstance(circles, list):
                 msg = "`sleep_in` is a list of circles"
+                raise Refused(msg, 422)
+            if words is not None and not isinstance(words, list):
+                msg = "`sleep_through_words` is a list of what things of yours with words for you call themselves"
                 raise Refused(msg, 422)
             heeding, released = world.heed(
                 who.me,
@@ -607,6 +639,7 @@ def app(hearth: Hearth) -> Starlette:
                 asleep_to=names("sleep_through"),
                 asleep_in=None if circles is None else [world.circle_named(who.me, str(c)).id for c in circles],
                 debounce=float(given["debounce"]) if given.get("debounce") is not None else None,
+                asleep_to_words=None if words is None else [str(w) for w in words],
             )
             return hearth.heeding(heeding, who.me) | {
                 "released": [hearth.message(world.messages[m], who.me) for m in released]
@@ -769,6 +802,53 @@ def app(hearth: Hearth) -> Starlette:
         return JSONResponse(
             await do(hearth.circle, await do(world.show, who.me, who.via, circle.id, shown=shown), who.me)
         )
+
+    async def offers(request: Request) -> Response:
+        """Offer something in a circle, or change it (`POST`); everything offered there (`GET`)."""
+        who = await caller(request)
+        circle = await circle_of(who, request)
+        if request.method == "POST":
+            given = await json_of(request)
+            command = given.get("command") or []
+            if not isinstance(command, list):
+                msg = '`command` is a list of words, as `["uv", "run", "server"]`'
+                raise Refused(msg, 422)
+            circle = await do(
+                world.offer,
+                who.me,
+                who.via,
+                circle.id,
+                str(given.get("name") or ""),
+                about=str(given.get("about") or ""),
+                folder=text_or_none(given.get("folder")),
+                command=[str(w) if isinstance(w, str) else w for w in command],
+            )
+        return JSONResponse((await do(hearth.circle, circle, who.me))["offers"])
+
+    async def unoffer(request: Request) -> Response:
+        who = await caller(request)
+        circle = await circle_of(who, request)
+        changed = await do(world.unoffer, who.me, who.via, circle.id, request.path_params["name"])
+        return JSONResponse((await do(hearth.circle, changed, who.me))["offers"])
+
+    async def offered(request: Request) -> Response:
+        """Everything offered wherever the caller sees what's made, each with where."""
+        who = await caller(request)
+
+        def listed() -> list[dict[str, Any]]:
+            return [
+                hearth.offered(name, each) | {"circle": {"id": c, "name": world.title(c, who.me)}}
+                for c, name, each in world.offers_for(who.me)
+            ]
+
+        return JSONResponse(await do(listed))
+
+    async def word(request: Request) -> Response:
+        """A word for yourself, from something of yours, called as it calls itself."""
+        who = await caller(request)
+        given = await json_of(request)
+        event = await do(world.word, who.me, who.via, str(given.get("from") or ""), str(given.get("text") or ""))
+        return JSONResponse({"n": event.n})
 
     async def serving(request: Request) -> Response:
         """Whether what someone serves is shown to the caller, and where: what an app that serves it asks before it
@@ -1226,6 +1306,7 @@ def app(hearth: Hearth) -> Starlette:
             route("/me/heeding", heeding, "GET", "POST"),
             route("/me/tell", tell, "POST"),
             route("/me/told", told_host),
+            route("/me/word", word, "POST"),
             route("/accounts", accounts, "GET", "POST"),
             route("/accounts/{who}/logins", account_login, "POST"),
             route("/accounts/{who}/invite", account_invite, "POST"),
@@ -1238,6 +1319,9 @@ def app(hearth: Hearth) -> Starlette:
             route("/circles/{circle}/leave", leave, "POST"),
             route("/circles/{circle}/ask", ask, "POST"),
             route("/circles/{circle}/show", show, "POST"),
+            route("/circles/{circle}/offers", offers, "GET", "POST"),
+            route("/circles/{circle}/offers/{name}", unoffer, "DELETE"),
+            route("/offers", offered),
             route("/accounts/{who}/serving", serving),
             route("/accounts/{who}/visit", visit, "POST"),
             route("/visits/check", visit_check, "POST"),

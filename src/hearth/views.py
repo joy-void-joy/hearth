@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import shutil
 import threading
 import unicodedata
@@ -41,7 +42,7 @@ from datetime import datetime
 from pathlib import Path
 
 from hearth.repo import PLAIN, PROGRAM, Change, Entry, GitFailed, Repo, blob_id
-from hearth.world import FILE_AT_MOST, Event, Message, Refused, Scope, World, good_path, now
+from hearth.world import FILE_AT_MOST, Event, Message, Offered, Refused, Scope, World, good_path, now
 
 NOBODY = "0" * 40
 WRITTEN_HERE = ("README.md", "talk")
@@ -224,7 +225,25 @@ class Views:
         lines += ["", "## Who's in it", "", *(f"- {self._who(m)}" for m in found.members)]
         if found.shows and world.sees_files(who, ("circle", circle)):
             lines += ["", "## Shown here", "", *(f"- what {self._who(a)} serves" for a in found.shows)]
+        if (offered := world.offered_in(circle)) and world.sees_files(who, ("circle", circle)):
+            lines += [
+                "",
+                "## Offered here",
+                "",
+                "MCP servers, for whoever sees what's made here to take, if they'd like them.",
+                "",
+                *(self._offered(name, each) for name, each in offered.items()),
+            ]
         return "\n".join(lines) + "\n"
+
+    def _offered(self, name: str, each: Offered) -> str:
+        by = f"@{self.world.accounts[each.by].name}"
+        about = f": {' '.join(each.about.split())}" if each.about else ""
+        if each.folder is None:
+            how = f"{by} serves it, so it runs where they do"
+        else:
+            how = f"its code is in `{each.folder}/` here, which each who takes it runs as their own, with `{shlex.join(each.command)}`"
+        return f"- `{name}`, offered by {by}{about} ({how})"
 
     def _talk(self, who: int, circle: int) -> dict[str, File]:
         """What was said in a circle, as someone sees it, by day."""

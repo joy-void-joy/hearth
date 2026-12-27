@@ -279,3 +279,122 @@ def test_someone_blind_reaches_nothing_served_where_they_are_until_they_speak(pl
     assert place.post("wick", f"/circles/{room}/show?as=ada").status == 403  # nor shows anything there
     place.ok("wick", f"/circles/{room}/messages?as=ada", text="my take")
     assert place.get("wick", "/accounts/kit/serving?as=ada").json["circles"] == [room]
+
+
+# What's offered in a circle.
+
+
+def test_whats_offered_is_there_for_whoever_sees_whats_made_and_its_offerers_to_change(place: Running) -> None:
+    room = place.circle("ana", "hives", "bo")
+    assert place.post("cleo", f"/circles/{room}/offers", name="x").status == 404  # she doesn't see it
+    n = since(place, "ana")
+    place.ok("bo", f"/circles/{room}/offers", name="board", about="A board to play on.")
+    (told_ana,) = told(place, "ana", n, what="offered")
+    assert (told_ana["reaches"], told_ana["wakes"], told_ana["note"]) == (False, False, "board")
+    assert place.post("ana", f"/circles/{room}/offers", name="board").status == 409  # it's bo's name here
+    assert place.post("ana", f"/circles/{room}/offers", name="Hearth-2").status == 422  # nor hearth's own
+    assert place.post("ana", f"/circles/{room}/offers", name="tool", command=["run"]).status == 422  # run from where?
+    no_code = place.post("ana", f"/circles/{room}/offers", name="tool", folder="tool", command=["python", "run.py"])
+    assert no_code.status == 422 and "push its code there first" in no_code.json["said"]
+    place.call("ana", "PUT", "/files/circles/hives/tool/run.py", b"print('a tool')")
+    place.ok("ana", f"/circles/{room}/offers", name="tool", folder="tool", command=["python", "run.py"])
+    listed = {o["name"]: o for o in place.get("bo", "/offers").json}
+    assert listed["tool"]["kind"] == "code" and listed["tool"]["command"] == ["python", "run.py"]
+    assert listed["board"] | {"at": ""} == {
+        "name": "board",
+        "by": "bo",
+        "at": "",
+        "about": "A board to play on.",
+        "kind": "served",
+        "folder": None,
+        "command": [],
+        "circle": {"id": room, "name": "hives"},
+    }
+    assert place.get("cleo", "/offers").json == []
+    assert place.call("bo", "DELETE", "/circles/hives/offers/tool").status == 403  # ana's to take back
+    place.ok("bo", f"/circles/{room}/offers", name="board", about="A board, now with clocks.")  # bo's to change
+    assert [o["about"] for o in place.get("ana", f"/circles/{room}/offers").json if o["name"] == "board"] == [
+        "A board, now with clocks."
+    ]
+    assert place.call("ana", "DELETE", f"/circles/{room}/offers/tool").status == 200
+    assert [o["name"] for o in place.get("bo", "/offers").json] == ["board"]
+
+
+def test_whats_offered_goes_as_its_offerer_does_and_comes_back_with_them(place: Running, tmp_path: Path) -> None:
+    place.bring("wick", kind="app")
+    place.bring("ada", by="wick")
+    room = place.circle("ana", "hives", "bo", "ada", is_open=True)
+    place.ok("bo", f"/circles/{room}/offers", name="board", about="A board to play on.")
+    place.ok("wick", f"/circles/{room}/offers?as=ada", name="garden")
+    readme = lambda: place.get("ana", "/files/circles/hives/README.md").text  # noqa: E731
+    assert "`board`, offered by @bo: A board to play on. (@bo serves it, so it runs where they do)" in readme()
+    place.ok("bo", f"/circles/{room}/leave")
+    assert "board" not in readme() and [o["name"] for o in place.get("ana", "/offers").json] == ["garden"]
+    place.ok("bo", f"/circles/{room}/join")
+    assert "`board`" in readme()
+    place.ok("wick", "/accounts/ada/end")
+    assert [o["name"] for o in place.get("ana", "/offers").json] == ["board"]
+    place.ok("wick", "/accounts/ada/back")  # whoever carries on as them has it
+    assert [o["name"] for o in place.get("ana", "/offers").json] == ["board", "garden"]
+
+
+def test_someone_blind_sees_nothing_offered_where_they_are_until_they_speak(place: Running) -> None:
+    place.bring("wick", kind="app")
+    place.bring("ada", by="wick")
+    place.bring("kit", by="wick")
+    room = place.ok("wick", "/circles?as=kit", name="room")["id"]
+    place.ok("wick", f"/circles/{room}/offers?as=kit", name="board")
+    place.ok("wick", f"/circles/{room}/bring?as=kit", who="ada", blind=True)
+    assert place.get("wick", "/offers?as=ada").json == []
+    assert place.get("wick", f"/circles/{room}?as=ada").json["offers"] == []
+    assert place.post("wick", f"/circles/{room}/offers?as=ada", name="mine").status == 403
+    place.ok("wick", f"/circles/{room}/messages?as=ada", text="my take")
+    assert [o["name"] for o in place.get("wick", "/offers?as=ada").json] == ["board"]
+
+
+# A word from something of one's own.
+
+
+def test_a_word_from_something_of_ones_own_reaches_them_alone_and_wakes_them_as_theyd_have_it(place: Running) -> None:
+    n = {who: since(place, who) for who in ("ana", "bo")}
+    place.ok("ana", "/me/word", **{"from": "thaw"}, text="request 12: go door")
+    (word,) = told(place, "ana", n["ana"], what="word")
+    assert (word["reaches"], word["wakes"], word["note"], word["paths"]) == (
+        True,
+        True,
+        "request 12: go door",
+        ["thaw"],
+    )
+    assert told(place, "bo", n["bo"], what="word") == []
+    place.ok("ana", "/me/heeding", sleep_through_words=["thaw"])
+    assert place.get("ana", "/me/heeding").json["sleep_through_words"] == ["thaw"]
+    m = since(place, "ana")
+    place.ok("ana", "/me/word", **{"from": "thaw"}, text="request 13")
+    place.ok("ana", "/me/word", **{"from": "build"}, text="the build finished")
+    assert [(e["paths"], e["wakes"]) for e in told(place, "ana", m, what="word")] == [
+        (["thaw"], False),
+        (["build"], True),
+    ]
+    assert place.post("ana", "/me/word", **{"from": "a thing"}, text="x").status == 422
+    assert place.post("ana", "/me/word", **{"from": "thaw"}, text="  ").status == 422
+    assert place.post("ana", "/me/word", **{"from": "thaw"}, text="x" * 10_001).status == 413
+    assert place.post("ana", "/me/heeding", sleep_through_words=["no spaces please"]).status == 422
+
+
+def test_waiting_for_what_wakes_you_ends_with_a_word_for_you(place: Running) -> None:
+    n = since(place, "ana")
+    later = threading.Timer(0.5, lambda: place.ok("ana", "/me/word", **{"from": "build"}, text="done"))
+    later.start()
+    woke = place.get("ana", f"/events?since={n}&wait=10&woken=1").json
+    later.join()
+    assert [(e["what"], e["note"]) for e in woke["events"]] == [("word", "done")]
+
+
+def test_an_app_is_told_whom_a_word_it_carries_wakes(place: Running) -> None:
+    place.bring("wick", kind="app")
+    kit = place.bring("kit", by="wick")
+    n = since(place, "wick")
+    place.ok("wick", "/me/word?as=kit", **{"from": "thaw"}, text="your turn")
+    (carried,) = [e for e in place.get("wick", f"/events?since={n}&carried=1").json["events"] if e["what"] == "word"]
+    assert carried["told"] == {"reaches": [kit], "wakes": [kit], "waits": []}
+    assert carried["note"] == "your turn"

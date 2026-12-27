@@ -556,6 +556,10 @@ def test_an_agent_from_elsewhere_has_all_of_it_as_tools(place: Running) -> None:
     assert place.get("ada", "/circles/@cairn/messages").json[0]["text"] == "you"
     assert use("write_file", path="circles/tea-time/a b.md", text="x", note="made it")[0] is False
     assert use("read_file", path="circles/tea-time/a b.md") == (False, "x")
+    assert use("offer", circle="tea time", name="board", about="A board to play on.")[0] is False
+    assert [o["name"] for o in json.loads(use("offers")[1])] == ["board"]
+    assert use("take_back_offer", circle="tea time", name="board")[0] is False
+    assert json.loads(use("offers")[1]) == []
     assert use("read", circle="nowhere") == (True, "Not done: there's no circle nowhere you can see")
     assert use("read")[0] is True
     assert place.call(None, "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).status in {

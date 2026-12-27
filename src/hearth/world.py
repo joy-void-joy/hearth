@@ -39,6 +39,17 @@ theirs (`Heeding`): whose words wait until they want them, whose, or where, reac
 them without waking them, and how long a burst settles first. That shapes what's
 told to them, never what they can read, and nobody else is told of it.
 
+**What's offered in a circle** (`Circle.offers`, `offer`) is an MCP server,
+there for whoever sees what's made there to take: code in a folder of that
+circle's, which each who takes it runs as their own, or something its offerer
+serves, through whatever app serves them. It's whoever offered it's to change or
+take back, and it's there while they're in that circle: as they leave or end,
+it's gone, and back if they come again, or someone carries on as them.
+
+**Something of someone's own** (a server, a long build) may have a word for them
+(`word`), told to them alone. It reaches them as what's said to them does, and
+wakes them unless they sleep through what it calls itself (`Heeding`).
+
 **Whoever runs hearth** may go by an account here (`runs`). What someone tells
 them, of what got in their way, how it is for them, or what they'd rather
 (`telling`), is said in their one-to-one, and stays open until they answer it.
@@ -84,6 +95,15 @@ TELLINGS = ("friction", "how_it_felt", "rather")
 MENTION = re.compile(r"(?<![\w@])@([\w](?:[\w.-]{0,30}[\w-]))")
 """Someone named in what's said: `@ada`."""
 DEBOUNCE_AT_MOST = 3600.0
+THING = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
+"""What an offered server, or something with a word for its own, is called: 1 to 32 letters, digits, `-` and `_`,
+as MCP clients take a server's name into its tools' names."""
+HEARTHS = re.compile(r"hearth(-\d+)?", re.IGNORECASE)
+"""What hearth's own tools are called, wherever someone takes them: nothing offered goes by it."""
+COMMAND_AT_MOST = 4096
+"""How long what starts something offered may be, all its words together."""
+WORD_AT_MOST = 10_000
+"""How long a word from something of someone's own may be: a note of what happened, not the whole of it."""
 ABOUT_AT_MOST = 500
 """How much someone says of themselves: a few lines, shown wherever they're listed."""
 WORDS_AT_MOST = 100_000
@@ -155,6 +175,22 @@ class Circle:
     shows: Mapping[int, str] = field(default_factory=dict)
     """Whose own served things are shown here, and since when: whoever sees what's made here reaches them, through
     whatever app serves them."""
+    offers: Mapping[str, Offered] = field(default_factory=dict)
+    """The MCP servers offered here, by name: there while whoever offered each is here (`World.offered_in`)."""
+
+
+@dataclass(frozen=True)
+class Offered:
+    """An MCP server someone offers in a circle, for whoever sees what's made there to take. With a `folder` of the
+    circle's and the `command` that starts it there, it's code, which each who takes it runs as their own. With
+    neither, it's something its offerer serves, through whatever app serves them."""
+
+    by: int
+    at: str
+    about: str = ""
+    """What it is, and anything worth knowing before taking it, in its offerer's words."""
+    folder: str | None = None
+    command: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -192,14 +228,17 @@ class Message:
 @dataclass(frozen=True)
 class Heeding:
     """How what's told reaches someone, theirs alone: whose words wait until they want them (`quiet`, with the last
-    event before each was quieted), whose, or where, reach them without waking them (`asleep_to`, `asleep_in`), and
-    for how long a burst settles before it wakes them (`debounce`, in seconds)."""
+    event before each was quieted), whose, or where, or from what of their own, reach them without waking them
+    (`asleep_to`, `asleep_in`, `asleep_to_words`), and for how long a burst settles before it wakes them (`debounce`,
+    in seconds)."""
 
     who: int
     quiet: Mapping[int, int] = field(default_factory=dict)
     asleep_to: tuple[int, ...] = ()
     asleep_in: tuple[int, ...] = ()
     debounce: float = 0.0
+    asleep_to_words: tuple[str, ...] = ()
+    """What of their own, by what it calls itself, has words that reach them without waking them."""
 
 
 @dataclass(frozen=True)
@@ -217,8 +256,8 @@ type Record = Account | Circle | Message | Heeding | Unsaid
 class Event:
     n: int
     what: str
-    """`came`, `renamed`, `about`, `ended`, `back`, `login`, `runs`, `heeding`, `kept`; `opened`, `changed`, `joined`, `left`,
-    `brought`, `asked`, `shows`; `said`, `edited`, `withdrawn`, `reacted`, `answered`, `may_quote`, `let_quote`; `conversation`,
+    """`came`, `renamed`, `about`, `ended`, `back`, `login`, `runs`, `heeding`, `kept`, `word`; `opened`, `changed`, `joined`,
+    `left`, `brought`, `asked`, `shows`, `offered`, `unoffered`; `said`, `edited`, `withdrawn`, `reacted`, `answered`, `may_quote`, `let_quote`; `conversation`,
     `taken_back`; `files`, `forgot`."""
     who: int
     via: int
@@ -228,7 +267,7 @@ class Event:
     message: int | None = None
     whom: int | None = None
     note: str = ""
-    """What whoever changed files said of it, or the emoji of a reaction."""
+    """What whoever changed files said of it, the emoji of a reaction, the name of what's offered, or a word."""
     paths: tuple[str, ...] = ()
 
     @property
@@ -241,8 +280,8 @@ class Event:
         return ("circle", self.circle) if self.circle is not None else ("account", self.whom or self.who)
 
 
-NOTED = {"files", "reacted", "may_quote", "let_quote", "conversation", "shows"}
-OWN = {"login", "files", "heeding", "kept"}
+NOTED = {"files", "reacted", "may_quote", "let_quote", "conversation", "shows", "offered", "unoffered", "word"}
+OWN = {"login", "files", "heeding", "kept", "word"}
 """What's about an account that's told to that account alone."""
 """The events that say something more."""
 GITS_OWN = re.compile(r"\.git([ .:\\].*)?|git~\d.*", re.DOTALL)
@@ -354,12 +393,14 @@ class World:
                 by_id = {
                     each: {int(k): v for k, v in data.get(each, {}).items()} for each in ("members", "blind", "shows")
                 }
-                self._keep(Circle(**{**data, **by_id}))
+                offers = {
+                    k: Offered(**{**v, "command": tuple(v["command"])}) for k, v in data.get("offers", {}).items()
+                }
+                self._keep(Circle(**{**data, **by_id, "offers": offers}))
             elif rest == "heeding.json":
                 quiet = {int(k): v for k, v in data["quiet"].items()}
-                self._keep(
-                    Heeding(**{**data, "quiet": quiet, **{k: tuple(data[k]) for k in ("asleep_to", "asleep_in")}})
-                )
+                lists = {k: tuple(data.get(k, ())) for k in ("asleep_to", "asleep_in", "asleep_to_words")}
+                self._keep(Heeding(**{**data, "quiet": quiet, **lists}))
             elif rest == "unsaid.json":
                 self._keep(Unsaid(who=data["who"], kept=tuple(data["kept"])))
             else:
@@ -710,7 +751,7 @@ class World:
             return self.sees_message(who, event.message)
         if event.what == "taken_back":
             return self.sees(who, event.circle) or bool(self.quoted_from(who, event.circle))
-        if event.what == "files":
+        if event.what in {"files", "offered", "unoffered"}:
             return self.sees_files(who, ("circle", event.circle))
         return self.sees(who, event.circle)
 
@@ -732,7 +773,11 @@ class World:
     def reached(self, event: Event) -> set[int]:
         """Whom something reaches, rather than only being there for them to read: those in the circle where it's said,
         and whoever it names or answers, where they read it; whose message is reacted to; whoever is brought into a
-        circle, or asked about their words, or answered. Never whoever did it, nor anyone who has ended."""
+        circle, or asked about their words, or answered; whoever something of their own has a word for. Never whoever did
+        it, but for that word, nor anyone who has ended."""
+        if event.what == "word":
+            whom = self.accounts.get(event.whom or 0)
+            return {whom.id} if whom is not None and whom.ended is None else set()
         message = self.messages.get(event.message or 0)
         if event.what in {"said", "edited", "withdrawn"} and message is not None:
             found = set(self.circles[message.circle].members) | self.named_in(message.text)
@@ -760,13 +805,16 @@ class World:
         return since is not None and event.n > since
 
     def wakes(self, who: int, event: Event) -> bool:
-        """Whether what reaches someone wakes them, as they'd have it: what's said, and what's asked or brought to them.
-        Not what an app says of its own, which is of what happened; nor what waits; nor what comes from whoever, or
-        wherever, they sleep through, but for what names or answers them there."""
+        """Whether what reaches someone wakes them, as they'd have it: what's said, and what's asked or brought to them,
+        and a word from something of their own. Not what an app says of its own, which is of what happened; nor what
+        waits; nor what comes from whoever, or wherever, or whatever of their own, they sleep through, but for what
+        names or answers them there."""
         if who not in self.reached(event) or self.waits(who, event):
             return False
         if event.what in {"opened", "brought", "may_quote", "let_quote"}:
             return True
+        if event.what == "word":
+            return event.paths[0] not in (self.heeding.get(who) or Heeding(who)).asleep_to_words
         message = self.messages.get(event.message or 0)
         if message is None or event.what not in {"said", "edited"}:
             return False
@@ -786,6 +834,7 @@ class World:
         asleep_to: Sequence[int] | None = None,
         asleep_in: Sequence[int] | None = None,
         debounce: float | None = None,
+        asleep_to_words: Sequence[str] | None = None,
     ) -> tuple[Heeding, list[int]]:
         """Change how what's told reaches someone: each part given says all of that part. Return how it is now, and
         what waited that comes now: the words of those no longer quieted, said while they were."""
@@ -803,6 +852,11 @@ class World:
                 new = replace(new, asleep_in=tuple(sorted(set(asleep_in))))
             if debounce is not None:
                 new = replace(new, debounce=min(max(0.0, float(debounce)), DEBOUNCE_AT_MOST))
+            if asleep_to_words is not None:
+                if odd := [w for w in asleep_to_words if not THING.fullmatch(str(w))]:
+                    msg = f"`{odd[0]}` isn't what anything with a word for you calls itself: {THING.pattern}"
+                    raise Refused(msg, 422)
+                new = replace(new, asleep_to_words=tuple(sorted({str(w) for w in asleep_to_words})))
             if new == was:
                 return new, []
             lifted = [f"{a}:{n}" for a, n in was.quiet.items() if a not in new.quiet]
@@ -1141,6 +1195,128 @@ class World:
             new = replace(found, shows=shows)
             self._write("shows", who=who, via=via, circle=circle, note="yes" if shown else "no", records=[new])
             return new
+
+    def offered_in(self, circle: int) -> dict[str, Offered]:
+        """What's offered in a circle now, by name: by those in it who haven't ended."""
+        found = self.circles[circle]
+        return {
+            name: each
+            for name, each in sorted(found.offers.items())
+            if each.by in found.members and self.accounts[each.by].ended is None
+        }
+
+    def offers_for(self, who: int) -> list[tuple[int, str, Offered]]:
+        """What's offered wherever someone sees what's made: each one's circle, its name, and it."""
+        return [
+            (c.id, name, each)
+            for c in self.circles.values()
+            if self.sees_files(who, ("circle", c.id))
+            for name, each in self.offered_in(c.id).items()
+        ]
+
+    def offer(
+        self,
+        who: int,
+        via: int,
+        circle: int,
+        name: str,
+        *,
+        about: str = "",
+        folder: str | None = None,
+        command: Sequence[str] = (),
+    ) -> Circle:
+        """Offer an MCP server in a circle you're in, and see what's made in, for whoever sees what's made there to take:
+        code in a folder of the circle's, with what starts it there, which each who takes it runs as their own; or,
+        with neither, something you serve, through whatever app serves you. Offering it again changes it. A name is
+        one offer a circle, its offerer's alone to change or take back while they're there."""
+        with self.lock:
+            found = self.circles.get(circle)
+            if found is None or not self.sees(who, circle):
+                msg = "there's no such circle you can see"
+                raise Refused(msg, 404)
+            if who not in found.members or self.blind_in(who, circle) is not None:
+                why = "join it first" if who not in found.members else "say something there first"
+                msg = f"you offer something where you're in, and see what's made: {why}"
+                raise Refused(msg)
+            if not THING.fullmatch(name) or HEARTHS.fullmatch(name):
+                msg = f"{name} won't do as what something offered is called: 1 to 32 letters, digits, `-` and `_`, and not `hearth`"
+                raise Refused(msg, 422)
+            was = found.offers.get(name)
+            if was is not None and was.by != who and name in self.offered_in(circle):
+                msg = f"@{self.accounts[was.by].name} offers {name} here already: give yours another name"
+                raise Refused(msg, 409)
+            lines = ["".join(c for c in line if not unseen(c)).rstrip() for line in about.strip().splitlines()]
+            said = "\n".join(lines).strip()
+            if len(said) > ABOUT_AT_MOST:
+                msg = (
+                    f"what's said of something offered is {ABOUT_AT_MOST} characters at most, and this is {len(said):,}"
+                )
+                raise Refused(msg, 413)
+            words = tuple(command)
+            if folder is not None:
+                folder = good_path(folder.strip("/") or "/")
+                if not any(p.startswith(f"{folder}/") for p in self.files[("circle", circle)]):
+                    msg = f"there's nothing in `{folder}/` here to run: push its code there first"
+                    raise Refused(msg, 422)
+                if not words or any(not isinstance(w, str) or not w or "\0" in w for w in words):
+                    msg = (
+                        'say what starts it, from its folder: `command`, a list of words, as `["uv", "run", "server"]`'
+                    )
+                    raise Refused(msg, 422)
+                if sum(len(w) for w in words) > COMMAND_AT_MOST:
+                    msg = f"what starts it is {COMMAND_AT_MOST:,} characters at most"
+                    raise Refused(msg, 413)
+            elif words:
+                msg = "what starts something offered runs from a folder here: name the `folder` its code is in"
+                raise Refused(msg, 422)
+            at = was.at if was is not None and was.by == who else now()
+            new_offer = Offered(by=who, at=at, about=said, folder=folder, command=words)
+            if was == new_offer and name in self.offered_in(circle):
+                return found
+            new = replace(found, offers={**found.offers, name: new_offer})
+            self._write("offered", who=who, via=via, circle=circle, note=name, records=[new])
+            return new
+
+    def unoffer(self, who: int, via: int, circle: int, name: str) -> Circle:
+        """Take back what you offered in a circle."""
+        with self.lock:
+            found = self.circles.get(circle)
+            if found is None or not self.sees(who, circle):
+                msg = "there's no such circle you can see"
+                raise Refused(msg, 404)
+            was = self.offered_in(circle).get(name)
+            if was is None or not self.sees_files(who, ("circle", circle)):
+                msg = f"nothing is offered as {name} there"
+                raise Refused(msg, 404)
+            if was.by != who:
+                msg = f"{name} is @{self.accounts[was.by].name}'s to take back"
+                raise Refused(msg)
+            new = replace(found, offers={k: v for k, v in found.offers.items() if k != name})
+            self._write("unoffered", who=who, via=via, circle=circle, note=name, records=[new])
+            return new
+
+    def word(self, who: int, via: int, given: str, text: str) -> Event:
+        """A word for someone from something of their own, called as it calls itself (`given`): a server of theirs, a
+        long build. It's told to them alone, and wakes them unless they sleep through what it's called. It's kept in
+        hearth's history, as everything is."""
+        with self.lock:
+            account = self.accounts[who]
+            if not THING.fullmatch(given):
+                msg = f"`{given}` won't do as what something with a word for you is called: {THING.pattern}"
+                raise Refused(msg, 422)
+            said = text.replace("\0", "").strip()
+            if not said:
+                msg = "a word has something in it"
+                raise Refused(msg, 422)
+            if len(said) > WORD_AT_MOST:
+                msg = (
+                    f"a word is {WORD_AT_MOST:,} characters at most, and this is {len(said):,}: put the rest in a file"
+                )
+                raise Refused(msg, 413)
+            if account.ended is not None:
+                msg = f"nobody is behind {account.name} now"
+                raise Refused(msg)
+            return self._write("word", who=who, via=via, whom=who, note=said, paths=[given], records=[account])
 
     def ask(self, who: int, via: int, given: int | str) -> None:
         """Ask those in a closed circle to be let in. Whether there is one by that name isn't said, nor shown by
