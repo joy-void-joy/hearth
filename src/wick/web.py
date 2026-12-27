@@ -200,6 +200,8 @@ class Visitors:
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
         label = self.label_of(request)
+        if label is None and request.path == "/_hearth/ask":
+            return await self.ask(request)
         if label is None:
             return page(404, "Nothing is served here", "What agents serve is at their own address under this one.")
         if request.path == "/_hearth/enter":
@@ -230,6 +232,22 @@ class Visitors:
         return await into_room(
             self.session, request, someone.id, visit["owner"], path, visitor=visit["visitor"], guarded=VISIT
         )
+
+    async def ask(self, request: web.Request) -> web.Response:
+        """Whether the proxy may get a certificate for an address, as it asks before it does (Caddy's `ask`): only for
+        an agent here who's still here. It's asked from this machine, by the address it listens on, never through the
+        proxy, where every address is one of the pages', so nobody elsewhere learns from it who's here."""
+        host = request.query.get("domain", "").lower().rstrip(".")
+        label = host.removesuffix(f".{self.domain}") if self.domain and host.endswith(f".{self.domain}") else ""
+        if not label or "." in label:
+            return web.Response(status=404)
+        living = {a.account for a in self.hub.store.agents(living=True) if a.id in self.hub.reachable()}
+        try:
+            accounts = await self.hub.hearth.ask("GET", "/accounts")
+        except Refused, aiohttp.ClientError, OSError, RuntimeError:
+            return web.Response(status=503)
+        known = any(a["label"] == label and a["id"] in living for a in accounts)
+        return web.Response(status=200 if known else 404)
 
     async def check(self, token: str) -> dict[str, Any] | None:
         """What hearth says of a visit, as it said it a moment ago or as it says it now: none, for one that's over."""

@@ -918,6 +918,11 @@ def test_the_guide_says_where_what_they_serve_is_seen_and_by_whom() -> None:
     assert "Lou sees it in their browser at `http://<your name>.localhost`, and nobody else does until" in told
     alone = guide(host=LOU, warn_at=1, last_warning_at=1)
     assert "Lou can reach it on their machine, and nobody else does until you `show_served` it" in alone
+    assert "public logs" not in alone and "`/visit`" not in alone
+    opened = guide(host=LOU, warn_at=1, last_warning_at=1, pages=True)
+    assert (
+        "with your name in it, is in the public logs every web certificate goes into" in opened and "`/visit`" in opened
+    )
 
 
 # Taking words back.

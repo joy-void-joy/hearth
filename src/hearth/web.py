@@ -144,6 +144,7 @@ class Hearth:
             "ended": account.ended,
             "closed": account.closed,
             "runs": account.runs,
+            "label": label(account.name),
         }
 
     def circle(self, circle: Circle, viewer: int) -> dict[str, Any]:

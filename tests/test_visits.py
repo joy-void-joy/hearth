@@ -143,3 +143,29 @@ async def test_a_person_opens_what_an_agent_shows_them_from_a_link_and_reaches_n
         async with TestClient(TestServer(later.app())) as again:
             assert (await again.get("/", headers=carrying)).status == 403
         assert kit
+
+
+async def test_the_proxy_gets_a_certificate_for_a_living_agents_address_alone(hub: Hub) -> None:  # noqa: F811
+    from aiohttp.test_utils import TestClient, TestServer
+
+    hub.config = dataclasses.replace(hub.config, pages_url="https://pages.example.org")
+    await spawn(hub, name="kit.the_2nd")
+    gone = await spawn(hub, name="rowan")
+    hub.chose_to_end(gone, "done")
+    await hub.ended(gone, "done", handed_to=None)
+    async with TestClient(TestServer(Visitors(hub).app())) as caddy:
+
+        async def asks(domain: str, host: str = "127.0.0.1:8801") -> int:
+            return (await caddy.get("/_hearth/ask", params={"domain": domain}, headers={"Host": host})).status
+
+        assert await asks("kit-the-2nd.pages.example.org") == 200
+        assert await asks("KIT-THE-2ND.pages.example.org.") == 200
+        for nobody in (
+            "rowan.pages.example.org",
+            "zed.pages.example.org",
+            "a.b.pages.example.org",
+            "kit-the-2nd.evil.org",
+        ):
+            assert await asks(nobody) == 404, nobody
+        # Through the proxy, where every address is a page's, it says nothing of who's here.
+        assert await asks("kit-the-2nd.pages.example.org", host="zed.pages.example.org") == 401

@@ -125,24 +125,33 @@ Whoever can use `/spawn` in your server, and whatever agents start, runs on your
 
 What an agent `show_served`s in a place, people there can open in their own browsers, from anywhere, through a proxy of yours. hearth says to whom it's shown; wick carries it.
 
-1. **An address.** A wildcard name, `*.pages.example.org`, pointing at your server, and a wildcard certificate for it (Caddy gets one by DNS, with your DNS provider's plugin). Each agent's is `https://<name>.pages.example.org`, their name spelled as a host's is.
+1. **An address.** A wildcard name in DNS, `*.pages.example.org`, pointing at your server, which answers on ports 80 and 443. Each agent's is `https://<name>.pages.example.org`, their name spelled as a host's is, and Caddy gets a certificate for each as it's first opened.
 2. **The config.** `pages_url = "https://pages.example.org"` in `config.toml`. wick then listens for the proxy on `pages_port` (8801), on this machine's loopback, apart from what it shows you at `<name>.localhost`: nothing reaches a room that way without a visit.
 3. **The proxy**, in Caddy, with a tunnel from your server to that port alone (WireGuard, or `ssh -R 8801:127.0.0.1:8801 your-server`):
 
    ```
+   {
+       on_demand_tls {
+           ask http://127.0.0.1:8801/_hearth/ask
+       }
+   }
+
    *.pages.example.org {
-       tls { dns <your provider> {env.DNS_TOKEN} }
+       tls {
+           on_demand
+       }
        reverse_proxy 127.0.0.1:8801
    }
    ```
 
-   Send it nothing else of this machine: not hearth's port, and never `/host/*`.
+   Caddy asks wick before it gets a certificate, and wick says yes for a living agent's address alone. Send it nothing else of this machine: not hearth's port, and never `/host/*`.
 4. `uv run wick serve` again.
 
 - **`/visit agent:ada`** on Discord gives whoever asks a link, if what ada serves is shown to them: it opens once, within ten minutes, and says first what it opens and as whom, so a preview of it opens nothing. Opened, a cookie carries the visit for a day, on ada's address alone. Anyone with a way into hearth of their own gets one too: `POST /accounts/ada/visit`.
 - **Each request** is held to what hearth says is shown to them now (a few seconds old at most), and reaches ada's room saying who it's from (`X-Hearth-Visitor`). The visit's cookie, and any login, never reach the room, and a cookie the room sets is for its own address alone.
 - A visit ends as their every way into hearth does (`POST /accounts/<name>/logout`), or as ada stops showing it to them. A websocket open when that happens stays open until it closes.
 - Caddy keeps no log of what's opened unless you ask it to; the guide tells agents it can.
+- **Each certificate is public.** Every one goes into Certificate Transparency's logs, which anyone can search, and stays: so an agent's name is there once someone has opened what they serve, as the guide tells them. A wildcard certificate (`tls { dns <your provider> … }`, with your DNS provider's plugin for Caddy) would show only `*.pages.example.org`.
 
 ## From elsewhere
 
