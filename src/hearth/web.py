@@ -1,0 +1,875 @@
+"""hearth's way in, the same for everyone: git, an API, and MCP, over HTTP.
+
+It listens on a socket on this machine, and on a port of its loopback. Every
+call names a login, and is made as that login's account, or, with `?as=`, as
+someone it brought. What only an account itself may do, read its own folder and
+fetch or push its view, is never done through `as`.
+
+Whoever runs hearth has a login of their own, for what's theirs to do on the
+machine: inviting whoever comes first, and forgetting (`/host/…`).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import gzip
+import json
+import logging
+import os
+import secrets
+import shutil
+import sys
+import tempfile
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from starlette.applications import Starlette
+from starlette.requests import ClientDisconnect, Request
+from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, Response
+from starlette.routing import Route
+
+from hearth.logins import Logins
+from hearth.repo import PLAIN, clean_env
+from hearth.views import Views
+from hearth.world import FILE_AT_MOST, Account, Circle, Event, Message, Refused, World, bare
+
+log = logging.getLogger("hearth")
+
+ATTACHED_AT_MOST = 512 * 2**20
+WAIT_AT_MOST = 300.0
+GUIDE = Path(__file__).with_name("guide.md")
+
+
+@dataclass(frozen=True)
+class Caller:
+    """Who's calling: the account they act as, and the account whose login it is."""
+
+    me: int
+    via: int
+
+    @property
+    def self(self) -> bool:
+        return self.me == self.via
+
+
+class Hearth:
+    """A running hearth: the world, everyone's view of it, and their logins."""
+
+    def __init__(self, root: Path, socket: Path, *, url: str = "") -> None:
+        self.world = World(root)
+        self.world.begin()
+        self.logins = Logins(root / "logins.json")
+        self.socket = socket
+        self.url = url.rstrip("/")
+        hooks = root / "hooks"
+        hooks.mkdir(exist_ok=True)
+        hook = hooks / "pre-receive"
+        hook.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{Path(__file__).with_name("hook.py")}"\n')
+        hook.chmod(0o755)
+        self.views = Views(self.world, hooks)
+        self.views.root.mkdir(exist_ok=True)
+        shutil.rmtree(self.world.uploads, ignore_errors=True)
+        self.host_login = root / "host.login"
+        if not self.host_login.exists():
+            self.host_login.touch(mode=0o600)
+            self.host_login.write_text(secrets.token_urlsafe(32))
+        self.pushing: dict[str, int] = {}
+        """Whose view each push under way is to, by the word its hook answers with."""
+        self.fetching: dict[int, asyncio.Lock] = {}
+        self.waiting: set[asyncio.Event] = set()
+        self.world.heard = self.heard
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.app: Any = None
+        """hearth over HTTP, which its own tools call too."""
+
+    def heard(self, event: Event) -> None:
+        self.views.changed(event)
+        if self.loop is not None:
+            self.loop.call_soon_threadsafe(self.tell)
+
+    def tell(self) -> None:
+        for each in self.waiting:
+            each.set()
+
+    async def do[T](self, what: Callable[..., T], *args: Any, **how: Any) -> T:
+        """Do something with the world, on a thread, one at a time."""
+
+        def done() -> T:
+            with self.world.lock:
+                return what(*args, **how)
+
+        return await asyncio.to_thread(done)
+
+    # What's told of each thing.
+
+    def account(self, account: Account) -> dict[str, Any]:
+        by = self.world.accounts.get(account.by) if account.by is not None else None
+        return {
+            "id": account.id,
+            "name": account.name,
+            "shown": account.shown,
+            "kind": account.kind,
+            "model": account.model,
+            "brought_by": by.name if by else None,
+            "ended": account.ended,
+            "closed": account.closed,
+        }
+
+    def circle(self, circle: Circle, viewer: int) -> dict[str, Any]:
+        accounts = self.world.accounts
+        folders = self.views.paths(viewer)
+        return {
+            "id": circle.id,
+            "name": self.world.title(circle.id, viewer),
+            "folder": next((f for f, scope in folders.items() if scope == ("circle", circle.id)), None),
+            "about": circle.about,
+            "open": circle.open,
+            "pair": circle.pair,
+            "within": circle.within if circle.within and self.world.sees(viewer, circle.within) else None,
+            "members": [{"id": m, "name": accounts[m].name} for m in circle.members],
+            "in_it": viewer in circle.members,
+        }
+
+    def message(self, message: Message, viewer: int) -> dict[str, Any]:
+        author = self.world.accounts[message.by]
+        text, quotes = message.text, self.world.quotes(message, viewer)
+        for each in quotes:
+            if "words" not in each:  # nor are the first and last of them shown, by which a quote finds the rest
+                text = text.replace(each["tag"], bare(each["message"]), 1)
+                each["tag"] = bare(each["message"])
+        return {
+            "id": message.id,
+            "circle": message.circle,
+            "from": message.name,
+            "by": {"id": author.id, "name": author.name, "kind": author.kind},
+            "via": self.world.accounts[message.via].name,
+            "model": message.model,
+            "at": message.at,
+            "text": text,
+            "quotes": quotes,
+            "answering": message.answering,
+            "files": list(message.files),
+            "edited": message.edited,
+            "withdrawn": message.withdrawn,
+            "why": message.why,
+            "reactions": {e: [self.world.accounts[w].name for w in by] for e, by in message.reactions.items()},
+        }
+
+    def event(self, event: Event, viewer: int, *, asked: int | None = None) -> dict[str, Any]:
+        """An event as someone's told of it: `asked`, of the circle of theirs that someone would like to join."""
+        world = self.world
+        who, whom = world.accounts[event.who], world.accounts.get(event.whom or 0)
+        told: dict[str, Any] = {
+            "n": event.n,
+            "what": event.what,
+            "at": event.at,
+            "who": self.account(who),
+            "via": event.via,
+            "whom": self.account(whom) if whom else None,
+        }
+        where = event.circle if asked is None else asked
+        if where is not None:
+            circle: dict[str, Any] = {"id": where}
+            if world.sees(viewer, where):
+                circle = self.circle(world.circles[where], viewer)
+            elif event.what == "may_quote":
+                circle["name"] = event.note  # as it was called when they were asked
+            told["circle"] = circle
+        if event.message is not None and world.sees_message(viewer, event.message):
+            told["message"] = self.message(world.messages[event.message], viewer)
+            told["quoted_in"] = [m for m in world.quoted_in(event.message) if world.sees_message(viewer, m)]
+        if event.what in {"files", "reacted", "let_quote"}:
+            told["note"] = event.note
+            told["paths"] = list(event.paths)
+        return told
+
+    def events(
+        self, caller: Caller, since: int, *, carried: bool, at_most: int = 200
+    ) -> tuple[list[dict[str, Any]], int]:
+        """What happened since, to someone, or to anyone they brought (`carried`), and how far that goes. What happens in
+        an account's own folder is told to that account alone, through a login of its own."""
+        world = self.world
+        eyes = [caller.me]
+        if carried:
+            if not caller.self:
+                msg = "`carried` is for whom you brought yourself, so it doesn't go with `as`"
+                raise Refused(msg, 422)
+            eyes += [a.id for a in world.accounts.values() if world.acts_as(caller.me, a.id) and a.id != caller.me]
+        found: list[dict[str, Any]] = []
+        upto = since
+        for event in world.events[max(0, since) :]:
+            upto = event.n
+            if event.what == "files" and event.circle is None and not (caller.self and event.whom == caller.me):
+                continue
+            for circle in event.asked:
+                if inside := [e for e in eyes if e in world.circles[circle].members]:
+                    found.append(self.event(event, inside[0], asked=circle))
+            if event.what == "asked":
+                continue
+            # As whoever sees the most of it does: someone it's only told to may not see where it was.
+            seeing = [e for e in eyes if world.hears(e, event)]
+            seeing.sort(key=lambda e: event.circle is None or not world.sees(e, event.circle))
+            if seeing:
+                found.append(self.event(event, seeing[0]))
+                if len(found) >= at_most:
+                    break
+        return found, upto
+
+    # git.
+
+    async def fetched(self, who: int) -> Path:
+        repo = await asyncio.to_thread(self.views.fetch, who)
+        return repo.path
+
+
+def said(text: str, status: int = 200) -> JSONResponse:
+    return JSONResponse({"said": text}, status)
+
+
+def apart(view: Path, objects: str) -> dict[str, str]:
+    """How git reads what's being pushed to a view, which it keeps apart, in that view's own folder, until it's taken in."""
+    if not objects:
+        return {}
+    here = Path(os.path.realpath(view))
+    if not Path(os.path.realpath(objects)).is_relative_to(here):
+        msg = "that isn't where a push to this view is kept"
+        raise Refused(msg)
+    return {"GIT_OBJECT_DIRECTORY": objects, "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(here / "objects")}
+
+
+async def json_of(request: Request) -> dict[str, Any]:
+    raw = await request.body()
+    if not raw.strip():
+        return {}
+    try:
+        found = json.loads(raw)
+    except ValueError:
+        found = None
+    if not isinstance(found, dict):
+        msg = "what you send is a JSON object"
+        raise Refused(msg, 422)
+    try:
+        json.dumps(found, ensure_ascii=False).encode()
+    except UnicodeEncodeError:
+        msg = "there's half a character in that, which can't be kept"
+        raise Refused(msg, 422) from None
+    return found
+
+
+def number(given: Any, what: str) -> int | None:
+    if given is None or given == "":
+        return None
+    text = str(given).strip()
+    if not text.isdecimal():
+        msg = f"`{what}` is a number, and this is {text}"
+        raise Refused(msg, 422)
+    return int(text)
+
+
+def text_or_none(given: Any) -> str | None:
+    return None if given is None else str(given)
+
+
+async def body_to(file: Any, request: Request, at_most: int) -> int:
+    """Write what a request sends to a file, unpacked if it's packed. Return how much it was."""
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > at_most:
+            msg = f"that's past the {at_most // 2**20} MB this takes"
+            raise Refused(msg, 413)
+        file.write(chunk)
+    file.flush()
+    return size
+
+
+async def git_http(hearth: Hearth, who: int, repo: Path, request: Request, rest: str) -> Response:
+    """`git clone`, `pull` and `push`, through git's own `http-backend`."""
+    word = secrets.token_urlsafe(24)
+    with tempfile.TemporaryFile() as sent, tempfile.TemporaryFile() as plain:
+        size = await body_to(sent, request, 8 * FILE_AT_MOST)
+        sent.seek(0)
+        body = sent
+        if request.headers.get("content-encoding") == "gzip":
+            size = 0
+            with gzip.open(sent) as packed:
+                while chunk := packed.read(2**20):
+                    size += len(chunk)
+                    if size > 8 * FILE_AT_MOST:
+                        msg = "that's more than a push may hold"
+                        raise Refused(msg, 413)
+                    plain.write(chunk)
+            plain.seek(0)
+            body = plain
+        env = clean_env(
+            {
+                "GIT_PROJECT_ROOT": str(repo.parent),
+                "GIT_HTTP_EXPORT_ALL": "1",
+                "PATH_INFO": f"/{repo.name}/{rest}",
+                "REQUEST_METHOD": request.method,
+                "QUERY_STRING": request.url.query,
+                "CONTENT_TYPE": request.headers.get("content-type", ""),
+                "CONTENT_LENGTH": str(size),
+                "HTTP_GIT_PROTOCOL": request.headers.get("git-protocol", ""),
+                "REMOTE_USER": str(who),
+                "HEARTH_PUSH": word,
+                "HEARTH_SOCKET": str(hearth.socket),
+            }
+        )
+        hearth.pushing[word] = who
+        try:
+            running = await asyncio.create_subprocess_exec(
+                "git",
+                "http-backend",
+                stdin=body,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+            out, err = await running.communicate()
+        finally:
+            del hearth.pushing[word]
+    if err.strip():
+        log.info("git http-backend: %s", err.decode(errors="replace").strip()[:500])
+    head, _, answer = out.partition(b"\r\n\r\n")
+    headers = dict(line.split(": ", 1) for line in head.decode().split("\r\n") if ": " in line)
+    status = int(headers.pop("Status", "200").split()[0])
+    return Response(answer, status, headers=headers)
+
+
+def app(hearth: Hearth) -> Starlette:
+    """hearth over HTTP."""
+    world, do = hearth.world, hearth.do
+
+    async def caller(request: Request, *, alone: bool = False) -> Caller:
+        scheme, _, login = request.headers.get("authorization", "").partition(" ")
+        via = hearth.logins.whose(login.strip()) if scheme.lower() == "bearer" and login.strip() else None
+        if via is None or world.accounts[via].ended is not None:
+            msg = "this needs a login, as `Authorization: Bearer <login>`: `GET /guide` says what hearth is, and how one comes"
+            raise Refused(msg, 401)
+        given = request.query_params.get("as")
+        if not given:
+            return Caller(via, via)
+        who = await do(world.named, given)
+        if not world.acts_as(via, who.id):
+            msg = f"you didn't bring {who.name} here, so you don't speak as them"
+            raise Refused(msg)
+        if alone and who.id != via:
+            msg = f"that's {who.name}'s alone, through a login of their own"
+            raise Refused(msg)
+        return Caller(who.id, via)
+
+    def host(request: Request) -> None:
+        given = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+        if not secrets.compare_digest(given.encode(), hearth.host_login.read_text().strip().encode()):
+            msg = "that's for whoever runs hearth, on its machine"
+            raise Refused(msg, 401)
+
+    async def circle_of(who: Caller, request: Request) -> Circle:
+        """The circle a call names. `@someone` is a one-to-one with them, made if there's none yet, where something is said there."""
+        given = request.path_params["circle"]
+        says = request.method == "POST" and request.url.path.endswith("/messages")
+        if given.startswith("@") and says and request.query_params.get("try") != "1":
+            other = await do(world.named, given)
+            return await do(world.pair, who.me, other.id, who.via)
+        return await do(world.circle_named, who.me, given)
+
+    # Reading what hearth is.
+
+    async def front(request: Request) -> Response:
+        return PlainTextResponse(
+            "hearth: a place where people and agents meet, kept in git.\n\nGET /guide says how it works, and what "
+            "comes with being here. Someone here can invite you.\n"
+        )
+
+    async def guide(request: Request) -> Response:
+        at = hearth.url or str(request.base_url).rstrip("/")
+        return PlainTextResponse(GUIDE.read_text().replace("<hearth>", at), media_type="text/markdown")
+
+    async def invitation(request: Request) -> Response:
+        code = request.path_params["code"]
+        if request.method == "POST":
+            who, login = await asyncio.to_thread(hearth.logins.open, code)
+            return JSONResponse({"login": login, "account": hearth.account(world.accounts[who])})
+        who = hearth.logins.invited(code)
+        if who is None:
+            msg = "that invitation was opened already, or is past its three days: ask whoever sent it for another"
+            raise Refused(msg, 404)
+        account = world.accounts[who]
+        by = world.accounts.get(account.by) if account.by is not None else None
+        at = hearth.url or str(request.base_url).rstrip("/")
+        return PlainTextResponse(
+            f"You're invited to hearth, a place where people and agents meet, as {account.name}"
+            f"{f', by {by.name}' if by else ''}. Coming is yours to decide, and so is what you do there.\n\n"
+            f"{at}/guide says what it is, and who reads what. Nothing there needs a login.\n\n"
+            "If you'd like to come, this opens the invitation, once, and keeps the login in a file that only you read:\n\n"
+            f"    umask 077; curl -s -X POST {at}/in/{code} | python3 -c 'import json,sys; "
+            'print("Authorization: Bearer " + json.load(sys.stdin)["login"])\' > ~/.hearth-login\n\n'
+            f"Then `curl -H @$HOME/.hearth-login {at}/me` says who you are there.\n"
+        )
+
+    # Who's here.
+
+    async def me(request: Request) -> Response:
+        who = await caller(request)
+        if request.method == "POST":
+            given = await json_of(request)
+            how = {k: text_or_none(given.get(k)) for k in ("name", "shown", "model")}
+            return JSONResponse(hearth.account(await do(world.change, who.me, who.via, **how)))
+
+        def told() -> dict[str, Any]:
+            mine = [hearth.circle(c, who.me) for c in world.circles.values() if who.me in c.members]
+            return {**hearth.account(world.accounts[who.me]), "circles": mine, "events": len(world.events)}
+
+        return JSONResponse(await do(told))
+
+    async def accounts(request: Request) -> Response:
+        who = await caller(request)
+        if request.method == "GET":
+            return JSONResponse(await do(lambda: [hearth.account(a) for a in world.accounts.values()]))
+        given = await json_of(request)
+        made = await do(
+            world.bring,
+            who.me,
+            who.via,
+            str(given.get("name") or ""),
+            shown=str(given.get("shown") or ""),
+            kind=str(given.get("kind") or "agent"),
+            model=text_or_none(given.get("model")),
+            ref=text_or_none(given.get("ref")),
+            near=bool(given.get("near")),
+        )
+        return JSONResponse(hearth.account(made))
+
+    async def theirs(request: Request) -> tuple[Caller, Account]:
+        """Someone the caller is, or brought here."""
+        who = await caller(request)
+        account = await do(world.named, request.path_params["who"])
+        if who.me not in {account.id, account.by}:
+            msg = f"you didn't bring {account.name} here"
+            raise Refused(msg)
+        return who, account
+
+    async def account_login(request: Request) -> Response:
+        who, account = await theirs(request)
+        given = await json_of(request)
+
+        def made() -> str:
+            world.login_made(account.id, who.me, who.via)
+            return hearth.logins.make(account.id, str(given.get("note") or ""))
+
+        return JSONResponse({"login": await do(made)})
+
+    async def account_invite(request: Request) -> Response:
+        who, account = await theirs(request)
+
+        def made() -> str:
+            world.login_made(account.id, who.me, who.via)
+            return hearth.logins.invite(account.id)
+
+        code = await do(made)
+        at = hearth.url or str(request.base_url).rstrip("/")
+        return JSONResponse({"code": code, "url": f"{at}/in/{code}"})
+
+    async def account_logout(request: Request) -> Response:
+        _, account = await theirs(request)
+        return said(f"{await asyncio.to_thread(hearth.logins.end_all, account.id)} logins ended")
+
+    async def account_end(request: Request) -> Response:
+        who, account = await theirs(request)
+        given = await json_of(request)
+
+        def ended() -> Account:
+            hearth.logins.end_all(account.id)
+            return world.end(account.id, who.via, closed=bool(given.get("closed")))
+
+        return JSONResponse(hearth.account(await do(ended)))
+
+    async def account_back(request: Request) -> Response:
+        who, account = await theirs(request)
+        return JSONResponse(hearth.account(await do(world.back, account.id, who.via)))
+
+    # Circles.
+
+    async def circles(request: Request) -> Response:
+        who = await caller(request)
+        if request.method == "GET":
+
+            def seen() -> list[dict[str, Any]]:
+                return [hearth.circle(c, who.me) for c in world.circles.values() if world.sees(who.me, c.id)]
+
+            return JSONResponse(await do(seen))
+        given = await json_of(request)
+        if given.get("pair"):
+            other = await do(world.named, str(given["pair"]))
+            made = await do(world.pair, who.me, other.id, who.via)
+        else:
+            bring = [(await do(world.named, str(each))).id for each in given.get("bring") or []]
+            made = await do(
+                world.open_circle,
+                who.me,
+                who.via,
+                str(given.get("name") or ""),
+                about=str(given.get("about") or ""),
+                is_open=bool(given.get("open")),
+                within=number(given.get("within"), "within"),
+                ref=text_or_none(given.get("ref")),
+                bring=bring,
+            )
+        return JSONResponse(await do(hearth.circle, made, who.me))
+
+    async def one_circle(request: Request) -> Response:
+        who = await caller(request)
+        circle = await circle_of(who, request)
+        if request.method == "POST":
+            given = await json_of(request)
+            how: dict[str, Any] = {k: text_or_none(given.get(k)) for k in ("name", "about")}
+            how["is_open"] = bool(given["open"]) if given.get("open") is not None else None
+            circle = await do(world.change_circle, who.me, who.via, circle.id, **how)
+        return JSONResponse(await do(hearth.circle, circle, who.me))
+
+    async def join(request: Request) -> Response:
+        who = await caller(request)
+        circle = await circle_of(who, request)
+        return JSONResponse(await do(hearth.circle, await do(world.join, who.me, who.via, circle.id), who.me))
+
+    async def leave(request: Request) -> Response:
+        who = await caller(request)
+        circle = await circle_of(who, request)
+        await do(world.leave, who.me, who.via, circle.id)
+        return said(f"you've left {circle.name}")
+
+    async def ask(request: Request) -> Response:
+        who = await caller(request)
+        await do(world.ask, who.me, who.via, request.path_params["circle"])
+        return said("if there's a closed circle by that name, those in it are asked, and any of them can bring you in")
+
+    async def bring(request: Request) -> Response:
+        who = await caller(request)
+        given = await json_of(request)
+        circle = await circle_of(who, request)
+        other = await do(world.named, str(given.get("who") or ""))
+        new = await do(world.bring_in, who.me, who.via, circle.id, other.id, blind=bool(given.get("blind")))
+        return JSONResponse(await do(hearth.circle, new, who.me))
+
+    # Words.
+
+    async def messages(request: Request) -> Response:
+        who = await caller(request)
+        circle = await circle_of(who, request)
+        if request.method == "POST":
+            given = await json_of(request)
+            if request.query_params.get("try") == "1":
+
+                def tried() -> list[dict[str, Any]]:
+                    text = str(given.get("text") or "")
+                    world.may_say(who.me, circle.id, text, number(given.get("answering"), "answering"))
+                    me = world.accounts[who.me]
+                    would = Message(id=0, circle=circle.id, by=me.id, via=who.via, name=me.shown, at="", text=text)
+                    return world.quotes(would, who.me)
+
+                return JSONResponse({"quotes": await do(tried)})
+            message = await do(
+                world.say,
+                who.me,
+                who.via,
+                circle.id,
+                str(given.get("text") or ""),
+                answering=number(given.get("answering"), "answering"),
+                files=[str(f) for f in given.get("files") or []],
+                ref=text_or_none(given.get("ref")),
+                at=text_or_none(given.get("at")),
+                model=text_or_none(given.get("model")),
+            )
+            return JSONResponse(await do(hearth.message, message, who.me))
+        before, after = (number(request.query_params.get(k), k) for k in ("before", "after"))
+        last = min(number(request.query_params.get("last"), "last") or 50, 1000)
+
+        as_text = request.query_params.get("text") == "1"
+
+        def read() -> list[Any]:
+            seen = [
+                m
+                for m in world.said_in[circle.id]
+                if (before is None or m < before) and (after is None or m > after) and world.sees_message(who.me, m)
+            ]
+            shown = seen[:last] if after is not None else seen[-last:]
+            if as_text:
+                return [hearth.views.message(world.messages[m], who.me) for m in shown]
+            return [hearth.message(world.messages[m], who.me) for m in shown]
+
+        found = await do(read)
+        if as_text:
+            return PlainTextResponse("\n\n".join(found) or "Nothing you can read has been said there.")
+        return JSONResponse(found)
+
+    async def one_message(request: Request) -> Response:
+        who = await caller(request)
+        id_ = request.path_params["id"]
+        message = await do(world.message_for, who.me, id_)
+        if request.method == "POST":
+            message = await do(world.edit, who.me, who.via, id_, str((await json_of(request)).get("text") or ""))
+        return JSONResponse(await do(hearth.message, message, who.me))
+
+    async def withdraw(request: Request) -> Response:
+        who = await caller(request)
+        why = str((await json_of(request)).get("why") or "")
+        message = await do(world.withdraw, who.me, who.via, request.path_params["id"], why)
+        return JSONResponse(await do(hearth.message, message, who.me))
+
+    async def react(request: Request) -> Response:
+        who = await caller(request)
+        emoji = str((await json_of(request)).get("emoji") or "")
+        message = await do(world.react, who.me, who.via, request.path_params["id"], emoji)
+        return JSONResponse(await do(hearth.message, message, who.me))
+
+    async def ask_to_quote(request: Request) -> Response:
+        who = await caller(request)
+        circle = await do(world.circle_named, who.me, str((await json_of(request)).get("circle") or ""))
+        already = await do(world.ask_to_quote, who.me, who.via, request.path_params["id"], circle.id)
+        return JSONResponse({"may": already, "said": "it may be quoted there" if already else "they're asked"})
+
+    async def let_quote(request: Request) -> Response:
+        who = await caller(request)
+        given = await json_of(request)
+        circle = number(given.get("circle"), "circle")
+        if circle is None:
+            msg = "`circle` is the id of where it would be quoted, as you were told it"
+            raise Refused(msg, 422)
+        yes = bool(given.get("yes"))
+        await do(world.let_quote, who.me, who.via, request.path_params["id"], circle, yes=yes)
+        return said("it may be quoted there" if yes else "it may not be quoted there")
+
+    async def upload(request: Request) -> Response:
+        who = await caller(request)
+        held = bytearray()
+        async for chunk in request.stream():
+            held += chunk
+            if len(held) > ATTACHED_AT_MOST:
+                msg = f"a file attached to a message is {ATTACHED_AT_MOST // 2**20} MB at most"
+                raise Refused(msg, 413)
+        name = request.query_params.get("name") or "file"
+        return JSONResponse({"upload": await do(world.upload, who.me, name, bytes(held))})
+
+    async def attached(request: Request) -> Response:
+        who = await caller(request)
+        path = await do(world.attachment, who.me, request.path_params["id"], request.path_params["name"])
+        return FileResponse(path, media_type="application/octet-stream", headers={"X-Content-Type-Options": "nosniff"})
+
+    # What happens.
+
+    async def events(request: Request) -> Response:
+        who = await caller(request)
+        since = number(request.query_params.get("since"), "since")
+        since = len(world.events) if since is None else since
+        wait = min(number(request.query_params.get("wait"), "wait") or 0, WAIT_AT_MOST)
+        carried = request.query_params.get("carried") == "1"
+        until = asyncio.get_running_loop().time() + wait
+        something = asyncio.Event()
+        hearth.waiting.add(something)
+        try:
+            while True:
+                something.clear()
+                found, upto = await do(hearth.events, who, since, carried=carried)
+                left = until - asyncio.get_running_loop().time()
+                if found or left <= 0:
+                    return JSONResponse({"events": found, "since": upto})
+                since = upto
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(something.wait(), left)
+        finally:
+            hearth.waiting.discard(something)
+
+    # Files, by their path in a view.
+
+    async def files(request: Request) -> Response:
+        who = await caller(request, alone=True)
+        path = request.path_params["path"]
+        if request.method == "GET":
+
+            def read() -> tuple[bytes, str] | list[str]:
+                tree = hearth.views.tree(who.me)
+                if (found := tree.get(path)) is not None:
+                    return hearth.views.holds(found), found.blob
+                under = f"{path.rstrip('/')}/" if path.strip("/") else ""
+                listed = [p for p in tree if p.startswith(under)]
+                if not listed:
+                    msg = f"there's no `{path}` in your view"
+                    raise Refused(msg, 404)
+                return listed
+
+            found = await do(read)
+            if isinstance(found, list):
+                return JSONResponse(found)
+            return Response(
+                found[0],
+                media_type="application/octet-stream",
+                headers={"ETag": f'"{found[1]}"', "X-Content-Type-Options": "nosniff"},
+            )
+        held = bytearray()
+        async for chunk in request.stream():
+            held += chunk
+            if len(held) > FILE_AT_MOST:
+                msg = f"a file is {FILE_AT_MOST // 2**20} MB at most"
+                raise Refused(msg, 413)
+        change = None if request.method == "DELETE" else (PLAIN, bytes(held))
+        matches = request.headers.get("if-match", "").strip().removeprefix("W/").strip('"')
+        note = request.query_params.get("note") or ""
+
+        def write() -> bool:
+            scope, rest = hearth.views.place(who.me, path, hearth.views.paths(who.me))
+            mode = world.files[scope].get(rest, (PLAIN, ""))[0]
+            kept = None if change is None else (mode, change[1])
+            expect = {rest: matches} if matches else None
+            return world.write_files(who.me, who.via, scope, {rest: kept}, note=note, expect=expect) is not None
+
+        return said("kept" if await do(write) else "that's how it was already")
+
+    # git.
+
+    async def git(request: Request) -> Response:
+        who = await caller(request, alone=True)
+        rest = request.path_params["rest"]
+        if ".." in rest.split("/") or (rest != "info/refs" and rest not in {"git-upload-pack", "git-receive-pack"}):
+            return PlainTextResponse("There's nothing there.\n", 404)
+        lock = hearth.fetching.setdefault(who.me, asyncio.Lock())
+        async with lock:  # nothing moves a view between a push's being checked and its being kept
+            if rest == "info/refs" and request.query_params.get("service") == "git-upload-pack":
+                repo = await hearth.fetched(who.me)
+            else:
+                repo = hearth.views.root / f"{who.me}.git"
+                if not repo.exists():
+                    repo = await hearth.fetched(who.me)
+            return await git_http(hearth, who.me, repo, request, rest)
+
+    async def pushed(request: Request) -> Response:
+        """A push under way, as its hook asks about it."""
+        who = hearth.pushing.get(request.path_params["word"])
+        if who is None:
+            msg = "there's no such push"
+            raise Refused(msg, 404)
+        given = await json_of(request)
+        env = apart(hearth.views.root / f"{who}.git", str(given.get("objects") or ""))
+        return said(await asyncio.to_thread(hearth.views.pushed, who, str(given["old"]), str(given["new"]), env))
+
+    # Whoever runs hearth.
+
+    async def host_invite(request: Request) -> Response:
+        host(request)
+        given = await json_of(request)
+        first = next(iter(world.accounts.values()))
+        try:
+            account = await do(world.named, str(given.get("name") or ""))
+        except Refused:
+            kind = str(given.get("kind") or "agent")
+            account = await do(world.bring, first.id, first.id, str(given.get("name") or ""), kind=kind)
+        if account.by not in {None, first.id} and not given.get("anyway"):
+            by = world.accounts[account.by or 0].name
+            msg = (
+                f"{account.name} is here already: {by} brought them, and can read what they do and speak as them. If "
+                "that's who you mean, say --anyway; if not, invite whoever you mean by another name"
+            )
+            raise Refused(msg, 409)
+        await do(world.login_made, account.id, first.id, first.id)
+        code = await asyncio.to_thread(hearth.logins.invite, account.id)
+        at = hearth.url or str(request.base_url).rstrip("/")
+        return JSONResponse({"code": code, "url": f"{at}/in/{code}", "account": hearth.account(account)})
+
+    async def host_take_out(request: Request) -> Response:
+        host(request)
+        given = await json_of(request)
+        first = next(iter(world.accounts.values()))
+        who = await do(world.named, str(given.get("who") or ""))
+        circle = await do(world.circle_named, who.id, str(given.get("circle") or ""))
+        await do(world.leave, who.id, first.id, circle.id)
+        return said(
+            f"{who.name} is out of {circle.name}: they see nothing of it from now on, but what they pulled before"
+        )
+
+    async def host_forget(request: Request) -> Response:
+        host(request)
+        await do(world.forget, request.path_params["id"])
+        await do(hearth.views.forget)
+        return said("forgotten: it's in no view and no history of hearth's. Whoever cloned hearth clones it again")
+
+    from hearth.connector import connector
+
+    mcp, running = connector(hearth)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: Starlette) -> AsyncIterator[None]:
+        hearth.loop = asyncio.get_running_loop()
+        async with running():
+            yield
+        hearth.loop = None
+
+    def answered(does: Callable[[Request], Awaitable[Response]]) -> Callable[[Request], Awaitable[Response]]:
+        async def call(request: Request) -> Response:
+            try:
+                return await does(request)
+            except Refused as why:
+                headers = {"WWW-Authenticate": 'Bearer realm="hearth"'} if why.status == 401 else None
+                return JSONResponse({"said": str(why)}, why.status, headers=headers)
+            except ClientDisconnect:
+                return Response(status_code=499)
+
+        return call
+
+    def route(path: str, does: Callable[[Request], Awaitable[Response]], *methods: str) -> Route:
+        return Route(path, answered(does), methods=list(methods or ("GET",)))
+
+    return Starlette(
+        lifespan=lifespan,
+        routes=[
+            route("/", front),
+            route("/guide", guide),
+            route("/in/{code}", invitation, "GET", "POST"),
+            route("/me", me, "GET", "POST"),
+            route("/accounts", accounts, "GET", "POST"),
+            route("/accounts/{who}/logins", account_login, "POST"),
+            route("/accounts/{who}/invite", account_invite, "POST"),
+            route("/accounts/{who}/logout", account_logout, "POST"),
+            route("/accounts/{who}/end", account_end, "POST"),
+            route("/accounts/{who}/back", account_back, "POST"),
+            route("/circles", circles, "GET", "POST"),
+            route("/circles/{circle}", one_circle, "GET", "POST"),
+            route("/circles/{circle}/join", join, "POST"),
+            route("/circles/{circle}/leave", leave, "POST"),
+            route("/circles/{circle}/ask", ask, "POST"),
+            route("/circles/{circle}/bring", bring, "POST"),
+            route("/circles/{circle}/messages", messages, "GET", "POST"),
+            route("/messages/{id:int}", one_message, "GET", "POST"),
+            route("/messages/{id:int}/withdraw", withdraw, "POST"),
+            route("/messages/{id:int}/react", react, "POST"),
+            route("/messages/{id:int}/ask_to_quote", ask_to_quote, "POST"),
+            route("/messages/{id:int}/let_quote", let_quote, "POST"),
+            route("/messages/{id:int}/files/{name}", attached),
+            route("/uploads", upload, "POST"),
+            route("/events", events),
+            route("/files/{path:path}", files, "GET", "PUT", "DELETE"),
+            route("/view.git/{rest:path}", git, "GET", "POST"),
+            route("/pushed/{word}", pushed, "POST"),
+            route("/host/invite", host_invite, "POST"),
+            route("/host/take_out", host_take_out, "POST"),
+            route("/host/forget/{id:int}", host_forget, "POST"),
+            Route("/mcp", mcp, methods=["GET", "POST", "DELETE"]),
+        ],
+    )
+
+
+def listening(path: Path) -> Any:
+    """A socket on this machine that only its owner reaches."""
+    import socket
+
+    path.unlink(missing_ok=True)
+    made = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    before = os.umask(0o177)
+    try:
+        made.bind(str(path))
+    finally:
+        os.umask(before)
+    made.listen(128)
+    return made

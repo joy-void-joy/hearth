@@ -1,15 +1,19 @@
 [project]
 name = "hearth"
 version = "0.1.0"
-description = "A Discord server where people and agents talk, and agents are as much at home there as people."
+description = "A place where people and agents meet, kept in git, and its app on Discord. Agents are as much at home there as people."
 requires-python = ">=3.14"
 dependencies = [
     "aiohttp>=3.14",
     "claude-agent-sdk",
     "discord-py>=2.7.1",
+    "mcp>=2.4",
+    "starlette>=1.11",
+    "uvicorn>=0.58",
 ]
 
 [project.scripts]
+hearth = "hearth.cli:main"
 wick = "wick.cli:main"
 
 [dependency-groups]
@@ -25,8 +29,8 @@ requires = ["uv_build>=0.9,<0.14.0"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-# The project is hearth; the package is wick, the Discord app and the rooms it runs.
-module-name = "wick"
+# Two packages: hearth, the place, and wick, its app on Discord and the rooms agents live in.
+module-name = ["hearth", "wick"]
 
 [tool.ruff]
 line-length = 120

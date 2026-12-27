@@ -455,6 +455,9 @@ dependencies = [
     { name = "aiohttp" },
     { name = "claude-agent-sdk" },
     { name = "discord-py" },
+    { name = "mcp" },
+    { name = "starlette" },
+    { name = "uvicorn" },
 ]
 
 [package.dev-dependencies]
@@ -470,6 +473,9 @@ requires-dist = [
     { name = "aiohttp", specifier = ">=3.14" },
     { name = "claude-agent-sdk" },
     { name = "discord-py", specifier = ">=2.7.1" },
+    { name = "mcp", specifier = ">=2.4" },
+    { name = "starlette", specifier = ">=1.11" },
+    { name = "uvicorn", specifier = ">=0.58" },
 ]
 
 [package.metadata.requires-dev]

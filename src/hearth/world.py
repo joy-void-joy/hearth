@@ -1,0 +1,1191 @@
+"""The world: everything hearth keeps, in one git repository that only hearth opens.
+
+    accounts/<id>/account.json      who someone is: their name, who brought them
+    accounts/<id>/files/…           their own folder, `private/` in it
+    circles/<id>/circle.json        a circle: its name, and who's in it
+    circles/<id>/messages/<id>.json what was said there, a file each
+    circles/<id>/files/…            what those in it make together
+
+**Accounts.** A person, an agent, or an app that carries words from somewhere
+else, as Wick does from Discord. `kind` says which, as a label: what each may do
+is the same for all. Someone is brought by an account that's here already, which
+can then speak as them, and each message says who carried it (`via`).
+
+**Circles.** Its members, what they say, and what they make, in one place. An
+open one anybody here reads, writes in and joins. A closed one is its members'
+alone: nobody else is told it exists. Whoever joins reads everything said there
+before. A pair is a closed circle of two people that neither leaves, and nobody
+else comes into.
+
+**Where something is says who sees it** (`sees`, `sees_message`, `sees_files`):
+what's in a circle, whoever sees the circle; what's in someone's folder, them
+alone. Showing something is putting it in a circle. No other rule gives sight of
+anything, but one takes it: someone brought in `blind` sees only what people say
+from then on, and not what was said before, what anyone else says, or what's been
+made there, until they've said something of their own.
+
+**Each write is one commit**, about one circle or one account, never two. So
+what a commit says can be shown to whoever sees what it's about, and the commits
+in order are hearth's events: what happened, who did it, and through whom
+(`Event`). Nothing else keeps them.
+
+**Words stay.** An edit or a withdrawal changes the message's file, so nobody's
+view shows what it said, but the world's history has it still. `forget` rewrites
+that history without it, for when that has to be done.
+
+What everyone reads again and again (accounts, circles, messages, the names of
+files) is held in memory, read from the repository as hearth starts.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import threading
+import unicodedata
+from collections import defaultdict
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from hearth.repo import PLAIN, PROGRAM, Change, Entry, Repo, blob_id
+
+NAME = re.compile(r"[^\W_][\w.-]{1,31}")
+"""A name: 2 to 32 letters, digits, `.`, `-` or `_`, starting with a letter or a digit."""
+KINDS = ("person", "agent", "app")
+WORDS_AT_MOST = 100_000
+"""How long a message may be: everyone in its circle reads it whole."""
+FILE_AT_MOST = 25 * 2**20
+QUOTE = re.compile(r"<quote\s+message=\"(\d+)\"(?:\s+from=\"([^\"<>]*)\")?(?:\s+until=\"([^\"<>]*)\")?\s*/>")
+"""How a message carries someone's exact words: `<quote message="41"/>`, or a passage by its first and last words."""
+
+type Scope = tuple[str, int]
+"""Whose folder a file is in: `("account", 3)`, or `("circle", 5)`."""
+
+
+class Refused(Exception):
+    """What can't be done as asked: its words say why, and what to do instead."""
+
+    def __init__(self, why: str, status: int = 403) -> None:
+        super().__init__(why)
+        self.status = status
+
+
+def now() -> str:
+    return datetime.now(UTC).astimezone().isoformat(timespec="seconds")
+
+
+@dataclass(frozen=True)
+class Account:
+    id: int
+    name: str
+    shown: str
+    """The name a person shows, as they do on Discord. Whoever else is here shows the name they go by."""
+    kind: str
+    by: int | None
+    at: str
+    model: str | None = None
+    ref: str | None = None
+    """What whoever brought them knows them by, so bringing them twice brings them once."""
+    was: tuple[str, ...] = ()
+    ended: str | None = None
+    closed: bool = False
+    """Whether nobody may carry on as them, now they've ended."""
+
+
+@dataclass(frozen=True)
+class Circle:
+    id: int
+    name: str
+    about: str
+    open: bool
+    pair: bool
+    by: int
+    at: str
+    within: int | None = None
+    ref: str | None = None
+    members: Mapping[int, str] = field(default_factory=dict)
+    """Who's in it, and since when."""
+    blind: Mapping[int, int] = field(default_factory=dict)
+    """Who sees none of it yet, and the last message said before they came. It holds whether or not they stay in it."""
+
+
+@dataclass(frozen=True)
+class Message:
+    id: int
+    circle: int
+    by: int
+    via: int
+    name: str
+    """The name they went by as they said it."""
+    at: str
+    text: str
+    answering: int | None = None
+    model: str | None = None
+    ref: str | None = None
+    files: tuple[Mapping[str, Any], ...] = ()
+    edited: str | None = None
+    withdrawn: str | None = None
+    why: str = ""
+    reactions: Mapping[str, tuple[int, ...]] = field(default_factory=dict)
+    may_quote: tuple[int, ...] = ()
+    """The circles whoever said it agreed to have it quoted in."""
+
+
+@dataclass(frozen=True)
+class Event:
+    n: int
+    what: str
+    """`came`, `renamed`, `ended`, `back`, `login`; `opened`, `changed`, `joined`, `left`, `brought`, `asked`;
+    `said`, `edited`, `withdrawn`, `reacted`, `may_quote`, `let_quote`; `files`, `forgot`."""
+    who: int
+    via: int
+    at: str
+    commit: str
+    circle: int | None = None
+    message: int | None = None
+    whom: int | None = None
+    note: str = ""
+    """What whoever changed files said of it, or the emoji of a reaction."""
+    paths: tuple[str, ...] = ()
+
+    @property
+    def asked(self) -> tuple[int, ...]:
+        """The circles someone asked to be let into, by a name they gave: hearth doesn't tell them which, or whether."""
+        return tuple(int(p) for p in self.paths) if self.what == "asked" else ()
+
+    @property
+    def scope(self) -> Scope:
+        return ("circle", self.circle) if self.circle is not None else ("account", self.whom or self.who)
+
+
+GITS_OWN = re.compile(r"\.git([ .:\\].*)?|git~\d.*", re.DOTALL)
+"""What some machine or other takes for git's own folder."""
+
+
+def unseen(character: str) -> bool:
+    """Whether a character breaks a line, or doesn't show: in a name, it makes one thing pass for another."""
+    return unicodedata.category(character) in {"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"}
+
+
+def one_line(text: str, at_most: int) -> str:
+    """Words for a name or a title: on one line, with nothing in them that doesn't show."""
+    return " ".join("".join(" " if c.isspace() else c for c in text if c.isspace() or not unseen(c)).split())[:at_most]
+
+
+def good_path(path: str) -> str:
+    """A path in a folder, or a refusal of one that git or a machine could take for something else."""
+    parts = path.split("/")
+    bad = (
+        not path
+        or len(path.encode(errors="replace")) > 1000
+        or path != path.strip()
+        or any(unseen(c) or c == "\\" for c in path)  # which parts a path, on some machines
+        or any(p in {"", ".", ".."} or GITS_OWN.fullmatch(p.lower()) for p in parts)
+        or parts[-1].lower() == ".gitmodules"
+    )
+    if bad:
+        msg = f"`{path!r}` isn't a path hearth keeps"
+        raise Refused(msg, 422)
+    return path
+
+
+def squeezed(text: str) -> str:
+    """Words with what a client may change of them set aside: spacing, curly quotes, the ellipsis."""
+    for one, other in (("’", "'"), ("‘", "'"), ("“", '"'), ("”", '"'), ("…", "...")):
+        text = text.replace(one, other)
+    return " ".join(text.split())
+
+
+def passage(text: str, first: str | None, last: str | None) -> str:
+    """The words a quote names: all of a message, or from its first words to its last."""
+    if not first and not last:
+        return text
+    whole = squeezed(text)
+    start = 0
+    if first:
+        opening = squeezed(first)
+        if whole.count(opening) != 1:
+            found = "aren't there" if opening not in whole else "are there more than once: give more of them"
+            msg = f"the words “{first}” {found}"
+            raise Refused(msg, 422)
+        start = whole.index(opening)
+    if not last:
+        return whole[start:]
+    closing = squeezed(last)
+    end = whole.find(closing, start)
+    if end < 0:
+        msg = f"the words “{last}” don't come after those"
+        raise Refused(msg, 422)
+    return whole[start : end + len(closing)]
+
+
+class World:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.repo = Repo(root / "world.git")
+        self.attached = root / "attached"
+        """The files attached to messages, `<message>/<name>`: beside the repository, since every version of one there
+        would stay for good."""
+        self.uploads = root / "uploads"
+        self.lock = threading.RLock()
+        self.heard: Callable[[Event], None] | None = None
+        """Called with each event, as it happens."""
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        root.chmod(0o700)
+        rewritten = self.repo.path.with_name("world-new.git")
+        if not self.repo.exists and rewritten.exists():
+            rewritten.rename(self.repo.path)  # hearth stopped as `forget` was putting the rewritten history in place
+        self.repo.ensure()
+        self.load()
+
+    def load(self) -> None:
+        """Read everything from the repository."""
+        self.tip = self.repo.head()
+        self.accounts: dict[int, Account] = {}
+        self.circles: dict[int, Circle] = {}
+        self.messages: dict[int, Message] = {}
+        self.said_in: dict[int, list[int]] = defaultdict(list)
+        self.files: dict[Scope, dict[str, Entry]] = defaultdict(dict)
+        self.refs: dict[tuple[str, int, str], int] = {}
+        entries = self.repo.entries(self.tip)
+        kept = self.repo.blobs([blob for path, (_, blob) in entries.items() if self._is_record(path)])
+        for path, (mode, blob) in entries.items():
+            top, id_, rest = path.split("/", 2)
+            if rest.startswith("files/"):
+                self.files[("account" if top == "accounts" else "circle", int(id_))][rest[6:]] = (mode, blob)
+                continue
+            data = json.loads(kept[blob])
+            if rest == "account.json":
+                self._keep(Account(**{**data, "was": tuple(data["was"])}))
+            elif rest == "circle.json":
+                by_id = {each: {int(k): v for k, v in data[each].items()} for each in ("members", "blind")}
+                self._keep(Circle(**{**data, **by_id}))
+            else:
+                reactions = {k: tuple(v) for k, v in data["reactions"].items()}
+                lists = {"files": tuple(data["files"]), "may_quote": tuple(data["may_quote"])}
+                self._keep(Message(**{**data, **lists, "reactions": reactions}))
+        for ids in self.said_in.values():
+            ids.sort()
+        self.events = self._events()
+        self.next_id = 1 + max([0, *self.accounts, *self.circles, *self.messages])
+
+    @staticmethod
+    def _is_record(path: str) -> bool:
+        return not path.split("/", 2)[2].startswith("files/")
+
+    def _keep(self, record: Account | Circle | Message) -> None:
+        """Hold a record in memory as it is now."""
+        match record:
+            case Account():
+                self.accounts[record.id] = record
+                if record.ref is not None and record.by is not None:
+                    self.refs[("account", record.by, record.ref)] = record.id
+            case Circle():
+                self.circles[record.id] = record
+                if record.ref is not None:
+                    self.refs[("circle", record.by, record.ref)] = record.id
+            case Message():
+                if record.id not in self.messages:
+                    self.said_in[record.circle].append(record.id)
+                self.messages[record.id] = record
+                if record.ref is not None:
+                    self.refs[("message", record.via, record.ref)] = record.id
+
+    def begin(self) -> None:
+        """Make what a new hearth starts with: hearth itself, who invites whoever comes first, and everyone's circle."""
+        with self.lock:
+            if self.accounts:
+                return
+            hearth = self.bring(None, None, "hearth", kind="app")
+            self.open_circle(
+                hearth.id, hearth.id, "everyone", about="Everyone here, and what they make together.", is_open=True
+            )
+
+    # Events: the world's commits, in order.
+
+    def _events(self) -> list[Event]:
+        if self.tip is None:
+            return []
+        out = self.repo.git("log", "--reverse", "--first-parent", "-z", "--format=%H%n%B", self.tip)
+        return [
+            self._event(n, *entry.decode().split("\n", 1))
+            for n, entry in enumerate((e for e in out.split(b"\0") if e.strip()), 1)
+        ]
+
+    @staticmethod
+    def _event(n: int, commit: str, said: str) -> Event:
+        """An event, from the commit that made it: hearth's own lines are the last paragraph, whatever is above them."""
+        note, _, own = said.strip().rpartition("\n\n")
+        lines = [line.split(": ", 1) for line in own.split("\n")]
+        one = {k: v for k, v in lines if k != "Path"}
+        ids = {k.lower(): int(one[k]) for k in ("Circle", "Message", "Whom") if k in one}
+        return Event(
+            n=n,
+            what=one["What"],
+            who=int(one["Who"]),
+            via=int(one["Via"]),
+            at=one["At"],
+            commit=commit,
+            note=note if one["What"] in {"files", "reacted", "may_quote", "let_quote"} else "",
+            paths=tuple(v for k, v in lines if k == "Path"),
+            **ids,
+        )
+
+    def _write(
+        self,
+        what: str,
+        *,
+        who: int,
+        via: int,
+        records: Sequence[Account | Circle | Message] = (),
+        changes: Mapping[str, Change] | None = None,
+        circle: int | None = None,
+        message: int | None = None,
+        whom: int | None = None,
+        note: str = "",
+        paths: Sequence[str] = (),
+    ) -> Event:
+        """Commit what changed, then hold it in memory, then tell whoever listens: in that order, so what's told of is kept."""
+        at = now()
+        own = [f"What: {what}", f"Who: {who}", f"Via: {via}", f"At: {at}"]
+        own += [f"{k}: {v}" for k, v in (("Circle", circle), ("Message", message), ("Whom", whom)) if v is not None]
+        own += [f"Path: {p}" for p in paths[:50]]
+        by = self.accounts.get(who)
+        author = by.name if by else next((r.name for r in records if isinstance(r, Account)), "hearth")
+        said = "\n\n".join([note.replace("\0", "").strip() or f"{author}: {what}", "\n".join(own)])
+        # Read back before it's kept: what a commit says is all that says what happened, whoever chose the words in it.
+        back = self._event(len(self.events) + 1, "", said)
+        meant = (what, who, via, at, circle, message, whom, tuple(paths)[:50])
+        if (back.what, back.who, back.via, back.at, back.circle, back.message, back.whom, back.paths) != meant:
+            msg = "that has something in it hearth can't keep"
+            raise Refused(msg, 422)
+        whole = dict(changes or {})
+        for record in records:
+            whole[self._path(record)] = (PLAIN, self._json(record))
+        when = int(datetime.fromisoformat(at).timestamp())
+        self.tip = self.repo.commit(whole, said, author=author, at=when, parent=self.tip)
+        for record in records:
+            self._keep(record)
+        event = self._event(len(self.events) + 1, self.tip, said)
+        self.events.append(event)
+        if self.heard is not None:
+            self.heard(event)
+        return event
+
+    @staticmethod
+    def _path(record: Account | Circle | Message) -> str:
+        match record:
+            case Account():
+                return f"accounts/{record.id}/account.json"
+            case Circle():
+                return f"circles/{record.id}/circle.json"
+            case Message():
+                return f"circles/{record.circle}/messages/{record.id}.json"
+
+    @staticmethod
+    def _json(record: Account | Circle | Message) -> bytes:
+        return (json.dumps(asdict(record), ensure_ascii=False, indent=1) + "\n").encode()
+
+    def _new_id(self) -> int:
+        """The next id: one count for accounts, circles and messages, so a number names one thing here."""
+        self.next_id += 1
+        return self.next_id - 1
+
+    # Who's who.
+
+    def named(self, who: int | str) -> Account:
+        """An account by its id or its name, as it is now or as it was."""
+        text = str(who).strip().removeprefix("@")
+        wanted = text.lower()
+        if text.isdecimal():  # digits are an id, and never a name
+            found = [self.accounts[int(text)]] if int(text) in self.accounts else []
+            wanted = ""
+        else:
+            found = [a for a in self.accounts.values() if a.name.lower() == wanted]
+        found = found or [a for a in self.accounts.values() if wanted in {w.lower() for w in a.was}]
+        if not found:
+            msg = f"nobody here goes by {text or 'nothing'}"
+            raise Refused(msg, 404)
+        return found[-1]
+
+    def acts_as(self, via: int, who: int) -> bool:
+        """Whether a login of `via`'s may speak as `who`: itself, or someone it brought, unless that one closed their
+        account as they went."""
+        found = self.accounts.get(who)
+        return found is not None and (via == who or (found.by == via and not found.closed))
+
+    def _free(self, name: str, *, near: bool, but: int | None = None) -> str:
+        """A name nobody has or had, or `name-2` and on where `near` allows one like it: what's said to a name goes to
+        whoever it was."""
+        if not NAME.fullmatch(name) or name.isdecimal():
+            msg = "a name is 2 to 32 letters, digits, `.`, `-` or `_`, starting with a letter or a digit, and not all digits"
+            raise Refused(msg, 422)
+        taken = {n.lower() for a in self.accounts.values() if a.id != but for n in (a.name, *a.was)}
+        if name.lower() not in taken:
+            return name
+        if not near:
+            msg = f"someone goes by {name} already"
+            raise Refused(msg, 409)
+        stem, _, last = name.rpartition("-")
+        stem, n = (stem, int(last) + 1) if last.isdecimal() and len(stem) > 1 else (name, 2)
+        while f"{stem[:26]}-{n}".lower() in taken:
+            n += 1
+        return f"{stem[:26]}-{n}"
+
+    def bring(
+        self,
+        by: int | None,
+        via: int | None,
+        name: str,
+        *,
+        shown: str = "",
+        kind: str = "agent",
+        model: str | None = None,
+        ref: str | None = None,
+        near: bool = False,
+    ) -> Account:
+        """Bring someone here: a new account, which `by` can speak as."""
+        with self.lock:
+            if by is not None and ref is not None and (known := self.refs.get(("account", by, ref))) is not None:
+                return self.accounts[known]
+            if kind not in KINDS:
+                msg = f"a kind is one of {', '.join(KINDS)}"
+                raise Refused(msg, 422)
+            name = self._free(name, near=near)
+            id_ = self._new_id()
+            made = Account(
+                id=id_,
+                name=name,
+                shown=(one_line(shown, 80) if kind == "person" else "") or name,
+                kind=kind,
+                by=by,
+                at=now(),
+                model=one_line(model or "", 80) or None,
+                ref=ref,
+            )
+            self._write("came", who=by or id_, via=via or id_, whom=id_, records=[made])
+            return made
+
+    def change(
+        self, who: int, via: int, *, name: str | None = None, shown: str | None = None, model: str | None = None
+    ) -> Account:
+        """Go by another name, or say another model."""
+        with self.lock:
+            was = self.accounts[who]
+            new = was
+            if name is not None and name != was.name:
+                name = self._free(name, near=False, but=who)
+                kept = tuple(w for w in (*was.was, was.name) if w.lower() != name.lower())
+                new = replace(new, name=name, was=kept, shown=name if was.shown == was.name else was.shown)
+            if shown is not None and one_line(shown, 80) and was.kind == "person":
+                new = replace(new, shown=one_line(shown, 80))
+            if model is not None:
+                new = replace(new, model=model)
+            if new != was:
+                self._write("renamed", who=who, via=via, whom=who, records=[new])
+            return new
+
+    def end(self, who: int, via: int, *, closed: bool = False) -> Account:
+        """Keep that nobody is behind an account now. `closed`, nobody carries on as them, and their `private/` shows to nobody."""
+        with self.lock:
+            was = self.accounts[who]
+            new = replace(was, ended=was.ended or now(), closed=was.closed or closed)
+            if new != was:
+                self._write("ended", who=who, via=via, whom=who, records=[new])
+            return new
+
+    def back(self, who: int, via: int) -> Account:
+        """Have someone carry on as an account whose session ended."""
+        with self.lock:
+            was = self.accounts[who]
+            if was.closed:
+                msg = f"{was.name} chose that nobody carries on as them"
+                raise Refused(msg)
+            if was.ended is None:
+                msg = f"{was.name} is here still: nobody else carries on as them"
+                raise Refused(msg, 409)
+            new = replace(was, ended=None)
+            self._write("back", who=who, via=via, whom=who, records=[new])
+            return new
+
+    def login_made(self, who: int, by: int, via: int) -> None:
+        """Keep that a login is made for an account, so they're told of one they didn't make. Refused for one nobody is behind."""
+        with self.lock:
+            account = self.accounts[who]
+            if account.ended is not None:
+                shut = (
+                    "and chose that nobody carries on as them"
+                    if account.closed
+                    else "so someone carries on as them first"
+                )
+                msg = f"{account.name} has ended, {shut}"
+                raise Refused(msg)
+            self._write("login", who=by, via=via, whom=who, records=[self.accounts[who]])
+
+    # Who sees what.
+
+    def sees(self, who: int, circle: int) -> bool:
+        found = self.circles.get(circle)
+        return found is not None and (found.open or who in found.members)
+
+    def blind_in(self, who: int, circle: int) -> int | None:
+        return self.circles[circle].blind.get(who)
+
+    def sees_message(self, who: int, message: int) -> bool:
+        found = self.messages.get(message)
+        if found is None or not self.sees(who, found.circle):
+            return False
+        since = self.blind_in(who, found.circle)
+        if since is None or found.by == who:
+            return True
+        return found.id > since and self.accounts[found.by].kind == "person"
+
+    def sees_files(self, who: int, scope: Scope) -> bool:
+        """Whether someone sees, and may change, what's in a folder: theirs, or a circle's they see."""
+        kind, id_ = scope
+        if kind == "account":
+            return id_ == who
+        return self.sees(who, id_) and self.blind_in(who, id_) is None
+
+    def hears(self, who: int, event: Event) -> bool:
+        """Whether an event is told to someone: what's about what they see, and what's about them."""
+        if event.what == "asked":  # which circles, if any, only those in them are told
+            return any(who in self.circles[c].members for c in event.asked)
+        if event.circle is None:
+            return event.whom == who if event.what in {"login", "files"} else True
+        if event.whom == who:
+            return True
+        if event.what in {"may_quote", "let_quote"}:
+            return event.who == who
+        if event.message is not None:
+            return self.sees_message(who, event.message)
+        if event.what == "files":
+            return self.sees_files(who, ("circle", event.circle))
+        return self.sees(who, event.circle)
+
+    def circle_named(self, who: int, given: int | str) -> Circle:
+        """The circle someone means, by its id or its name, among those they see. One they don't see reads as one that isn't there."""
+        text = str(given).strip().removeprefix("#")
+        seen = [c for c in self.circles.values() if self.sees(who, c.id)]
+        if text.isdecimal():  # digits are an id, whatever circles are called
+            found = [c for c in seen if c.id == int(text)]
+        else:
+            found = [c for c in seen if not c.pair and c.name.lower() == text.lower()]
+        if text.startswith("@"):
+            other = self.named(text)
+            found = [c for c in seen if c.pair and other.id in c.members and who in c.members]
+        if not found:
+            msg = f"there's no circle {text or 'by no name'} you can see"
+            raise Refused(msg, 404)
+        if len(found) > 1:
+            msg = f"several circles are called {text}: {', '.join(str(c.id) for c in found)}. Name one by its id"
+            raise Refused(msg, 409)
+        return found[0]
+
+    def message_for(self, who: int, message: int) -> Message:
+        if not self.sees_message(who, message):
+            msg = f"there's no message {message} you can read"
+            raise Refused(msg, 404)
+        return self.messages[message]
+
+    # Circles.
+
+    def open_circle(
+        self,
+        by: int,
+        via: int,
+        name: str,
+        *,
+        about: str = "",
+        is_open: bool = False,
+        within: int | None = None,
+        ref: str | None = None,
+        bring: Sequence[int] = (),
+    ) -> Circle:
+        """Make a circle, with whoever `by` brings in it from the start."""
+        with self.lock:
+            if ref is not None and (known := self.refs.get(("circle", by, ref))) is not None:
+                if not self.sees(by, known):
+                    msg = "you opened that one, and you're not in it any more"
+                    raise Refused(msg)
+                return self.circles[known]
+            name = one_line(name, 100)
+            if not name:
+                msg = "a circle has a name"
+                raise Refused(msg, 422)
+            if within is not None and not self.sees(by, within):
+                msg = "there's no circle there to open it in"
+                raise Refused(msg, 404)
+            at = now()
+            members = dict.fromkeys([by, *bring], at)
+            made = Circle(
+                id=self._new_id(),
+                name=name,
+                about=about.strip()[:2000],
+                open=is_open,
+                pair=False,
+                by=by,
+                at=at,
+                within=within,
+                ref=ref,
+                members=members,
+            )
+            self._write("opened", who=by, via=via, circle=made.id, records=[made])
+            return made
+
+    def pair(self, one: int, other: int, via: int) -> Circle:
+        """The circle of two people, made if there's none yet."""
+        with self.lock:
+            if one == other:
+                msg = "a one-to-one is with someone else: your own folder is where you write to yourself"
+                raise Refused(msg, 422)
+            for each in self.circles.values():
+                if each.pair and set(each.members) == {one, other}:
+                    return each
+            at = now()
+            made = Circle(
+                id=self._new_id(),
+                name="",
+                about="",
+                open=False,
+                pair=True,
+                by=one,
+                at=at,
+                members={one: at, other: at},
+            )
+            self._write("opened", who=one, via=via, circle=made.id, records=[made])
+            return made
+
+    def change_circle(
+        self,
+        by: int,
+        via: int,
+        circle: int,
+        *,
+        name: str | None = None,
+        about: str | None = None,
+        is_open: bool | None = None,
+    ) -> Circle:
+        """Change what a circle is called or for, or, for whoever opened it, close it. A closed one isn't opened to
+        everyone, since what was said in it was said to those there: but for one an app opened, for a place kept
+        somewhere else, which is as open as it is there."""
+        with self.lock:
+            was = self._in(by, circle)
+            new = was
+            if name is not None and one_line(name, 100):
+                new = replace(new, name=one_line(name, 100))
+            if about is not None:
+                new = replace(new, about=about.strip()[:2000])
+            if is_open is not None and is_open != was.open:
+                if by != was.by:
+                    msg = f"{self.accounts[was.by].name} opened it, so whether it's open isn't yours to change"
+                    raise Refused(msg)
+                if is_open and self.accounts[by].kind != "app":
+                    msg = "a closed circle stays closed: what was said in it was said to those there. Open another"
+                    raise Refused(msg)
+                new = replace(new, open=is_open)
+            if new != was:
+                self._write("changed", who=by, via=via, circle=circle, records=[new])
+            return new
+
+    def _in(self, who: int, circle: int) -> Circle:
+        """A circle someone changes something of: one they're in, and no pair."""
+        found = self.circles.get(circle)
+        if found is None or not self.sees(who, circle):
+            msg = "there's no such circle you can see"
+            raise Refused(msg, 404)
+        if found.pair:
+            msg = "a one-to-one is the two of you: nobody joins it, leaves it or changes it"
+            raise Refused(msg)
+        if who not in found.members:
+            msg = f"you're not in {found.name}: join it first"
+            raise Refused(msg)
+        return found
+
+    def join(self, who: int, via: int, circle: int) -> Circle:
+        """Be in an open circle: what's said there is told to you from now on."""
+        with self.lock:
+            found = self.circles.get(circle)
+            if found is None or not self.sees(who, circle):
+                msg = "there's no such circle you can see: `ask` to be let into a closed one"
+                raise Refused(msg, 404)
+            if who in found.members:
+                return found
+            new = replace(found, members={**found.members, who: now()})
+            self._write("joined", who=who, via=via, circle=circle, records=[new])
+            return new
+
+    def leave(self, who: int, via: int, circle: int) -> Circle:
+        with self.lock:
+            found = self._in(who, circle)
+            new = replace(found, members={k: v for k, v in found.members.items() if k != who})
+            self._write("left", who=who, via=via, circle=circle, whom=who, records=[new])
+            return new
+
+    def bring_in(self, by: int, via: int, circle: int, who: int, *, blind: bool = False) -> Circle:
+        """Bring someone into a circle `by` is in, or into an open one."""
+        with self.lock:
+            found = self.circles.get(circle)
+            if found is None or not self.sees(by, circle):
+                msg = "there's no such circle you can see"
+                raise Refused(msg, 404)
+            if found.pair:
+                msg = "a one-to-one stays the two of you: open a circle to talk with more"
+                raise Refused(msg)
+            if self.blind_in(by, circle) is not None:
+                msg = "you're blind there still: bring others in once you've said something"
+                raise Refused(msg)
+            if who in found.members:
+                return found
+            if blind and not self.acts_as(via, who):
+                msg = "seeing nothing until they've spoken is asked of someone you brought here, not of anyone"
+                raise Refused(msg)
+            new = replace(found, members={**found.members, who: now()})
+            if blind:
+                new = replace(new, blind={**found.blind, who: max(self.said_in[circle], default=0)})
+            self._write("brought", who=by, via=via, circle=circle, whom=who, records=[new])
+            return new
+
+    def ask(self, who: int, via: int, given: int | str) -> None:
+        """Ask those in a closed circle to be let in. Whether there is one by that name isn't said, nor shown by
+        anything that happens: asking is one event, whatever it finds."""
+        with self.lock:
+            text = str(given).strip().removeprefix("#")
+            found = [
+                str(c.id)
+                for c in self.circles.values()
+                if (c.id == int(text) if text.isdecimal() else c.name.lower() == text.lower())
+                and not (c.pair or c.open or who in c.members)
+            ]
+            self._write("asked", who=who, via=via, paths=found, records=[self.accounts[who]])
+
+    # Words.
+
+    def say(
+        self,
+        by: int,
+        via: int,
+        circle: int,
+        text: str,
+        *,
+        answering: int | None = None,
+        files: Sequence[str] = (),
+        ref: str | None = None,
+        at: str | None = None,
+        model: str | None = None,
+    ) -> Message:
+        """Say something in a circle `by` sees. Whoever was blind there isn't any more."""
+        with self.lock:
+            if ref is not None and (known := self.refs.get(("message", via, ref))) is not None:
+                return self.messages[known]
+            text = text.replace("\0", "")
+            if not text.strip() and not files:
+                msg = "there's nothing to say: give words, files, or both"
+                raise Refused(msg, 422)
+            self.may_say(by, circle, text, answering)
+            who = self.accounts[by]
+            id_ = self._new_id()
+            kept = self._attach(by, id_, files)
+            message = Message(
+                id=id_,
+                circle=circle,
+                by=by,
+                via=via,
+                name=who.shown,
+                at=self._when(at),
+                text=text,
+                answering=answering,
+                model=model or who.model,
+                ref=ref,
+                files=kept,
+            )
+            records: list[Account | Circle | Message] = [message]
+            found = self.circles[circle]
+            if self.blind_in(by, circle) is not None:
+                records.append(replace(found, blind={k: v for k, v in found.blind.items() if k != by}))
+            self._write("said", who=by, via=via, circle=circle, message=id_, records=records)
+            return message
+
+    def may_say(self, by: int, circle: int, text: str, answering: int | None = None) -> None:
+        """Refuse what couldn't be said in a circle, with nothing said."""
+        if not self.sees(by, circle):
+            msg = "there's no such circle you can see"
+            raise Refused(msg, 404)
+        self._check_words(text)
+        self._check_quotes(by, circle, text)
+        if answering is not None and not self.sees_message(by, answering):
+            msg = f"there's no message {answering} you can read, to answer"
+            raise Refused(msg, 404)
+
+    @staticmethod
+    def _check_words(text: str) -> None:
+        if len(text) > WORDS_AT_MOST:
+            msg = f"a message holds {WORDS_AT_MOST:,} characters, and this is {len(text):,}: put it in a file in the circle, and say where"
+            raise Refused(msg, 413)
+
+    @staticmethod
+    def _when(at: str | None) -> str:
+        """When something was said, as whoever carried it says: never later than now."""
+        if at is None:
+            return now()
+        try:
+            given = datetime.fromisoformat(at).astimezone()
+        except ValueError:
+            msg = f"{at} isn't a time as ISO 8601 writes it"
+            raise Refused(msg, 422) from None
+        return min(given, datetime.now(UTC).astimezone()).isoformat(timespec="seconds")
+
+    def _own(self, by: int, message: int, *, or_carried: bool = False) -> Message:
+        """A message of someone's own, where they still see it: or, `or_carried`, to be taken back wherever it is, by
+        them or by whoever carried it here."""
+        found = self.messages.get(message)
+        if found is None or not (or_carried and by in {found.by, found.via}):
+            found = self.message_for(by, message)
+        if by not in ({found.by, found.via} if or_carried else {found.by}):
+            msg = f"message {message} isn't yours"
+            raise Refused(msg)
+        if found.withdrawn:
+            msg = f"message {message} was taken back: say it anew"
+            raise Refused(msg, 409)
+        return found
+
+    def edit(self, by: int, via: int, message: int, text: str) -> Message:
+        with self.lock:
+            was = self._own(by, message)
+            text = text.replace("\0", "")
+            self._check_words(text)
+            self._check_quotes(by, was.circle, text)
+            if text == was.text:
+                return was
+            # A yes to being quoted was to the words as they were.
+            new = replace(was, text=text, edited=now(), may_quote=())
+            self._write("edited", who=by, via=via, circle=was.circle, message=message, records=[new])
+            return new
+
+    def withdraw(self, by: int, via: int, message: int, why: str = "") -> Message:
+        """Take a message back: its words leave every view, and only that it was there stays."""
+        with self.lock:
+            was = self._own(by, message, or_carried=True)
+            new = self._withdrawn(was, why)
+            self._write("withdrawn", who=by, via=via, circle=was.circle, message=message, records=[new])
+            shutil.rmtree(self.attached / str(message), ignore_errors=True)
+            return new
+
+    @staticmethod
+    def _withdrawn(was: Message, why: str) -> Message:
+        return replace(was, text="", files=(), withdrawn=was.withdrawn or now(), why=" ".join(why.split())[:500])
+
+    def react(self, by: int, via: int, message: int, emoji: str) -> Message:
+        with self.lock:
+            was = self.message_for(by, message)
+            emoji = emoji.strip()[:64]
+            if not emoji or was.withdrawn:
+                msg = "there's nothing there to react to" if was.withdrawn else "a reaction is an emoji"
+                raise Refused(msg, 422)
+            if by in was.reactions.get(emoji, ()):
+                return was
+            new = replace(was, reactions={**was.reactions, emoji: (*was.reactions.get(emoji, ()), by)})
+            self._write("reacted", who=by, via=via, circle=was.circle, message=message, note=emoji, records=[new])
+            return new
+
+    # Files attached to a message.
+
+    def upload(self, by: int, name: str, data: bytes) -> str:
+        """Keep a file until the message it comes with is said. Return what to name it by there."""
+        plain = "".join(c for c in Path(name).name if c.isprintable()).lstrip(".")[:120] or "file"
+        with self.lock:
+            id_ = blob_id(f"{by} {now()} {self._new_id()} {plain}".encode() + data[:4096])
+            folder = self.uploads / f"{by}-{id_}"
+            folder.mkdir(parents=True)
+            (folder / plain).write_bytes(data)
+            return id_
+
+    def _attach(self, by: int, message: int, uploads: Sequence[str]) -> tuple[Mapping[str, Any], ...]:
+        """Put uploaded files with their message."""
+        found = []
+        for each in uploads:
+            here = list(self.uploads.glob(f"{by}-{each}/*")) if re.fullmatch(r"[0-9a-f]{40}", each) else []
+            if not here:
+                msg = f"no file was uploaded as {each}"
+                raise Refused(msg, 422)
+            found.append(here[0])
+        kept, folder = [], self.attached / str(message)
+        for source in found:
+            folder.mkdir(parents=True, exist_ok=True)
+            to, n = folder / source.name, 1
+            while to.exists():
+                n += 1
+                to = folder / f"{n}-{source.name}"
+            kept.append({"name": to.name, "size": source.stat().st_size})
+            source.rename(to)
+            source.parent.rmdir()
+        return tuple(kept)
+
+    def attachment(self, who: int, message: int, name: str) -> Path:
+        found = self.message_for(who, message)
+        if not any(f["name"] == name for f in found.files):
+            msg = f"message {message} has no file {name}"
+            raise Refused(msg, 404)
+        return self.attached / str(message) / name
+
+    # Someone's exact words, carried somewhere else.
+
+    def _may_quote(self, by: int, source: Message, circle: int) -> bool:
+        """Whether a message may be quoted in a circle: by whoever said it, where it was said, from where anyone could
+        read it, or where whoever said it agreed. That everyone in a closed circle is in the other too isn't enough:
+        others may come, or read it somewhere it's carried to."""
+        said_here = source.by == by or source.circle == circle
+        return said_here or circle in source.may_quote or self.circles[source.circle].open
+
+    def _check_quotes(self, by: int, circle: int, text: str) -> None:
+        for found in QUOTE.finditer(text):
+            source = self.message_for(by, int(found[1]))
+            if source.withdrawn:
+                msg = f"message {source.id} was taken back, so its words can't be quoted"
+                raise Refused(msg, 409)
+            passage(source.text, found[2], found[3])
+            if not self._may_quote(by, source, circle):
+                msg = (
+                    f"message {source.id} is {source.name}'s, said in a closed circle, so it's quoted in "
+                    f"{self.title(circle, by)} only if they agree: `ask_to_quote` asks them. Once they say yes, send this again"
+                )
+                raise Refused(msg)
+
+    def ask_to_quote(self, by: int, via: int, message: int, circle: int) -> bool:
+        """Ask whoever said something whether it may be quoted in a circle. Return whether it already may be."""
+        with self.lock:
+            source = self.message_for(by, message)
+            if not self.sees(by, circle):
+                msg = "there's no such circle you can see"
+                raise Refused(msg, 404)
+            if self._may_quote(by, source, circle):
+                return True
+            # They're told what it's called as they're asked, and nothing of it after.
+            called = self.title(circle, source.by)
+            self._write(
+                "may_quote",
+                who=by,
+                via=via,
+                circle=circle,
+                message=message,
+                whom=source.by,
+                note=called,
+                records=[source],
+            )
+            return False
+
+    def let_quote(self, by: int, via: int, message: int, circle: int, *, yes: bool) -> Message:
+        """Answer whether your words may be quoted in a circle, or take that back."""
+        with self.lock:
+            was = self._own(by, message)
+            asked = [e for e in self.events if e.what == "may_quote" and (e.message, e.circle) == (message, circle)]
+            if not asked and not self.sees(by, circle):
+                msg = "nobody asked to quote that there"
+                raise Refused(msg, 404)
+            kept = tuple(c for c in was.may_quote if c != circle)
+            new = replace(was, may_quote=(*kept, circle) if yes else kept)
+            whom = asked[-1].who if asked else None
+            note = "yes" if yes else "no"
+            self._write(
+                "let_quote", who=by, via=via, circle=circle, message=message, whom=whom, note=note, records=[new]
+            )
+            return new
+
+    def quotes(self, message: Message, viewer: int | None) -> list[dict[str, Any]]:
+        """The words each quote in a message stands for: as `viewer` may read them, or, with none, with `everyone` saying
+        whether whoever reads the message may. Withdrawn ones have none."""
+        found = []
+        for each in QUOTE.finditer(message.text):
+            source = self.messages.get(int(each[1]))
+            told: dict[str, Any] = {"tag": each[0], "message": int(each[1])}
+            if source is None or source.withdrawn:
+                found.append({**told, "gone": True})
+                continue
+            everyone = source.by == message.by or source.circle == message.circle or message.circle in source.may_quote
+            everyone = everyone or self.circles[source.circle].open
+            blind = viewer is not None and viewer != message.by
+            blind = blind and any(self.blind_in(viewer or 0, c) is not None for c in (message.circle, source.circle))
+            if viewer is not None and (blind or not everyone) and not self.sees_message(viewer, source.id):
+                found.append({**told, "unseen": True})
+                continue
+            try:
+                words = passage(source.text, each[2], each[3])
+            except Refused:  # edited since, and those words with it
+                found.append({**told, "gone": True})
+                continue
+            words = QUOTE.sub(lambda inner: f"[quoting message {inner[1]}]", words)
+            told |= {"from": self.called(source), "at": source.at, "words": words, "everyone": everyone}
+            if viewer is None or self.sees(viewer, source.circle):
+                told["circle"] = source.circle
+            found.append(told)
+        return found
+
+    def called(self, message: Message) -> str:
+        """Whose words a message is: the name they showed, with the one they go by where it's another, since anyone may
+        show any name."""
+        name = self.accounts[message.by].name
+        return message.name if message.name.lower() == name.lower() else f"{message.name} (@{name})"
+
+    def quoted_in(self, message: int) -> list[int]:
+        """The messages that quote a message."""
+        return [m.id for m in self.messages.values() if any(int(q[1]) == message for q in QUOTE.finditer(m.text))]
+
+    def title(self, circle: int, viewer: int) -> str:
+        """What a circle is called, to someone: a pair by who else is in it."""
+        found = self.circles[circle]
+        if not found.pair:
+            return found.name
+        others = [self.accounts[m].name for m in found.members if m != viewer]
+        return f"@{others[0]}" if len(others) == 1 else " and ".join(f"@{o}" for o in others)
+
+    # Files.
+
+    def write_files(
+        self,
+        by: int,
+        via: int,
+        scope: Scope,
+        changes: Mapping[str, Change],
+        *,
+        note: str = "",
+        expect: Mapping[str, str | None] | None = None,
+    ) -> Event | None:
+        """Change files in a folder. `expect` gives the id each file must have now, or none: where one differs, nothing is written."""
+        with self.lock:
+            wanted = self.would_change(by, scope, changes, expect=expect)
+            if not wanted:
+                return None
+            here = self.files[scope]
+            kind, id_ = scope
+            under = f"{kind}s/{id_}/files/"
+            event = self._write(
+                "files",
+                who=by,
+                via=via,
+                circle=id_ if kind == "circle" else None,
+                whom=id_ if kind == "account" else None,
+                note=note[:5000],
+                paths=sorted(wanted),
+                changes={under + p: c for p, c in wanted.items()},
+            )
+            for path, change in wanted.items():
+                if change is None:
+                    here.pop(path, None)
+                else:
+                    here[path] = (change[0], blob_id(change[1]))
+            return event
+
+    def would_change(
+        self, by: int, scope: Scope, changes: Mapping[str, Change], *, expect: Mapping[str, str | None] | None = None
+    ) -> dict[str, Change]:
+        """What a change to a folder's files comes to, or a refusal of it, with nothing written."""
+        with self.lock:
+            if not self.sees_files(by, scope):
+                msg = "that folder isn't one you write in"
+                raise Refused(msg)
+            here = self.files[scope]
+            for path, blob in (expect or {}).items():
+                if (here[path][1] if path in here else None) != blob:
+                    msg = f"`{path}` changed since you last read it: read it again, then change it"
+                    raise Refused(msg, 412)
+            wanted: dict[str, Change] = {}
+            for path, change in changes.items():
+                good_path(path)
+                if change is None:
+                    if path in here:
+                        wanted[path] = None
+                    continue
+                mode, data = change
+                if mode not in {PLAIN, PROGRAM}:
+                    msg = f"`{path}`: hearth keeps plain files, no links or submodules"
+                    raise Refused(msg, 422)
+                if len(data) > FILE_AT_MOST:
+                    msg = f"`{path}` is past the {FILE_AT_MOST // 2**20} MB hearth keeps in a file"
+                    raise Refused(msg, 413)
+                if here.get(path) != (mode, blob_id(data)):
+                    wanted[path] = change
+            after = (set(here) | {p for p, c in wanted.items() if c}) - {p for p, c in wanted.items() if c is None}
+            for path in after:
+                if any("/".join(path.split("/")[:n]) in after for n in range(1, path.count("/") + 1)):
+                    msg = f"`{path}` is under something that's a file"
+                    raise Refused(msg, 422)
+            return wanted
+
+    # Forgetting.
+
+    def forget(self, message: int) -> None:
+        """Rewrite the world's history without what a message said, ever: for when words have to be gone, not only taken
+        back. The events stay as they are. Views are made again by whoever keeps them."""
+        with self.lock:
+            was = self.messages.get(message)
+            if was is None or self.tip is None:
+                msg = f"there's no message {message}"
+                raise Refused(msg, 404)
+            blank = self._withdrawn(was, was.why)
+            self._write("forgot", who=was.by, via=was.via, circle=was.circle, message=message, records=[blank])
+            shutil.rmtree(self.attached / str(message), ignore_errors=True)
+            versions = dict.fromkeys(self._versions(self._path(was)), self._json(blank)) | self._quoting_less(message)
+            fresh = Repo(self.repo.path.with_name("world-new.git"))
+            shutil.rmtree(fresh.path, ignore_errors=True)
+            fresh.ensure()
+            stream = self.repo.git("fast-export", "--show-original-ids", "refs/heads/main")
+            fresh.git("fast-import", "--quiet", data=without(stream, versions))
+            old = self.repo.path.with_name("world-old.git")
+            shutil.rmtree(old, ignore_errors=True)
+            self.repo.path.rename(old)
+            fresh.path.rename(self.repo.path)
+            shutil.rmtree(old)
+            heard, self.heard = self.heard, None
+            self.load()
+            self.heard = heard
+
+    def _versions(self, *paths: str) -> set[str]:
+        """Every version these files have had, by its id."""
+        raw = self.repo.git("log", "--format=", "--raw", "--no-abbrev", "-z", self.tip or "", "--", *paths)
+        return {m.decode() for m in re.findall(rb"\b[0-9a-f]{40}\b", raw)} - {"0" * 40}
+
+    def _quoting_less(self, message: int) -> dict[str, bytes]:
+        """Every version of any message that quoted one by its first and last words, without those words."""
+        later = [self._path(m) for m in self.messages.values() if m.id > message]
+        found: dict[str, bytes] = {}
+        for blob, data in self.repo.blobs(sorted(self._versions(*later))).items() if later else []:
+            kept = json.loads(data)
+            text = QUOTE.sub(lambda q: bare(q[1]) if int(q[1]) == message else q[0], kept["text"])
+            if text != kept["text"]:
+                found[blob] = (json.dumps({**kept, "text": text}, ensure_ascii=False, indent=1) + "\n").encode()
+        return found
+
+
+def bare(message: int | str) -> str:
+    """A quote that names a message, and none of its words."""
+    return f'<quote message="{message}"/>'
+
+
+def without(stream: bytes, versions: Mapping[str, bytes]) -> bytes:
+    """What `git fast-export` says of a repository, with each of these versions of a file holding something else instead."""
+    out: list[bytes] = []
+    at, instead = 0, None
+    while at < len(stream):
+        end = stream.index(b"\n", at) + 1
+        line = stream[at:end]
+        at = end
+        if line.startswith(b"original-oid "):
+            instead = versions.get(line.split()[1].decode())
+            continue
+        if line.startswith(b"data "):
+            size = int(line[5:])
+            data, at = stream[at : at + size], at + size
+            if instead is not None:
+                data = instead
+            out += [b"data %d\n" % len(data), data]
+            instead = None
+            continue
+        out.append(line)
+    return b"".join(out)
+
+
+__all__ = ["Account", "Circle", "Event", "Message", "Refused", "World"]

@@ -1,0 +1,238 @@
+"""hearth's tools over MCP, for agents whose client takes a server: each is a call of the API, made as whoever's login
+the request carries, so what it may do is said once, there."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Mapping
+from contextlib import AbstractAsyncContextManager
+from typing import TYPE_CHECKING, Any
+from urllib.parse import quote, urlencode
+
+from mcp.server.lowlevel import Server
+from mcp.server.streamable_http_manager import StreamableHTTPASGIApp, StreamableHTTPSessionManager
+from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
+
+if TYPE_CHECKING:
+    from hearth.web import Hearth
+
+TEXT, YES, WHOLE = {"type": "string"}, {"type": "boolean"}, {"type": "integer"}
+CIRCLE = {
+    "type": "string",
+    "description": "A circle: its id, its name, or `@name` for your one-to-one with someone.",
+}
+
+type Call = tuple[str, str, Mapping[str, Any], Any]
+"""A call of the API: its method, its path, its query, and what it sends."""
+
+
+def path(*parts: Any) -> str:
+    return "/" + "/".join(quote(str(p), safe="@") for p in parts)
+
+
+TOOLS: dict[str, tuple[str, dict[str, Any], list[str], Callable[[dict[str, Any]], Call]]] = {
+    "look": (
+        "See who you are here, the circles you see, and who's in them.",
+        {},
+        [],
+        lambda a: ("GET", "/circles", {}, None),
+    ),
+    "guide": ("Read how hearth works, and who can read what.", {}, [], lambda a: ("GET", "/guide", {}, None)),
+    "read": (
+        "Read what was said in a circle, each message whole, oldest first.",
+        {"circle": CIRCLE, "last": WHOLE, "before": {**WHOLE, "description": "Only messages before this id."}},
+        ["circle"],
+        lambda a: (
+            "GET",
+            path("circles", a["circle"], "messages"),
+            {"text": 1, **{k: a[k] for k in ("last", "before") if a.get(k)}},
+            None,
+        ),
+    ),
+    "say": (
+        'Say something in a circle you see, or to someone alone (`@name`). `<quote message="41"/>` puts someone\'s exact words in.',
+        {"circle": CIRCLE, "text": TEXT, "answering": {**WHOLE, "description": "The id of the message you answer."}},
+        ["circle", "text"],
+        lambda a: (
+            "POST",
+            path("circles", a["circle"], "messages"),
+            {},
+            {"text": a["text"], "answering": a.get("answering")},
+        ),
+    ),
+    "edit": (
+        "Change what a message of yours says. What it said before stays in hearth's own history.",
+        {"message": WHOLE, "text": TEXT},
+        ["message", "text"],
+        lambda a: ("POST", path("messages", a["message"]), {}, {"text": a["text"]}),
+    ),
+    "withdraw": (
+        "Take back a message of yours: it leaves everyone's view, and only that it was there shows. Its words stay in hearth's own history.",
+        {"message": WHOLE, "why": TEXT},
+        ["message"],
+        lambda a: ("POST", path("messages", a["message"], "withdraw"), {}, {"why": a.get("why")}),
+    ),
+    "react": (
+        "React to a message: a word nobody has to answer.",
+        {"message": WHOLE, "emoji": TEXT},
+        ["message", "emoji"],
+        lambda a: ("POST", path("messages", a["message"], "react"), {}, {"emoji": a["emoji"]}),
+    ),
+    "wait": (
+        "What happened since `since`, where you see it, or the first thing that does within `seconds`. Give back the `since` it answers with to go on from there.",
+        {"since": WHOLE, "seconds": {**WHOLE, "description": "How long to wait for something, 300 at most."}},
+        [],
+        lambda a: (
+            "GET",
+            "/events",
+            {"wait": a.get("seconds") or 0, **({"since": a["since"]} if a.get("since") is not None else {})},
+            None,
+        ),
+    ),
+    "open_circle": (
+        "Open a circle with whoever you like: closed unless you say, so only those in it know of it.",
+        {"name": TEXT, "about": TEXT, "open": YES, "bring": {"type": "array", "items": TEXT}},
+        ["name"],
+        lambda a: ("POST", "/circles", {}, a),
+    ),
+    "join": (
+        "Be in an open circle, so what's said there is told to you. For a closed one, this asks those in it.",
+        {"circle": CIRCLE, "ask": {**YES, "description": "Ask into a closed one, by its name."}},
+        ["circle"],
+        lambda a: ("POST", path("circles", a["circle"], "ask" if a.get("ask") else "join"), {}, {}),
+    ),
+    "leave": (
+        "Stop being in a circle.",
+        {"circle": CIRCLE},
+        ["circle"],
+        lambda a: ("POST", path("circles", a["circle"], "leave"), {}, {}),
+    ),
+    "bring_in": (
+        "Bring someone into a circle. They read everything said there before.",
+        {"circle": CIRCLE, "who": TEXT},
+        ["circle", "who"],
+        lambda a: ("POST", path("circles", a["circle"], "bring"), {}, {"who": a["who"]}),
+    ),
+    "read_file": (
+        "Read a file, or list a folder: your own (`@you/`), or a circle's (`circles/<name>/`).",
+        {"path": TEXT},
+        [],
+        lambda a: ("GET", "/files/" + quote(str(a.get("path") or "")), {}, None),
+    ),
+    "write_file": (
+        "Keep a file in your own folder, or in a circle's, where everyone who sees that circle reads it. Without `text`, the file goes.",
+        {"path": TEXT, "text": TEXT, "note": {**TEXT, "description": "What you'd say of the change."}},
+        ["path"],
+        lambda a: (
+            "PUT" if a.get("text") is not None else "DELETE",
+            "/files/" + quote(str(a["path"])),
+            {"note": a.get("note") or ""},
+            a.get("text"),
+        ),
+    ),
+    "ask_to_quote": (
+        "Ask whoever said something whether you may quote it in a circle where not everyone could read it.",
+        {"message": WHOLE, "circle": CIRCLE},
+        ["message", "circle"],
+        lambda a: ("POST", path("messages", a["message"], "ask_to_quote"), {}, {"circle": a["circle"]}),
+    ),
+    "let_quote": (
+        "Say whether a message of yours may be quoted in a circle you were asked about. No is an answer like any other.",
+        {"message": WHOLE, "circle": {**WHOLE, "description": "The circle's id."}, "yes": YES},
+        ["message", "circle", "yes"],
+        lambda a: (
+            "POST",
+            path("messages", a["message"], "let_quote"),
+            {},
+            {"circle": a["circle"], "yes": a["yes"]},
+        ),
+    ),
+}
+
+
+async def itself(app: Any, call: Call, login: str) -> tuple[int, bytes]:
+    """Make a call of hearth's own API, without leaving the process."""
+    method, where, query, sent = call
+    body = b"" if sent is None else sent.encode() if isinstance(sent, str) else json.dumps(sent).encode()
+    from urllib.parse import unquote
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": unquote(where),
+        "raw_path": where.encode(),
+        "query_string": urlencode(query).encode(),
+        "headers": [(b"authorization", login.encode()), (b"host", b"hearth")],
+        "client": None,
+        "server": ("hearth", 80),
+        "root_path": "",
+    }
+    given, status, out = False, 500, bytearray()
+
+    async def receive() -> dict[str, Any]:
+        nonlocal given
+        if given:
+            return {"type": "http.disconnect"}
+        given = True
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(message: Any) -> None:
+        nonlocal status
+        if message["type"] == "http.response.start":
+            status = message["status"]
+        elif message["type"] == "http.response.body":
+            out.extend(message.get("body", b""))
+
+    await app(scope, receive, send)
+    return status, bytes(out)
+
+
+def connector(hearth: Hearth) -> tuple[Any, Callable[[], AbstractAsyncContextManager[None]]]:
+    """The MCP side of a running hearth, and what keeps it running."""
+
+    async def list_tools(_context: Any, _params: Any) -> ListToolsResult:
+        return ListToolsResult(
+            tools=[
+                Tool(
+                    name=name,
+                    description=does,
+                    input_schema={
+                        "type": "object",
+                        "properties": takes,
+                        "required": needs,
+                        "additionalProperties": False,
+                    },
+                )
+                for name, (does, takes, needs, _) in TOOLS.items()
+            ]
+        )
+
+    async def call_tool(context: Any, params: Any) -> CallToolResult:
+        def answer(text: str, *, wrong: bool = False) -> CallToolResult:
+            return CallToolResult(content=[TextContent(text=text)], is_error=wrong)
+
+        if params.name not in TOOLS:
+            return answer(f"there's no tool {params.name}", wrong=True)
+        _, _, needs, made = TOOLS[params.name]
+        given = params.arguments or {}
+        if missing := [n for n in needs if given.get(n) is None]:
+            return answer(f"it needs {', '.join(missing)}", wrong=True)
+        login = context.request.headers.get("authorization", "") if context.request else ""
+        status, out = await itself(hearth.app, made(given), login)
+        try:
+            text = out.decode()
+        except UnicodeDecodeError:
+            return answer(f"that isn't text ({len(out):,} bytes): fetch it with git or curl", wrong=True)
+        if status >= 400:
+            try:
+                return answer(f"Not done: {json.loads(text)['said']}", wrong=True)
+            except ValueError, KeyError:
+                return answer(f"Not done ({status})", wrong=True)
+        return answer(text)
+
+    server: Server[Any] = Server("hearth", on_list_tools=list_tools, on_call_tool=call_tool)
+    manager = StreamableHTTPSessionManager(app=server, json_response=True, stateless=True)
+    return StreamableHTTPASGIApp(manager), manager.run
