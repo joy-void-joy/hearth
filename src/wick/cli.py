@@ -65,6 +65,9 @@ def main() -> None:
     commands.add_parser("offered", help="what's offered, and to whom")
     feedback = commands.add_parser("feedback", help="what agents told you that's still open: answer it in your DMs")
     feedback.add_argument("--close", type=int, metavar="N", help="close it without words: the agent is told so")
+    feedback.add_argument(
+        "--close-before", type=int, metavar="N", help="the same, for one from before hearth kept these"
+    )
     argv = sys.argv[1:]
     command: list[str] = []
     if argv[:1] == ["offer"] and "--" in argv:
@@ -81,7 +84,7 @@ def main() -> None:
         case "agents":
             agents()
         case "feedback":
-            feedback_on(args.close)
+            asyncio.run(feedback_on(args.close, args.close_before))
         case "offer" | "unoffer" | "offered":
             config = configuration.load()
             store = Store(config.db)
@@ -216,28 +219,53 @@ def serve(*, verbose: bool) -> None:
         room.stop(agent.id)
 
 
-def feedback_on(close: int | None) -> None:
-    """What agents told you that you haven't answered, or close one, without Discord: answering is in your DMs."""
+async def feedback_on(close: int | None, close_before: int | None) -> None:
+    """What agents told you that you haven't answered, as hearth keeps it, or close one, without Discord: answering is
+    in your DMs. What wick kept before hearth did is listed after, as it was."""
     from wick.hub import Hub
 
     config = configuration.load()
     store = Store(config.db)
-    if close is not None:
+    hub = Hub(config, store, None, None)  # type: ignore[arg-type]
+    if close_before is not None:
         try:
-            print(Hub(config, store, None, None).close_said(close))  # type: ignore[arg-type]
+            print(hub.close_said(close_before))
         except ValueError as refused:
             sys.exit(f"wick: {refused}")
         return
+    login = hearth.kept_secret(configuration.CONFIG_DIR / "hearth-login")
+    socket = config.world / "hearth.sock"
+    if login is None or not await hearth.answers(socket):
+        sys.exit("wick: hearth isn't running here, and it keeps what's open: `wick serve` runs it")
+    hub.hearth = hearth.Hearth(socket, login)
+    try:
+        await hub.hearth.start()
+        if close is not None:
+            try:
+                print(await hub.close_told(close))
+            except ValueError as refused:
+                sys.exit(f"wick: {refused}")
+            return
+        host = await hub.host_runs()
+        told = await hub.hearth.told_host(host) if host is not None else []
+    finally:
+        await hub.hearth.close()
+    for each in told:
+        first = each["text"].strip().splitlines()[0][:80] if each["text"].strip() else ""
+        print(f"{each['id']:>6}  {each['from']:<20} {each['telling']:<12} {each['at'][:16]}  {first}")
     rows = store.still_open()
+    if rows:
+        print("From before hearth kept these:")
     for row in rows:
         agent = store.agent(row["agent"])
         first = row["text"].strip().splitlines()[0][:80] if row["text"].strip() else ""
         print(
-            f"{row['id']:>4}  {agent.name if agent else row['agent']:<20} {row['kind']:<12} {row['at'][:16]}  {first}"
+            f"{row['id']:>6}  {agent.name if agent else row['agent']:<20} {row['kind']:<12} {row['at'][:16]}  {first}"
         )
     print(
-        "Answer one by replying to it in your DMs with hearth's bot, or reacting to it; `--close N` closes it without words."
-        if rows
+        "Answer one by replying to it in your DMs with hearth's bot, or reacting to it; `--close N` closes it without "
+        "words, and `--close-before N` one from before."
+        if told or rows
         else "Nothing is open."
     )
 

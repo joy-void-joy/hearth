@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 
 import discord
 import pytest
-from test_hub import BEN, call, hub, posted, spawn, tools_of  # noqa: F401 - `hub` is a fixture
+from test_hub import BEN, call, hub, posted, spawn, still_open, tools_of  # noqa: F401 - `hub` is a fixture
 
 from wick.bot import Bot
 from wick.hub import Hub
@@ -100,10 +100,11 @@ async def test_what_couldnt_be_posted_to_the_host_is_said_so_listed_and_posted_a
         down.setattr(hub.discord, "post_as", AsyncMock(side_effect=TypeError("refused")))
         for tool in ("friction", "how_it_felt", "rather"):
             told = await call(hub, ada, tool, text=f"about {tool}")
-            assert "couldn't post it" in told and "has it" not in told
+            assert "couldn't be posted" in told and "has it" not in told
         await call(hub, kit, "how_it_felt", text="good, mostly", once_ended=True)
-        assert [r["kind"] for r in hub.store.still_open()] == ["friction", "how_it_felt", "rather"]
-        hub.close_said(hub.store.still_open()[2]["id"])
+        open_now = await still_open(hub)
+        assert [m["telling"] for m in open_now] == ["friction", "how_it_felt", "rather"]
+        await hub.close_told(open_now[2]["id"])
         await hub.ended(kit, "they chose to", handed_to=None)
     bot = Bot(hub.config, hub.store, hub.hearth)
     bot.hub = hub

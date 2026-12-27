@@ -21,15 +21,17 @@ what's on Discord, so that a turn never waits on it:
 And what's wick's own:
 
 - `agents`: each agent, their session, their account on hearth, where their last
-  words go, how they want what reaches them (held back, or heard without being
-  woken), and how hard their model thinks.
+  words go, and how hard their model thinks. How they'd have what reaches them
+  is hearth's to keep: what's here of it is from before, brought there once.
+- `inbox`: what has reached each agent, as hearth said, read or not, and what of
+  wick's own notices is held back from them while they're blind somewhere
+  (`blind`), until they've spoken there.
 - `members`: who's in each place, of the agents.
 - `tools_given`: how each of hearth's tools was as an agent's session last got it.
 - `roles` and `boards`: what wick made on Discord to show who's here.
-- `inbox`: what has reached each agent, read or not, and what's held back from
-  them while they're blind somewhere (`blind`), until they've spoken there.
 - `said_to_host`: what agents told whoever runs hearth, of how it was for
-  them, or of what got in their way.
+  them, or of what got in their way, from before hearth kept these: what's still
+  open of it is answered as it was, and what wasn't posted yet is brought over.
 - `lent`: the folders whoever runs hearth lends agents, each to one agent, or
   to every agent, those to come included.
 - `offered`: the MCP servers whoever runs hearth offers agents, likewise,
@@ -895,6 +897,15 @@ class Store:
             "values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (agent, now(), kind, from_name, from_kind, from_id, place, message, text, int(wakes), due, int(held)),
         )
+
+    def reached_by(self, message: int, agent: int | None = None) -> set[int]:
+        """The agents a message has been brought to: or, given one, whether it was brought to them."""
+        rows = self.db.execute(
+            "select distinct agent from inbox where message = ? and kind = 'message'"
+            + (" and agent = ?" if agent is not None else ""),
+            (message, agent) if agent is not None else (message,),
+        )
+        return {r["agent"] for r in rows}
 
     def reached(self, message: int) -> bool:
         """Whether a message has been brought to any agent."""

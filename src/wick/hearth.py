@@ -99,8 +99,34 @@ class Hearth:
     async def rename(self, account: int, name: str) -> None:
         await self.ask("POST", "/me", {"name": name}, by=account)
 
-    async def end(self, account: int, *, closed: bool = False) -> None:
-        await self.ask("POST", f"/accounts/{account}/end", {"closed": closed})
+    async def end(self, account: int, *, closed: bool = False) -> dict[str, Any]:
+        """End an account: what they kept to tell whoever runs hearth is said as they do (`told_host`)."""
+        return await self.ask("POST", f"/accounts/{account}/end", {"closed": closed})
+
+    async def runs(self, account: int, host_login: str) -> dict[str, Any]:
+        """Have an account be whoever runs hearth's, as whoever runs it says, with their own login."""
+        return await self.ask("POST", "/host/runs", {"who": str(account)}, login=host_login)
+
+    # How what's told reaches someone, and what they tell whoever runs hearth.
+
+    async def heeding(self, account: int) -> dict[str, Any]:
+        return await self.ask("GET", "/me/heeding", by=account)
+
+    async def heed(self, account: int, **parts: Any) -> dict[str, Any]:
+        """Change how what's told reaches someone; what lifting a quiet lets come is `released`."""
+        return await self.ask("POST", "/me/heeding", parts, by=account)
+
+    async def tell_host(self, account: int, telling: str, text: str, *, once_ended: bool = False) -> dict[str, Any]:
+        sent = {"telling": telling, "text": text, "once_ended": once_ended}
+        return await self.ask("POST", "/me/tell", sent, by=account)
+
+    async def told_host(self, account: int) -> list[dict[str, Any]]:
+        """What's told to someone as whoever runs hearth and still open."""
+        return await self.ask("GET", "/me/told", by=account)
+
+    async def close_told(self, message: int, account: int) -> dict[str, Any]:
+        """Close something told to whoever runs hearth, without words, as them."""
+        return await self.ask("POST", f"/messages/{message}/close", by=account)
 
     async def back(self, account: int) -> dict[str, Any]:
         return await self.ask("POST", f"/accounts/{account}/back")
@@ -175,7 +201,9 @@ class Hearth:
         ref: str | None = None,
         at: str | None = None,
         model: str | None = None,
+        telling: str | None = None,
     ) -> dict[str, Any]:
+        """Say something: what hearth answers says how it reaches each of those wick carries (`told`)."""
         uploads = [
             (await self.ask("POST", "/uploads", await asyncio.to_thread(f.read_bytes), by=by, query={"name": n}))[
                 "upload"
@@ -183,16 +211,18 @@ class Hearth:
             for n, f in files
         ]
         sent = {"text": text, "answering": answering, "files": uploads, "ref": ref, "at": at, "model": model}
+        if telling is not None:
+            sent["telling"] = telling
         return await self.ask("POST", f"/circles/{circle}/messages", sent, by=by)
 
     async def edit(self, message: int, text: str, by: int) -> dict[str, Any]:
         return await self.ask("POST", f"/messages/{message}", {"text": text}, by=by)
 
-    async def withdraw(self, message: int, why: str, by: int | None = None) -> None:
-        await self.ask("POST", f"/messages/{message}/withdraw", {"why": why}, by=by)
+    async def withdraw(self, message: int, why: str, by: int | None = None) -> dict[str, Any]:
+        return await self.ask("POST", f"/messages/{message}/withdraw", {"why": why}, by=by)
 
-    async def react(self, message: int, emoji: str, by: int) -> None:
-        await self.ask("POST", f"/messages/{message}/react", {"emoji": emoji}, by=by)
+    async def react(self, message: int, emoji: str, by: int) -> dict[str, Any]:
+        return await self.ask("POST", f"/messages/{message}/react", {"emoji": emoji}, by=by)
 
     async def message(self, message: int, by: int) -> dict[str, Any]:
         return await self.ask("GET", f"/messages/{message}", by=by)

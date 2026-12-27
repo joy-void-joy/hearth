@@ -576,7 +576,10 @@ async def test_an_agent_from_before_moves_over_with_everything_and_their_old_wor
         await moved.hearth.start()
         await moved.settle_in()
         ada = moved.agent(1)
-        assert ada.account is not None and ada.starts_in == "commons" and ada.sleeps_through == {f"place:{big}"}
+        assert ada.account is not None and ada.starts_in == "commons" and ada.sleeps_through == frozenset()
+        # How they had what reached them is hearth's to keep now.
+        general = moved.store.place(big)
+        assert general is not None and [c["id"] for c in (await moved.heeding_of(1))["sleep_in"]] == [general.circle]
         assert [n for n in notices(moved, 1) if "hearth changed under you" in n] and len(notices(moved, 1)) == 1, start
         assert not any(i.wakes for i in moved.store.unread(1))
         await moved.hearth.close()

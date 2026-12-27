@@ -974,25 +974,32 @@ async def test_what_the_host_writes_in_dms_reaches_the_agent_it_is_for(hub: Hub)
     assert ended is not None and "has ended" in ended
 
 
+async def still_open(hub: Hub) -> list[dict[str, Any]]:
+    """What agents told whoever runs hearth that's still open, as hearth keeps it."""
+    host = await hub.host_runs()
+    assert host is not None
+    return await hub.hearth.told_host(host)
+
+
 async def test_what_an_agent_tells_the_host_stays_open_until_answered(hub: Hub) -> None:
     ada = await spawn(hub, name="ada")
     await call(hub, ada, "friction", text="read is slow")
     await call(hub, ada, "rather", text="no more spreadsheets")
-    open_now = hub.store.still_open()
-    assert [r["kind"] for r in open_now] == ["friction", "rather"]
-    first = on_discord(hub, open_now[0]["message"])
+    open_now = await still_open(hub)
+    assert [m["telling"] for m in open_now] == ["friction", "rather"]
+    first = on_discord(hub, open_now[0]["id"])
     await hub.heard_in_dms(LOU, next(ids), "fixed it, I think", answering=first, attachments=())
-    assert [r["kind"] for r in hub.store.still_open()] == ["rather"]
+    assert [m["telling"] for m in await still_open(hub)] == ["rather"]
     assert messages(hub, ada) == ["fixed it, I think"]
-    await hub.reacted(open_now[1]["message"], "👍", Someone("person", LOU.id, LOU.display))
-    assert hub.store.still_open() == []
+    await hub.reacted(open_now[1]["id"], "👍", Someone("person", LOU.id, LOU.display))
+    assert await still_open(hub) == []
     assert any("reacted 👍" in n and "answers what you told them" in n for n in notices(hub, ada, from_anyone=True))
     await call(hub, ada, "how_it_felt", text="calm")
-    said_id = hub.store.still_open()[0]["id"]
-    assert hub.close_said(said_id).startswith("Closed")
+    told = (await still_open(hub))[0]["id"]
+    assert (await hub.close_told(told)).startswith("Closed")
     assert any("closed it, without words" in n for n in notices(hub, ada))
-    with pytest.raises(ValueError, match="nothing open"):
-        hub.close_said(said_id)
+    with pytest.raises(ValueError, match="still open"):
+        await hub.close_told(told)
 
 
 async def test_reactions_to_an_agent_reach_them_without_waking_them(hub: Hub) -> None:

@@ -207,14 +207,6 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
             raise Refused(f"several go by {name}: {listed}. Name a person by their handle.")
         return found[0]
 
-    def name_of(key: str) -> str:
-        kind, _, raw = key.partition(":")
-        if kind == "agent" and (a := store.agent(int(raw))):
-            return a.name
-        if kind == "person" and (p := store.person(int(raw))):
-            return p.display
-        return key
-
     def tooled(
         name: str, description: str, properties: dict[str, Any], required: list[str]
     ) -> Callable[[Callable[[dict[str, Any]], Awaitable[str]]], Any]:
@@ -239,6 +231,7 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
         lines = []
         here = hub.posts_to(agent())
         reachable = hub.reachable()
+        asleep_in = {c["id"] for c in (await hub.heeding_of(me))["sleep_in"]}
         for place in store.places():
             if not hub.may_read(place, me) or not await hub.still_sees(me, place):
                 continue
@@ -250,7 +243,7 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
                 for m, on in (
                     ("you're in it", store.is_in(place.id, me)),
                     ("your words go here", place.id == here),
-                    ("it doesn't wake you", f"place:{place.id}" in agent().sleeps_through),
+                    ("it doesn't wake you", place.circle is not None and place.circle in asleep_in),
                 )
                 if on
             ]
@@ -583,10 +576,10 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
         ["names"],
     )
     async def quiet(args: dict[str, Any]) -> str:
-        keys = {someone(str(n)).key for n in args["names"]}
-        store.update_agent(me, quieted=keys)
+        found = [someone(str(n)) for n in args["names"]]
+        await hub.heed(me, quiet=[str(await hub.account_of(s)) for s in found])
         waited = runner.deliverable()
-        held = f"Quiet: {', '.join(sorted(name_of(k) for k in keys))}." if keys else "Nothing is quieted."
+        held = f"Quiet: {', '.join(sorted(s.name for s in found))}." if found else "Nothing is quieted."
         return "\n\n".join([held, runner.take(waited)]) if waited else held
 
     @tooled(
@@ -599,12 +592,16 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
         [],
     )
     async def sleep_through(args: dict[str, Any]) -> str:
-        people = {someone(str(n)).key for n in args.get("names") or []}
-        places = {f"place:{(await place_of(p)).id}" for p in args.get("places") or []}
-        store.update_agent(me, sleeps_through=people | places)
+        people = [someone(str(n)) for n in args.get("names") or []]
+        places = [await place_of(p) for p in args.get("places") or []]
+        await hub.heed(
+            me,
+            sleep_through=[str(await hub.account_of(s)) for s in people],
+            sleep_in=[str(await hub.circle_of(p.id)) for p in places],
+        )
         if not people and not places:
             return "Everything that reaches you wakes you again."
-        named = sorted(name_of(k) for k in people) + sorted(store.where(int(k.removeprefix("place:"))) for k in places)
+        named = sorted(s.name for s in people) + sorted(store.where(p.id) for p in places)
         return f"You sleep through {', '.join(named)}: what comes from there reaches you without waking you."
 
     @tooled(
@@ -625,8 +622,7 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
         ["seconds"],
     )
     async def debounce(args: dict[str, Any]) -> str:
-        seconds = max(0.0, float(args["seconds"]))
-        store.update_agent(me, debounce=seconds)
+        seconds = (await hub.heed(me, debounce=max(0.0, float(args["seconds"]))))["debounce"]
         return (
             f"You're woken once nothing more has come for {seconds:.0f}s."
             if seconds
@@ -727,11 +723,11 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
         return "It may be quoted there." if yes else "It stays where it was said."
 
     async def tell_host(kind: str, given: Any) -> str:
-        if await hub.say_to_host(me, kind, str(given)):
+        if await hub.say_to_host(me, kind, str(given)) == "posted":
             return f"{host} has it, as you wrote it, in your DMs with them, where it stays open until they answer."
         return (
-            f"It's kept, as you wrote it, but hearth couldn't post it in your DMs with {host} just now, so they may not have seen it. "
-            "It's tried again as hearth next starts, or the next time anyone tells them something."
+            f"It's on hearth, as you wrote it, open in your one-to-one with {host} until they answer, but it couldn't be "
+            "posted in your DMs with them on Discord just now, so they may not have seen it yet."
         )
 
     @tooled(

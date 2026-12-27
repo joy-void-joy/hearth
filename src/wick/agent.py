@@ -182,14 +182,9 @@ class Runner:
 
     # What they're given.
 
-    def quieted(self) -> frozenset[str]:
-        agent = self.store.agent(self.id)
-        return agent.quieted if agent else frozenset()
-
     def deliverable(self) -> list[Item]:
-        """What's unread and not held back by their `quiet`."""
-        quiet = self.quieted()
-        return [i for i in self.store.unread(self.id) if i.from_key not in quiet]
+        """What's unread: what their `quiet` holds back, hearth keeps until they lift it."""
+        return self.store.unread(self.id)
 
     def take(self, items: list[Item]) -> str:
         """Give them what reached them: marked read, with the files of each message put in their home."""
@@ -252,8 +247,7 @@ class Runner:
 
     async def settle(self) -> None:
         """Wait, if they asked to, until nothing more has reached them for a while."""
-        agent = self.store.agent(self.id)
-        silence = agent.debounce if agent else 0
+        silence = float((await self.hub.heeding_of(self.id))["debounce"])
         if silence <= 0:
             return
         while True:
