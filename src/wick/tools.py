@@ -11,6 +11,14 @@ another server, `hearth-2`, then `hearth-3` (`servers`): `react` stays `react`,
 what hasn't changed stays loaded, and they're told. (Measured on Claude Code
 2.1.358: neither resuming nor the system prompt's `snapshot` does it, and it
 doesn't reconnect servers served over its own pipe, as hearth's are.)
+
+Claude Code defers MCP tools until they're searched for, so a session would
+start with hearth's names alone, and nobody searches for what they don't know
+they could do. So hearth's are loaded whole as the session starts (`loaded`).
+(Measured on Claude Code 2.1.358, in a room: deferred, a session saw a tool's
+name and not its description; loaded, it read the description; and a session
+that had searched for the tool while it was deferred resumed with it loaded,
+and called it.)
 """
 
 from __future__ import annotations
@@ -19,7 +27,7 @@ import hashlib
 import json
 import re
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from claude_agent_sdk import SdkMcpTool, create_sdk_mcp_server, tool
 from claude_agent_sdk.types import McpSdkServerConfig
@@ -123,7 +131,13 @@ def servers(hub: Hub, runner: Runner) -> dict[str, McpSdkServerConfig]:
             f"{why}: {', '.join(changed.values())}. The rest are as they were."
         )
         store.reach(agent.id, kind="notice", from_name="hearth", from_kind="hearth", text=text, wakes=False)
-    return {name: create_sdk_mcp_server(name, tools=each) for name, each in served.items()}
+    return {name: loaded(create_sdk_mcp_server(name, tools=each)) for name, each in served.items()}
+
+
+def loaded(server: McpSdkServerConfig) -> McpSdkServerConfig:
+    """A server whose tools Claude Code loads whole as the session starts, not once they're searched for
+    (`alwaysLoad`). The SDK passes the key on to Claude Code, though its types don't name it."""
+    return cast("McpSdkServerConfig", {**server, "alwaysLoad": True})
 
 
 def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
