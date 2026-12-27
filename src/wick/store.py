@@ -86,7 +86,8 @@ create table if not exists messages (
     edited text,                 -- when it last changed
     withdrawn text,              -- when it was taken back, and why if they said: its words are gone
     discord integer,             -- its id there, if it's there
-    quotes text not null default '[]'     -- the words its quotes stand for, as hearth gave them
+    quotes text not null default '[]',    -- the words its quotes stand for, as hearth gave them
+    source text                  -- where it was said and what says so, if in a conversation brought from elsewhere
 );
 create index if not exists said_in_place on messages (place, id);
 create unique index if not exists on_discord on messages (discord);
@@ -283,6 +284,8 @@ class Message:
     quotes: Sequence[dict[str, Any]] = ()
     before: bool = False
     """Whether it's from before hearth was kept in git, so only here."""
+    source: str | None = None
+    """Where it was said, and what says so, if it's from a conversation someone brought here."""
 
 
 @dataclass(frozen=True)
@@ -589,11 +592,11 @@ class Store:
         """Keep a message, once. Return whether it was new."""
         cur = self.db.execute(
             "insert or ignore into messages "
-            "(id, place, by_kind, by_id, by_name, at, text, answering, attachments, discord, quotes) "
-            "values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "(id, place, by_kind, by_id, by_name, at, text, answering, attachments, discord, quotes, source) "
+            "values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 *(m.id, m.place, m.by_kind, m.by_id, m.by_name, m.at, m.text, m.answering),
-                *(json.dumps(list(m.attachments)), m.discord, json.dumps(list(m.quotes))),
+                *(json.dumps(list(m.attachments)), m.discord, json.dumps(list(m.quotes)), m.source),
             ),
         )
         return cur.rowcount == 1
@@ -629,6 +632,8 @@ class Store:
 
     def last_in_dms(self, person: int) -> Message | None:
         """The last thing said in someone's DMs with any agent."""
+        if "source" not in {r["name"] for r in self.db.execute("pragma table_info(messages)")}:
+            self.db.execute("alter table messages add column source text")
         for table in ("messages", *(["messages_before"] if self._has_before() else [])):
             row = self.db.execute(
                 f"select {table}.id from {table} join places on places.id = {table}.place "
@@ -732,6 +737,7 @@ class Store:
             discord=row["discord"] if "discord" in row.keys() else row["id"],  # noqa: SIM118 - a Row holds values
             quotes=json.loads(row["quotes"]) if "quotes" in row.keys() else (),  # noqa: SIM118
             before="discord" not in row.keys(),  # noqa: SIM118
+            source=row["source"] if "source" in row.keys() else None,  # noqa: SIM118
         )
 
     # Agents.

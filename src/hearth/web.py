@@ -22,8 +22,8 @@ import secrets
 import shutil
 import sys
 import tempfile
-from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +32,8 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route
 
+from hearth import conversations
+from hearth.conversations import Conversation
 from hearth.logins import Logins
 from hearth.repo import PLAIN, clean_env
 from hearth.views import Views
@@ -42,6 +44,8 @@ log = logging.getLogger("hearth")
 ATTACHED_AT_MOST = 512 * 2**20
 WAIT_AT_MOST = 300.0
 JSON_AT_MOST = 48 * 2**20
+SESSION_AT_MOST = 256 * 2**20
+"""How large a conversation's file may be: most of a long session's is what its tools read, which isn't kept."""
 TIDY_EVERY = 3600.0
 """How often hearth looks at whether git has much to pack, in seconds."""
 GUIDE = Path(__file__).with_name("guide.md")
@@ -142,6 +146,7 @@ class Hearth:
             "about": circle.about,
             "open": circle.open,
             "pair": circle.pair,
+            "whose": accounts[circle.whose].name if circle.whose is not None else None,
             "within": circle.within if circle.within and self.world.sees(viewer, circle.within) else None,
             "members": [{"id": m, "name": accounts[m].name} for m in circle.members],
             "in_it": viewer in circle.members,
@@ -164,6 +169,7 @@ class Hearth:
             "at": message.at,
             "text": text,
             "quotes": quotes,
+            "source": self.world.came_from(message),
             "answering": message.answering,
             "files": list(message.files),
             "edited": message.edited,
@@ -172,8 +178,9 @@ class Hearth:
             "reactions": {e: [self.world.accounts[w].name for w in by] for e, by in message.reactions.items()},
         }
 
-    def event(self, event: Event, viewer: int, *, asked: int | None = None) -> dict[str, Any]:
-        """An event as someone's told of it: `asked`, of the circle of theirs that someone would like to join."""
+    def event(self, event: Event, viewer: int, *, asked: int | None = None, eyes: Sequence[int] = ()) -> dict[str, Any]:
+        """An event as someone's told of it: `asked`, of the circle of theirs that someone would like to join; `eyes`,
+        whoever else they read hearth for."""
         world = self.world
         who, whom = world.accounts[event.who], world.accounts.get(event.whom or 0)
         told: dict[str, Any] = {
@@ -199,7 +206,17 @@ class Hearth:
         if event.message is not None and world.sees_message(viewer, event.message):
             told["message"] = self.message(world.messages[event.message], viewer)
             told["quoted_in"] = [m for m in world.quoted_in(event.message) if world.sees_message(viewer, m)]
-        if event.what in {"files", "reacted", "let_quote"}:
+        if event.circle is not None and event.what in {"edited", "withdrawn", "taken_back"}:
+            changed = [event.message] if event.message is not None else world.said_in[event.circle]
+            # What's quoted somewhere they read, wherever it was said: what they read of it changed with it.
+            told["quoted"] = [
+                m
+                for m in changed
+                if any(world.sees_message(e, q) for q in world.quoted_in(m) for e in eyes or [viewer])
+            ]
+            if (event.what != "taken_back" and "message" not in told) or not world.sees(viewer, event.circle):
+                told.pop("circle", None)
+        if event.what in {"files", "reacted", "let_quote", "conversation"}:
             told["note"] = event.note
             told["paths"] = list(event.paths)
         return told
@@ -231,7 +248,7 @@ class Hearth:
             seeing = [e for e in eyes if world.hears(e, event)]
             seeing.sort(key=lambda e: event.circle is None or not world.sees(e, event.circle))
             if seeing:
-                found.append(self.event(event, seeing[0]))
+                found.append(self.event(event, seeing[0], eyes=eyes))
                 if len(found) >= at_most:
                     break
         return found, upto
@@ -612,6 +629,56 @@ def app(hearth: Hearth) -> Starlette:
         new = await do(world.bring_in, who.me, who.via, circle.id, other.id, blind=bool(given.get("blind")))
         return JSONResponse(await do(hearth.circle, new, who.me))
 
+    # Conversations had elsewhere.
+
+    async def brought(who: Caller, found: Conversation, given: Mapping[str, Any]) -> Response:
+        """Bring a conversation, as whoever sends it says: or, with `try`, say what would come."""
+        bare_ = hearth.logins.without_logins
+        pieces = tuple(replace(p, text=bare_(p.text)) for p in found.pieces)
+        found = replace(found, pieces=pieces, title=bare_(str(given.get("title") or found.title)))
+
+        async def account(name: str) -> int | None:
+            return (await do(world.named, str(given[name]))).id if given.get(name) else None
+
+        whose, agent = await account("whose"), await account("agent")
+        if given.get("try"):
+            return JSONResponse(await do(world.would_bring, who.me, found, whose=whose))
+        bring = [(await do(world.named, str(each))).id for each in given.get("bring") or []]
+        circle, comes = await do(
+            world.bring_conversation, who.me, who.via, found, whose=whose, agent=agent, bring=bring
+        )
+        return JSONResponse({**comes, "circle": await do(hearth.circle, circle, who.me)})
+
+    async def conversation(request: Request) -> Response:
+        """One behind a share link, which hearth reads, or typed up turn by turn."""
+        who = await caller(request)
+        given = await json_of(request)
+        if bool(given.get("link")) == bool(given.get("turns")):
+            msg = "give the conversation's `link`, or its `turns` as you typed them up. A session's file goes to `/conversations/file`"
+            raise Refused(msg, 422)
+        if given.get("link"):
+            found = await asyncio.to_thread(conversations.shared, str(given["link"]))
+        else:
+            found = conversations.typed_up(given["turns"], title=given.get("title"), had_in=given.get("had_in"))
+        return await brought(who, found, given)
+
+    async def conversation_file(request: Request) -> Response:
+        """One from the file its place keeps of it, which is what's sent."""
+        who = await caller(request)
+        data = await held_of(request, SESSION_AT_MOST, "a conversation's file")
+        found = await asyncio.to_thread(conversations.in_a_file, data)
+        given: dict[str, Any] = dict(request.query_params)
+        given["bring"] = [b for b in given.get("bring", "").split(",") if b.strip()]
+        given["try"] = given.get("try") == "1"
+        return await brought(who, found, given)
+
+    async def take_back(request: Request) -> Response:
+        who = await caller(request)
+        circle = await circle_of(who, request)
+        why = str((await json_of(request)).get("why") or "")
+        await do(world.take_back_conversation, who.me, who.via, circle.id, why)
+        return said("taken back: all that was brought of it has left everyone's view")
+
     # Words.
 
     async def messages(request: Request) -> Response:
@@ -689,8 +756,11 @@ def app(hearth: Hearth) -> Starlette:
     async def ask_to_quote(request: Request) -> Response:
         who = await caller(request)
         circle = await do(world.circle_named, who.me, str((await json_of(request)).get("circle") or ""))
-        already = await do(world.ask_to_quote, who.me, who.via, request.path_params["id"], circle.id)
-        return JSONResponse({"may": already, "said": "it may be quoted there" if already else "they're asked"})
+        id_ = request.path_params["id"]
+        already = await do(world.ask_to_quote, who.me, who.via, id_, circle.id)
+        asked = None if already else world.whose(world.messages[id_])
+        told = "it may be quoted there" if asked is None else f"{world.accounts[asked].name} is asked"
+        return JSONResponse({"may": already, "asked": asked, "said": told})
 
     async def let_quote(request: Request) -> Response:
         who = await caller(request)
@@ -918,6 +988,9 @@ def app(hearth: Hearth) -> Starlette:
             route("/messages/{id:int}/let_quote", let_quote, "POST"),
             route("/messages/{id:int}/files/{name}", attached),
             route("/uploads", upload, "POST"),
+            route("/conversations", conversation, "POST"),
+            route("/conversations/file", conversation_file, "POST"),
+            route("/circles/{circle}/take_back", take_back, "POST"),
             route("/events", events),
             route("/files/{path:path}", files, "GET", "PUT", "DELETE"),
             route("/view.git/{rest:path}", git, "GET", "POST"),

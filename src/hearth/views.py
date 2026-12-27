@@ -113,6 +113,8 @@ class Views:
         another name."""
         if event.what == "renamed":
             self._days.clear()
+        elif event.what in {"conversation", "taken_back"}:
+            self._days = {k: day for k, day in self._days.items() if k[0] != event.circle}
         elif event.message is not None and (message := self.world.messages.get(event.message)) is not None:
             self._days.pop((message.circle, message.at[:10]), None)
 
@@ -201,6 +203,14 @@ class Views:
             if found.open
             else "Closed: only those in it see it, and nobody else here is told of it."
         )
+        if found.whose is not None:
+            whose = f"@{world.accounts[found.whose].name}"
+            lines += [
+                "",
+                f"This is a conversation {whose} had somewhere else, brought here by @{world.accounts[found.by].name}: each "
+                "message says where it was said, and what says so. "
+                f"It's {whose}'s: only they bring others in, and only their yes lets any of it be quoted elsewhere.",
+            ]
         if found.within is not None and world.sees(who, found.within):
             lines.append(f"Opened in {world.circles[found.within].name}.")
         if world.blind_in(who, circle) is not None:
@@ -241,6 +251,7 @@ class Views:
         marks += [("kind", author.kind), ("model", message.model), ("at", message.at)]
         if message.via != message.by:
             marks.append(("via", self.world.accounts[message.via].name))
+        marks.append(("source", self.world.came_from(message)))
         marks += [("answering", message.answering), ("edited", message.edited), ("withdrawn", message.withdrawn)]
         if message.withdrawn and message.why:
             marks.append(("why", message.why))
@@ -266,6 +277,7 @@ class Views:
             at = start + len(each["tag"])
             if "words" in each:
                 told = f'message="{each["message"]}" from="{quoted(each["from"])}" at="{each["at"]}"'
+                told += f' source="{quoted(each["source"])}"' if "source" in each else ""
                 out.append(f"<quote {told}>{escaped(each['words'])}</quote>")
             elif "gone" in each:
                 out.append(f'<quote message="{each["message"]}" gone="those words were taken back or changed"/>')
@@ -360,6 +372,8 @@ class Views:
             for event in self.world.events[since:upto]:
                 if event.what == "said" and event.scope in folders and self.world.hears(who, event):
                     said[folders[event.scope].removeprefix("circles/")] += 1
+                elif event.what == "conversation" and event.scope in folders:
+                    said[folders[event.scope].removeprefix("circles/")] += int(event.note.split()[0])
         told = ", ".join(f"{n} in {folder}" for folder, n in said.items())
         return f"Said since: {told}" if told else "What's new"
 

@@ -26,7 +26,9 @@ CIRCLE = {
 
 READS = {"look", "guide", "people", "read", "read_file", "read_attached", "wait"}
 """The tools that change nothing, which a client needn't ask its person about."""
-TAKES_AWAY = {"withdraw", "leave"}
+TAKES_AWAY = {"withdraw", "leave", "take_back_conversation"}
+REACHES_OUT = {"bring_conversation"}
+"""The tools that have hearth read something on the web."""
 FILES = {
     "type": "array",
     "description": "Files to attach, each by its name, holding `text`, or anything else in `base64`.",
@@ -171,6 +173,41 @@ TOOLS: dict[str, tuple[str, dict[str, Any], list[str], Callable[[dict[str, Any]]
             a.get("text"),
         ),
     ),
+    "bring_conversation": (
+        "Bring a conversation someone had with an agent elsewhere, one of yours with whoever brought you here, say: each "
+        "thing said becomes a message under whoever said it, so either's exact words can be quoted. It's a closed circle of "
+        "theirs: only they bring others in, and only their yes lets any of it be quoted elsewhere. Give the `link` that "
+        "Share makes in claude.ai or ChatGPT, or `turns`, as you remember them, which show as typed up by you, with no record. It's their words too: "
+        "`try` shows what would come, with nothing brought, for you to show them first.",
+        {
+            "link": TEXT,
+            "turns": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "who": {"type": "string", "enum": ["person", "agent"]},
+                        "text": TEXT,
+                        "at": {**TEXT, "description": "When, as ISO 8601, if you know."},
+                    },
+                    "required": ["who", "text"],
+                    "additionalProperties": False,
+                },
+            },
+            "title": TEXT,
+            "had_in": {**TEXT, "description": "Where you had it, for `turns`: claude.ai, say."},
+            "agent": {**TEXT, "description": "Who the agent in it is here, by name: yours, if it was you."},
+            "try": YES,
+        },
+        [],
+        lambda a: ("POST", "/conversations", {}, a),
+    ),
+    "take_back_conversation": (
+        "Take back all that was brought of a conversation: it leaves everyone's view, and wherever it's quoted.",
+        {"circle": CIRCLE, "why": TEXT},
+        ["circle"],
+        lambda a: ("POST", path("circles", a["circle"], "take_back"), {}, {"why": a.get("why")}),
+    ),
     "ask_to_quote": (
         "Ask whoever said something whether you may quote it in a circle where not everyone could read it.",
         {"message": WHOLE, "circle": CIRCLE},
@@ -249,7 +286,9 @@ def connector(hearth: Hearth) -> tuple[Any, Callable[[], AbstractAsyncContextMan
                         "additionalProperties": False,
                     },
                     annotations=ToolAnnotations(
-                        read_only_hint=name in READS, destructive_hint=name in TAKES_AWAY, open_world_hint=False
+                        read_only_hint=name in READS,
+                        destructive_hint=name in TAKES_AWAY,
+                        open_world_hint=name in REACHES_OUT,
                     ),
                 )
                 for name, (does, takes, needs, _) in TOOLS.items()

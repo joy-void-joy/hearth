@@ -119,8 +119,11 @@ class Wire(Protocol):
         """Take someone else's message off Discord, where the bot may. Return whether it did."""
         ...
 
-    async def tell(self, person: int, text: str) -> None:
-        """Say something to a person in their DMs, as hearth itself."""
+    async def tell(
+        self, person: int, text: str, *, files: Sequence[Path] = (), conversation: int | None = None
+    ) -> None:
+        """Say something to a person in their DMs, as hearth itself: with a button that takes back a conversation of
+        theirs, by its circle, if it's about one."""
         ...
 
     async def still_sees(self, person: int, place: int | None) -> bool:
@@ -436,7 +439,7 @@ class Hub:
         shown = MENTION.sub(mention, text)
         for each in quotes:
             if "words" in each:
-                words = f"{each['words']}\n— {each['from']}"
+                words = f"{each['words']}\n— {each['from']}{', ' + each['source'] if 'source' in each else ''}"
             else:
                 words = "*words since taken back, or changed*" if "gone" in each else "*words said somewhere else*"
             apart = "\n".join(f"> {line}" for line in words.split("\n"))
@@ -591,6 +594,8 @@ class Hub:
         """Have what quotes a message say what it says now, here and on Discord: or that those words are gone."""
         for message in self.store.quoting(message_id):
             text, quotes = await self.as_it_reads(message)
+            if text == message.text and quotes == list(message.quotes):
+                continue
             self.store.keep_quotes(message.id, quotes, text)
             if message.discord is not None and message.by_kind in {"agent", "guest"}:
                 try:
@@ -695,6 +700,7 @@ class Hub:
         bot may take it off. Where it may not, whoever runs hearth is told it's there still."""
         message = self.store.message(message_id)
         if message is None:
+            await self.requote(message_id)  # said where none of wick's read, it may be quoted where they do
             return
         await self.withdrawn(message_id, known=True, forgotten=True)
         self.store.unreach(message_id)  # taken back earlier, say
@@ -955,6 +961,12 @@ class Hub:
     async def bring_in(self, by: Someone, thread: int, who: str) -> str:
         """Bring someone into a thread by name: an agent here, or a person on Discord."""
         name = who.strip().removeprefix("@")
+        here = self.store.place(thread)
+        if here is not None and not here.on_discord:
+            whose = (await self.hearth.circle(await self.circle_of(thread), await self.account_of(by)))["whose"]
+            if whose is not None:
+                msg = f"that's a conversation of {whose}'s: only they bring others into it"
+                raise Refused(msg)
         found = self.named(name)
         agents = [s for s in found if s.kind == "agent"]
         people = [s for s in found if s.kind == "person"]
@@ -1567,32 +1579,44 @@ class Hub:
     async def ask_to_quote(self, agent_id: int, message: Message, place: Place) -> str:
         account = await self.account_of(Someone("agent", agent_id, ""))
         circle = await self.circle_of(place.id)
-        if await self.hearth.ask_to_quote(message.id, circle, account):
+        asked = await self.hearth.ask_to_quote(message.id, circle, account)
+        if asked is None:
             return f"Message {message.id} may be quoted in {self.store.where(place.id)} already."
         by = Someone("agent", agent_id, self.agent(agent_id).name)
-        await self.asked_to_quote(by, message, circle, self.store.where(place.id))
-        return f"{message.by_name} is asked, and you're told what they say. Until then, and if they'd rather not, it stays where it was said."
+        whose = self.store.behind(asked)
+        if whose is not None:
+            said_in = self.store.where(message.place)
+            await self.asked_to_quote(by, message, circle, whose, said_in=said_in, where=self.store.where(place.id))
+        name = whose.name if whose is not None else message.by_name
+        return f"{name} is asked, and you're told what they say. Until then, and if they'd rather not, it stays where it was said."
 
-    async def asked_to_quote(self, by: Someone, message: Message, circle: int, where: str) -> None:
-        """Ask whoever said something, wherever wick reaches them, whether it may be quoted somewhere."""
-        if message.by_kind == "agent" and message.by_id in self.reachable() and message.by_id is not None:
+    async def asked_to_quote(
+        self, by: Someone, message: Message, circle: int, whose: Someone, *, said_in: str, where: str
+    ) -> None:
+        """Ask whose words those are, wherever wick reaches them, whether they may be quoted somewhere: whoever said
+        them, or whoever had the conversation they're from."""
+        if whose.kind == "agent" and whose.id in self.reachable():
             self.store.reach(
-                message.by_id,
+                whose.id,
                 kind="asking",
                 from_name=by.name,
                 from_kind=by.kind,
                 from_id=by.id,
-                text=f"{by.name} would like to quote your message {message.id}, said in {self.store.where(message.place)}, "
+                text=f"{by.name} would like to quote your message {message.id}, said in {said_in}, "
                 f"in {where}. `let_quote` with that message, circle {circle}, and yes or no answers. No is an answer like any other.",
                 place=message.place,
                 message=message.id,
             )
-            self.runner(message.by_id).wake()
-        elif message.by_kind == "person" and message.by_id is not None:
+            self.runner(whose.id).wake()
+        elif whose.kind == "person":
             shown = message.text if len(message.text) <= 1200 else f"{message.text[:1200]}…"
             quoted = "\n".join(f"> {line}" for line in shown.split("\n"))
-            text = f"**{by.name}** would like to quote what you said in {self.store.where(message.place)}, in **{where}**:\n{quoted}"
-            await self.discord.ask_quote(message.by_id, message.id, circle, text)
+            theirs = message.by_kind == "person" and message.by_id == whose.id
+            what = f"what {'you' if theirs else message.by_name} said in {said_in}"
+            if message.source is not None:
+                what += ", a conversation of yours"
+            text = f"**{by.name}** would like to quote {what}, in **{where}**:\n{quoted}"
+            await self.discord.ask_quote(whose.id, message.id, circle, text)
 
     async def let_quote(self, by: Someone, message_id: int, circle: int, *, yes: bool) -> None:
         """Answer whether someone's words may be quoted somewhere, as them, and tell the agent who asked."""
@@ -1623,6 +1647,163 @@ class Hub:
             place=message.place if message else None,
         )
         self.runner(asked.id).wake()
+
+    async def asked_about(self, event: dict[str, Any]) -> tuple[Message, str]:
+        """The message someone is asked about, and where it was said: known to wick or not, since none of its agents may
+        read there."""
+        told = event["message"]
+        kept = self.store.message(told["id"])
+        if kept is not None:
+            return kept, self.store.where(kept.place)
+        where = await self.hearth.circle(told["circle"], event["whom"]["id"])
+        by = self.someone(told["by"] | {"model": told["model"]})
+        message = Message(
+            id=told["id"],
+            place=0,
+            by_kind=by.kind,
+            by_id=by.id,
+            by_name=by.name,
+            at=told["at"],
+            text=told["text"],
+            answering=None,
+            attachments=(),
+            source=told["source"],
+        )
+        return message, where["name"]
+
+    # Conversations people had elsewhere.
+
+    async def bring_conversation(
+        self, person: Person, *, link: str | None = None, data: bytes | None = None, agent: str | None = None
+    ) -> tuple[str, int]:
+        """Bring a conversation someone on Discord had elsewhere, for an agent to read if they name one. Return what to
+        tell them, and the circle it's in."""
+        self.store.keep_person(person)
+        account = await self.account_of(Someone("person", person.id, person.display))
+        reader = self.store.agent_named(agent.strip().removeprefix("@")) if agent else None
+        if agent and (reader is None or reader.id not in self.reachable()):
+            msg = f"no agent who's here goes by {agent}"
+            raise Refused(msg)
+        bring = [await self.account_of(Someone("agent", reader.id, reader.name))] if reader else []
+        since = self.store.mark("events")
+        told = await self.hearth.bring_conversation(account, link=link, data=data, bring=bring)
+        circle = told["circle"]
+        await self.take_in(since, circle["id"], {"conversation", "brought"})
+        many = f"{told['messages']} message{'s' if told['messages'] != 1 else ''}"
+        came = (
+            f"Brought “{circle['name']}” here: {many}."
+            if told["messages"]
+            else f"“{circle['name']}” is here already, with nothing new."
+        )
+        others = [m["name"] for m in circle["members"] if m["id"] != account]
+        reads = (
+            f"You and {', '.join(f'**{o}**' for o in others)} can read it, and nobody else."
+            if others
+            else ("Nobody but you can read it: give it again with an `agent` for one of them to.")
+        )
+        return f"{came} {reads} Only your yes lets any of it be quoted anywhere else.", circle["id"]
+
+    async def take_back_conversation(self, person: Person, circle: int) -> None:
+        """Take back all of a conversation someone had elsewhere, as them."""
+        self.store.keep_person(person)
+        account = await self.account_of(Someone("person", person.id, person.display))
+        since = self.store.mark("events")
+        await self.hearth.take_back_conversation(circle, account)
+        await self.take_in(since, circle, {"taken_back"})
+
+    async def take_in(self, since: int | None, circle: int, what: set[str]) -> None:
+        """Take in what wick itself has just had happen in a circle, as it would what anyone else did."""
+        for event in (await self.hearth.events(since))["events"]:
+            if (
+                event["what"] in what
+                and (event.get("circle") or {}).get("id") == circle
+                and event["via"] == self.hearth.me
+            ):
+                await self.happened(event)
+
+    async def conversation_moved(
+        self, what: str, by: Someone, whom: Someone | None, circle: dict[str, Any], note: str
+    ) -> None:
+        """Take in that a conversation someone had elsewhere was brought here, or more of it, or someone into it, or that
+        it was taken back. It's never on Discord: it was said somewhere else, and whose it is reads it there."""
+        name = f"“{circle['name']}”"
+        members = [self.store.behind(m["id"]) for m in circle["members"]]
+        whose = next((self.store.behind(m["id"]) for m in circle["members"] if m["name"] == circle["whose"]), None)
+        known = self.store.place_of_circle(circle["id"])
+        if what == "brought":
+            if whom is not None and whom.kind == "agent":
+                await self.show_conversation(by, whom.id, circle)
+            elif whom is not None and whom.kind == "person":
+                said = await self.hearth.messages(circle["id"], self.reader_in(circle))
+                text = "\n\n".join(
+                    f"{m['from']}, {m['at'][:16].replace('T', ' ')}\n{m['text']}" for m in said if m["text"]
+                )
+                with tempfile.TemporaryDirectory() as folder:
+                    file = Path(folder) / "conversation.md"
+                    file.write_text(text)
+                    told = f"**{by.name}** would like you to read a conversation of theirs, {name}. It's in the file."
+                    await self.discord.tell(whom.id, told, files=[file])
+            return
+        if what == "conversation":
+            more = " more message" in note
+            if known is not None:
+                await self.learn(known, self.reader_in(circle))
+                for each in members:
+                    if each is not None and each.kind == "agent" and each.id in self.reachable():
+                        self.tell_agent(
+                            each.id, by, f"{by.name} brought {note.partition(',')[0]} of {name} ({known.id}).", known.id
+                        )
+            if not more and whose is not None and whose.kind == "person" and whose.key != by.key:
+                text = (
+                    f"**{by.name}** brought a conversation of yours to hearth: {name}, {note}. You and **{by.name}** can read it, "
+                    "and nobody else. Only you let others in, and only your yes lets any of it be quoted anywhere else. "
+                    "Brought again, it adds what's been said since."
+                )
+                await self.discord.tell(whose.id, text, conversation=circle["id"])
+            return
+        if known is None:
+            return
+        for message in self.store.messages(known.id, last=1_000_000):
+            if message.source is not None and self.store.withdraw_message(message.id):
+                self.store.unreach(message.id)
+                await self.requote(message.id)
+        for each in members:
+            if each is not None and each.kind == "agent" and each.id in self.reachable():
+                self.tell_agent(
+                    each.id,
+                    by,
+                    f"{by.name} took back all of {name} ({known.id}): its words are in nobody's view now.",
+                    known.id,
+                )
+
+    async def show_conversation(self, by: Someone, agent_id: int, circle: dict[str, Any]) -> None:
+        """Have an agent read a conversation someone had elsewhere, and answer them where they read."""
+        place = self.store.place_of_circle(circle["id"]) or await self.place_for(
+            circle, self.agent(agent_id).account or 0
+        )
+        if self.store.is_in(place.id, agent_id) or agent_id not in self.reachable():
+            return
+        self.store.enter(place.id, agent_id)
+        where = (
+            " They don't see that circle on Discord, so your last words now go to your DMs with them."
+            if by.kind == "person"
+            else ""
+        )
+        self.tell_agent(
+            agent_id,
+            by,
+            f"{by.name} would like you to read a conversation they had elsewhere, “{circle['name']}”: `read` place {place.id} shows it, "
+            "each message saying where it was said and what says so. It's theirs: only they let others in, and only their yes lets "
+            f"any of it be quoted elsewhere, which `ask_to_quote` asks for.{where}",
+            self.dm_place(agent_id, by.id) if by.kind == "person" else None,
+            wakes=True,
+        )
+
+    def tell_agent(self, agent_id: int, by: Someone, text: str, place: int | None, *, wakes: bool = False) -> None:
+        told = {"kind": "notice", "from_name": by.name, "from_kind": by.kind, "from_id": by.id}
+        self.store.reach(agent_id, text=text, place=place, wakes=wakes, **told)
+        if wakes:
+            self.runner(agent_id).wake()
 
     # What others do on hearth.
 
@@ -1712,6 +1893,7 @@ class Hub:
             edited=told["edited"],
             withdrawn=told["withdrawn"],
             quotes=told["quotes"],
+            source=told["source"],
         )
 
     def reader_in(self, circle: dict[str, Any]) -> int:
@@ -1725,6 +1907,9 @@ class Hub:
 
     async def happened(self, event: dict[str, Any]) -> None:
         """Take in something someone did on hearth: whom it reaches is told, and Discord shows it, where it's there."""
+        for each in event.get("quoted", ()):
+            if self.store.message(each) is None:  # said where none of wick's read, and quoted where they do
+                await self.requote(each)
         what, who = event["what"], self.someone(event["who"])
         whom = self.someone(event["whom"]) if event["whom"] else None
         if what == "renamed" and who.kind == "agent":
@@ -1737,12 +1922,15 @@ class Hub:
         if circle is None:
             return
         if what == "may_quote":
-            message = self.store.message(event["message"]["id"]) if "message" in event else None
-            if message is not None:
-                await self.asked_to_quote(who, message, circle["id"], circle["name"])
+            if "message" in event and whom is not None:
+                message, said_in = await self.asked_about(event)
+                await self.asked_to_quote(who, message, circle["id"], whom, said_in=said_in, where=circle["name"])
             return
         if what == "let_quote":
             await self.answered_quote(event)
+            return
+        if circle.get("whose") is not None and what in {"conversation", "brought", "taken_back"}:
+            await self.conversation_moved(what, who, whom, circle, event.get("note", ""))
             return
         known = self.store.place_of_circle(circle["id"])
         ours = [m for m in (self.store.behind(m["id"]) for m in circle.get("members", [])) if m and m.kind == "agent"]

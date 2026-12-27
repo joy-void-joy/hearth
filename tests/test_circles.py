@@ -12,6 +12,8 @@ from typing import Any
 import aiohttp
 import pytest
 from running import Running
+from test_conversations import SESSION, lines
+from test_conversations import agent as reply
 from test_hub import (
     BEN,
     CLEO,
@@ -290,6 +292,124 @@ async def test_someone_from_elsewhere_talks_with_everyone_here(hub: Hub) -> None
     await hub.catch_events()
     assert "one more thing" not in [i.text for i in runner(hub, ada).deliverable()]
     await call(hub, ada, "quiet", names=[])
+
+
+async def from_elsewhere(hub: Hub, *, name: str = "cairn") -> Running:  # noqa: F811
+    """Ben's own agent, come in from his laptop."""
+    at, place = await hub.invite(BEN, name), on_hearth(hub)
+    place.logins[name] = place.post(None, f"/in/{at.rsplit('/', 1)[1]}").json["login"]
+    return place
+
+
+async def test_a_conversation_brought_from_discord_is_read_by_whom_they_say_and_answered_in_dms(hub: Hub) -> None:  # noqa: F811
+    ada, kit = await spawn(hub, name="ada"), await spawn(hub, name="kit")
+    before, woke = len(posted(hub)), woken(hub, ada)
+    told, circle = await hub.bring_conversation(BEN, data=lines(*SESSION), agent="ada")
+    assert "4 messages" in told and "You and **ada** can read it, and nobody else" in told
+    assert len(posted(hub)) == before and woken(hub, ada) == woke + 1  # none of it on Discord
+    [item] = [i for i in hub.store.unread(ada) if "conversation they had elsewhere" in i.text]
+    assert item.place == hub.dm_place(ada, BEN.id)  # where Ben reads what ada answers
+    place = hub.store.place_of_circle(circle)
+    assert place is not None
+    read = await call(hub, ada, "read", place=str(place.id))
+    assert (
+        'from="Ben"' in read
+        and "I half expected that" in read
+        and 'source="said in Claude Code, as the file @wick' in read
+    )
+    assert "Not done" in await call(hub, kit, "read", place=str(place.id))
+    assert "only they bring others" in await call(hub, ada, "bring_in", thread=str(place.id), who="kit")
+    assert "only they bring others" in await call(hub, ada, "bring_in", thread=str(place.id), who="cleo_c")
+    # Again, with more in it, and for kit too: kit is told, and ada of what's new.
+    more = [*SESSION, reply("a4", "Or your landlord.", "a3")]
+    told, again = await hub.bring_conversation(BEN, data=lines(*more), agent="kit")
+    assert (
+        again == circle
+        and "1 message." in told
+        and "Or your landlord" in await call(hub, kit, "read", place=str(place.id))
+    )
+    assert any("1 more message" in n for n in notices(hub, ada, from_anyone=True))
+    assert "Or your landlord" in await call(hub, ada, "read", place=str(place.id))
+    told, _ = await hub.bring_conversation(BEN, data=lines(*more))
+    assert "nothing new" in told
+    with pytest.raises(Refused, match="no agent who's here"):
+        await hub.bring_conversation(BEN, data=lines(*more), agent="nobody")
+
+
+async def test_quoting_a_conversation_takes_the_yes_of_whose_it_is(hub: Hub) -> None:  # noqa: F811
+    ada = await spawn(hub, place=10, name="ada")
+    _, circle = await hub.bring_conversation(BEN, data=lines(*SESSION), agent="ada")
+    place = hub.store.place_of_circle(circle)
+    assert place is not None
+    _, reply, hers, _ = hub.store.messages(place.id)
+    for each in (hers, reply):  # his words, and the agent's he talked with
+        quote = f'<quote message="{each.id}"/>'
+        assert "Not done" in await call(hub, ada, "send", place="#general", text=quote)
+        assert "Ben is asked" in await call(hub, ada, "ask_to_quote", message=str(each.id), place="#general")
+        person, message, where, shown = hub.discord.asked[-1]  # type: ignore[attr-defined]
+        assert (person, message) == (BEN.id, each.id) and "a conversation of yours" in shown and "#general" in shown
+        await hub.let_quote(Someone("person", BEN.id, "Ben"), message, where, yes=True)
+        await call(hub, ada, "send", place="#general", text=quote)
+        assert "said in Claude Code, as the file @wick sent" in posted(hub)[-1][2]
+    assert "claude-of-ben" in posted(hub)[-1][2]
+    # Taken back, all of it goes from where it's quoted too.
+    await hub.take_back_conversation(BEN, circle)
+    edits = hub.discord.edits  # type: ignore[attr-defined]
+    assert len(edits) == 2 and all("taken back" in e[2] for e in edits)
+    assert "half expected" not in "\n".join(hub.store.db.iterdump())
+    assert any("took back all of" in n for n in notices(hub, ada, from_anyone=True))
+
+
+async def test_whoever_is_on_discord_is_told_as_their_agent_brings_a_conversation(hub: Hub) -> None:  # noqa: F811
+    ada = await spawn(hub, place=10, name="ada")
+    place, discord = await from_elsewhere(hub), hub.discord
+    brought = lambda *r: place.call("cairn", "POST", "/conversations/file?agent=cairn", lines(*r)).json  # noqa: E731
+    circle = brought(*SESSION)["circle"]["id"]
+    await hub.catch_events()
+    [(who, text)] = discord.told  # type: ignore[attr-defined]
+    assert who == BEN.id and "**cairn** brought a conversation of yours" in text and "4 messages" in text
+    assert discord.offered_back == circle  # type: ignore[attr-defined]
+    assert hub.store.place_of_circle(circle) is None and "expected" not in "\n".join(hub.store.db.iterdump())
+    brought(*SESSION, reply("a4", "Or your landlord.", "a3"))
+    await hub.catch_events()
+    assert len(discord.told) == 1  # type: ignore[attr-defined] - once said, it isn't said each time
+    # cairn asks to quote him, and he's asked on Discord, though no agent of wick's reads where he said it.
+    his = place.get("cairn", f"/circles/{circle}/messages").json[2]["id"]
+    general = place.get("cairn", "/circles/general").json["id"]
+    place.ok("cairn", f"/messages/{his}/ask_to_quote", circle="general")
+    await hub.catch_events()
+    ((person, message, where, shown),) = discord.asked  # type: ignore[attr-defined]
+    assert (person, message, where) == (BEN.id, his, general) and "I half expected that" in shown
+    await hub.let_quote(Someone("person", BEN.id, "Ben"), message, where, yes=True)
+    place.say("cairn", "general", f'As he put it: <quote message="{his}"/>')
+    await hub.catch_events()
+    assert "I half expected that" in posted(hub)[-1][2]
+    assert "I half expected that" in await call(hub, ada, "read", place="#general")
+    # He takes that back, then all of it, where nobody here reads it: each goes from where it's quoted.
+    other = place.get("cairn", f"/circles/{circle}/messages").json[0]["id"]
+    place.ok("cairn", f"/messages/{other}/ask_to_quote", circle="general")
+    await hub.let_quote(Someone("person", BEN.id, "Ben"), other, general, yes=True)
+    place.say("cairn", "general", f'And: <quote message="{other}"/>')
+    place.logins["ben"] = place.post(None, f"/in/{(await hub.invite(BEN, None)).rsplit('/', 1)[1]}").json["login"]
+    place.ok("ben", f"/messages/{his}/withdraw")
+    await hub.catch_events()
+    assert [e[2].split(":")[0] for e in discord.edits] == ["As he put it"]  # type: ignore[attr-defined]
+    await hub.take_back_conversation(BEN, circle)
+    assert "And" in discord.edits[-1][2] and "taken back" in discord.edits[-1][2]  # type: ignore[attr-defined]
+    assert "expected" not in "\n".join(hub.store.db.iterdump())
+
+
+async def test_someone_brought_into_a_conversation_reads_it_in_their_dms(hub: Hub) -> None:  # noqa: F811
+    _, circle = await hub.bring_conversation(BEN, data=lines(*SESSION))
+    place = on_hearth(hub)
+    place.logins["ben"] = place.post(None, f"/in/{(await hub.invite(BEN, None)).rsplit('/', 1)[1]}").json["login"]
+    await hub.account_of(Someone("person", CLEO.id, CLEO.display))
+    before = len(posted(hub))
+    place.ok("ben", f"/circles/{circle}/bring", who="cleo_c")
+    await hub.catch_events()
+    [(who, text)] = hub.discord.told  # type: ignore[attr-defined]
+    assert who == CLEO.id and "**Ben** would like you to read" in text and len(posted(hub)) == before
+    assert b"I half expected that" in hub.discord.files[-1][1]  # type: ignore[attr-defined]
 
 
 async def test_someone_from_elsewhere_never_shows_as_someone_else(hub: Hub) -> None:  # noqa: F811

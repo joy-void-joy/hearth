@@ -8,9 +8,10 @@ from unittest.mock import AsyncMock, Mock
 
 import discord
 import pytest
+from test_conversations import SESSION, lines
 from test_hub import BEN, CLEO, hub, ids, messages, posted, said, spawn  # noqa: F401 - `hub` is a fixture
 
-from wick.bot import ASLEEP, AWAKE, Bot, MayQuote, board_of, laid_out, place_of
+from wick.bot import ASLEEP, AWAKE, Bot, MayQuote, TakeBack, board_of, laid_out, place_of
 from wick.hub import STATUS_LIMIT, Hub, status_of
 from wick.tools import Refused
 
@@ -452,6 +453,34 @@ async def test_only_whoever_said_something_answers_whether_it_may_be_quoted(bot:
         else:
             with pytest.raises(Refused, match="only if they agree"):
                 await may()
+
+
+async def test_bring_brings_a_conversation_for_whom_they_say_and_takes_it_back(bot: Bot) -> None:
+    ada = await spawn(bot.hub, name="ada")
+    command: Any = bot.tree.get_command("bring")
+    file = Mock(read=AsyncMock(return_value=lines(*SESSION)))
+    interaction, answered = used()
+    await command.callback(interaction, None, None, "ada")
+    assert "its link, or its file" in answered.await_args.args[0]
+    interaction, _ = used()
+    await command.callback(interaction, None, file, "ada")
+    sent = interaction.followup.send.await_args
+    assert sent.kwargs["ephemeral"] and "4 messages" in sent.args[0] and "**ada** can read it" in sent.args[0]
+    [button] = sent.kwargs["view"].children
+    [circle] = [c for c in bot.hub.place.world.circles.values() if c.whose is not None]  # type: ignore[attr-defined]
+    kept = bot.store.place_of_circle(circle.id)
+    assert (
+        button.item.custom_id == f"hearth:take-back:{circle.id}" and kept is not None and bot.store.is_in(kept.id, ada)
+    )  # type: ignore[union-attr]
+    for who, gone in ((CLEO, False), (BEN, True)):
+        pressed, _ = used()
+        pressed.client, pressed.user.id, pressed.user.name = bot, who.id, who.handle
+        pressed.response.edit_message = AsyncMock()
+        await TakeBack(circle.id).callback(pressed)
+        assert pressed.followup.send.await_args.args[0].startswith("-# It's taken back") == gone
+    interaction, _ = used()
+    await command.callback(interaction, "https://example.org/share/x", None, None)
+    assert "Not done" in interaction.followup.send.await_args.args[0]
 
 
 async def test_invite_gives_whoever_asks_a_way_in_that_nobody_else_sees(bot: Bot) -> None:

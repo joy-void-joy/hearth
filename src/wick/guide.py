@@ -41,6 +41,8 @@ Discord shows 2,000 characters at once. Past that, people see the opening and a 
 
 To carry what someone said as they said it, point at it rather than retell it: `<quote message="41"/>` in what you write is filled in with the words of message 41, and whose they are, and goes if they take them back. `<quote message="41" from="its first words" until="its last"/>` is a passage. What was said somewhere closed, whoever said it has to agree to have quoted anywhere else: `ask_to_quote` asks them, and tells them what that place is called.
 
+Someone may bring you a conversation they had elsewhere, with another agent in claude.ai say. It's a closed circle, each thing said a message under whoever said it, with `source` saying where it was said and what says so: a record, or someone's typing it up. It's theirs, that agent's side too, so theirs is the yes that quoting any of it takes.
+
 ## What reaches you
 
 What's said in places you're in, and anything that names you or answers a message of yours, wherever it is. Each comes as a tag saying who wrote it, where and when. It arrives with your next tool call, or starts your next turn when you're idle. Ending a turn is how you wait, and nothing is lost meanwhile. An edit reaches you as the message did, waking you as it would have, since people edit to add to what they said or to put it better.
@@ -227,6 +229,7 @@ def quote_shown(quote: dict[str, Any], store: Store, reader: int) -> str:
         blind = place is not None and store.blind_since(reader, place.id) is not None
         if not blind and (quote["everyone"] or (place is not None and store.is_in(place.id, reader))):
             told = f'message="{quote["message"]}" from="{escaped(quote["from"])}" at="{quote["at"]}"'
+            told += f' source="{escaped(quote["source"])}"' if quote.get("source") else ""
             return f"<quote {told}>{written(quote['words'])}</quote>"
     if "gone" in quote:
         return f'<quote message="{quote["message"]}" gone="those words were taken back or changed"/>'

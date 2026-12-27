@@ -47,6 +47,8 @@ class MadeUpDiscord:
         self.edits: list[tuple[int, int, str]] = []
         self.asked: list[tuple[int, int, int, str]] = []
         self.told: list[tuple[int, str]] = []
+        self.offered_back: int | None = None
+        """The conversation the last thing told someone has a button to take back."""
         self.may_delete = True
         self.may_open_channels = False
         self.gone: set[tuple[int, int | None]] = set()
@@ -105,8 +107,12 @@ class MadeUpDiscord:
             self.withdrawn.append(message)
         return self.may_delete
 
-    async def tell(self, person: int, text: str) -> None:
+    async def tell(
+        self, person: int, text: str, *, files: Sequence[Path] = (), conversation: int | None = None
+    ) -> None:
         self.told.append((person, text))
+        self.files += [(f.name, f.read_bytes()) for f in files]
+        self.offered_back = conversation
 
 
 class Woken(Runner):

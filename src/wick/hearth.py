@@ -197,9 +197,24 @@ class Hearth:
     async def message(self, message: int, by: int) -> dict[str, Any]:
         return await self.ask("GET", f"/messages/{message}", by=by)
 
-    async def ask_to_quote(self, message: int, circle: int, by: int) -> bool:
-        """Ask whoever said something whether it may be quoted in a circle. Return whether it already may."""
-        return (await self.ask("POST", f"/messages/{message}/ask_to_quote", {"circle": str(circle)}, by=by))["may"]
+    async def ask_to_quote(self, message: int, circle: int, by: int) -> int | None:
+        """Ask whose words those are whether they may be quoted in a circle. Return whom that asks, if they need to be."""
+        return (await self.ask("POST", f"/messages/{message}/ask_to_quote", {"circle": str(circle)}, by=by))["asked"]
+
+    async def bring_conversation(
+        self, by: int, *, link: str | None = None, data: bytes | None = None, bring: Sequence[int] = ()
+    ) -> dict[str, Any]:
+        """Bring a conversation someone had elsewhere: by its share link, or the file its place keeps of it."""
+        if data is not None:
+            query = {"bring": ",".join(map(str, bring))}
+            return await self.ask("POST", "/conversations/file", data, by=by, query=query)
+        return await self.ask("POST", "/conversations", {"link": link, "bring": [str(b) for b in bring]}, by=by)
+
+    async def take_back_conversation(self, circle: int, by: int) -> None:
+        await self.ask("POST", f"/circles/{circle}/take_back", {}, by=by)
+
+    async def circle(self, circle: int, by: int) -> dict[str, Any]:
+        return await self.ask("GET", f"/circles/{circle}", by=by)
 
     async def let_quote(self, message: int, circle: int, by: int, *, yes: bool) -> None:
         await self.ask("POST", f"/messages/{message}/let_quote", {"circle": circle, "yes": yes}, by=by)
@@ -212,8 +227,14 @@ class Hearth:
         await self.ask("PUT", f"/files/{quote(path)}", data, query={"note": note})
 
     async def messages(self, circle: int, by: int) -> list[dict[str, Any]]:
-        """The last thousand things said in a circle, as someone reads them."""
-        return await self.ask("GET", f"/circles/{circle}/messages", by=by, query={"last": 1000})
+        """All that was said in a circle, as someone reads it."""
+        found: list[dict[str, Any]] = []
+        while True:
+            query = {"last": 1000, "after": found[-1]["id"] if found else 0}
+            some = await self.ask("GET", f"/circles/{circle}/messages", by=by, query=query)
+            found += some
+            if len(some) < 1000:
+                return found
 
     async def attached(self, message: int, name: str, by: int) -> bytes:
         """A file attached to a message."""

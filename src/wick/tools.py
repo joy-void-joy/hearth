@@ -307,6 +307,7 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
                 )
                 continue
             edited = f' edited="{m.edited}"' if m.edited else ""
+            edited += f' source="{escaped(m.source)}"' if m.source else ""
             room.give_files(hub.config, me, m.id, m.attachments)
             files = files_shown(m.id, m.attachments)
             out.append(

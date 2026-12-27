@@ -24,6 +24,12 @@ anything, but one takes it: someone brought in `blind` sees only what people say
 from then on, and not what was said before, what anyone else says, or what's been
 made there, until they've said something of their own.
 
+**A conversation someone had elsewhere**, with an agent of theirs, is a closed
+circle once it's brought here (`Circle.whose`), what each said a message by them.
+It's that person's: only they bring others in, and only their yes lets any of it,
+the agent's side too, be quoted elsewhere (`whose`). Each message says where it
+was said, and what says so (`came_from`), since an agent may have typed it up.
+
 **Each write is one commit**, about one circle or one account, never two. So
 what a commit says can be shown to whoever sees what it's about, and the commits
 in order are hearth's events: what happened, who did it, and through whom
@@ -49,9 +55,12 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from hearth.repo import PLAIN, PROGRAM, Change, Entry, Repo, blob_id
+
+if TYPE_CHECKING:
+    from hearth.conversations import Conversation, Turn
 
 NAME = re.compile(r"[^\W_][\w.-]{1,31}")
 """A name: 2 to 32 letters, digits, `.`, `-` or `_`, starting with a letter or a digit."""
@@ -114,6 +123,10 @@ class Circle:
     """Who's in it, and since when."""
     blind: Mapping[int, int] = field(default_factory=dict)
     """Who sees none of it yet, and the last message said before they came. It holds whether or not they stay in it."""
+    whose: int | None = None
+    """Who had it, if it's a conversation brought here from elsewhere."""
+    conversation: str | None = None
+    """What says it's that same conversation, as it's brought again: none once it's all taken back."""
 
 
 @dataclass(frozen=True)
@@ -136,6 +149,12 @@ class Message:
     reactions: Mapping[str, tuple[int, ...]] = field(default_factory=dict)
     may_quote: tuple[int, ...] = ()
     """The circles whoever said it agreed to have it quoted in."""
+    had_in: str | None = None
+    """Where it was said, if it's from a conversation brought here: `Claude Code`."""
+    record: str = ""
+    """What says it was, then: `shared`, `sent` or `typed` (`hearth.conversations`)."""
+    pieces: tuple[str, ...] = ()
+    """What it's made of there, by the ids it has there: kept as it's taken back, so it isn't brought again."""
 
 
 @dataclass(frozen=True)
@@ -143,7 +162,7 @@ class Event:
     n: int
     what: str
     """`came`, `renamed`, `ended`, `back`, `login`; `opened`, `changed`, `joined`, `left`, `brought`, `asked`;
-    `said`, `edited`, `withdrawn`, `reacted`, `may_quote`, `let_quote`; `files`, `forgot`."""
+    `said`, `edited`, `withdrawn`, `reacted`, `may_quote`, `let_quote`; `conversation`, `taken_back`; `files`, `forgot`."""
     who: int
     via: int
     at: str
@@ -165,6 +184,8 @@ class Event:
         return ("circle", self.circle) if self.circle is not None else ("account", self.whom or self.who)
 
 
+NOTED = {"files", "reacted", "may_quote", "let_quote", "conversation"}
+"""The events that say something more."""
 GITS_OWN = re.compile(r"\.git([ .:\\].*)?|git~\d.*", re.DOTALL)
 """What some machine or other takes for git's own folder."""
 
@@ -256,6 +277,8 @@ class World:
         self.said_in: dict[int, list[int]] = defaultdict(list)
         self.files: dict[Scope, dict[str, Entry]] = defaultdict(dict)
         self.refs: dict[tuple[str, int, str], int] = {}
+        self.quoters: dict[int, set[int]] = defaultdict(set)
+        """The messages that quote each message, or did."""
         entries = self.repo.entries(self.tip)
         kept = self.repo.blobs([blob for path, (_, blob) in entries.items() if self._is_record(path)])
         for path, (mode, blob) in entries.items():
@@ -271,7 +294,7 @@ class World:
                 self._keep(Circle(**{**data, **by_id}))
             else:
                 reactions = {k: tuple(v) for k, v in data["reactions"].items()}
-                lists = {"files": tuple(data["files"]), "may_quote": tuple(data["may_quote"])}
+                lists = {k: tuple(data.get(k, ())) for k in ("files", "may_quote", "pieces")}
                 self._keep(Message(**{**data, **lists, "reactions": reactions}))
         for ids in self.said_in.values():
             ids.sort()
@@ -297,6 +320,8 @@ class World:
                 if record.id not in self.messages:
                     self.said_in[record.circle].append(record.id)
                 self.messages[record.id] = record
+                for quoted in self._quotes_in(record):
+                    self.quoters[int(quoted[1])].add(record.id)
                 if record.ref is not None:
                     self.refs[("message", record.via, record.ref)] = record.id
 
@@ -340,7 +365,7 @@ class World:
             via=int(one["Via"]),
             at=one["At"],
             commit=commit,
-            note=note if one["What"] in {"files", "reacted", "may_quote", "let_quote"} else "",
+            note=note if one["What"] in NOTED else "",
             paths=tuple(v for k, v in lines if k == "Path"),
             **ids,
         )
@@ -574,8 +599,12 @@ class World:
             return True
         if event.what in {"may_quote", "let_quote"}:
             return event.who == who
+        if event.message is not None and event.what in {"edited", "withdrawn"}:  # what quotes it changes with it
+            return any(self.sees_message(who, m) for m in (event.message, *self.quoted_in(event.message)))
         if event.message is not None:
             return self.sees_message(who, event.message)
+        if event.what == "taken_back":
+            return self.sees(who, event.circle) or bool(self.quoted_from(who, event.circle))
         if event.what == "files":
             return self.sees_files(who, ("circle", event.circle))
         return self.sees(who, event.circle)
@@ -749,6 +778,9 @@ class World:
             if found.pair:
                 msg = "a one-to-one stays the two of you: open a circle to talk with more"
                 raise Refused(msg)
+            if found.whose is not None and by != found.whose:
+                msg = f"that's a conversation of {self.accounts[found.whose].name}'s: only they bring others into it"
+                raise Refused(msg)
             if self.blind_in(by, circle) is not None:
                 msg = "you're blind there still: bring others in once you've said something"
                 raise Refused(msg)
@@ -772,7 +804,7 @@ class World:
                 str(c.id)
                 for c in self.circles.values()
                 if (c.id == int(text) if text.isdecimal() else c.name.lower() == text.lower())
-                and not (c.pair or c.open or who in c.members)
+                and not (c.pair or c.open or who in c.members or c.whose is not None)
             ]
             self._write("asked", who=who, via=via, paths=found, records=[self.accounts[who]])
 
@@ -852,13 +884,18 @@ class World:
             raise Refused(msg, 422) from None
         return min(given, datetime.now(UTC).astimezone()).isoformat(timespec="seconds")
 
+    def whose(self, message: Message) -> int:
+        """Whose say it is what becomes of a message: whoever said it, or, in a conversation brought here, whoever had that."""
+        whose = self.circles[message.circle].whose
+        return whose if whose is not None and message.had_in is not None else message.by
+
     def _own(self, by: int, message: int, *, or_carried: bool = False) -> Message:
         """A message of someone's own, where they still see it: or, `or_carried`, to be taken back wherever it is, by
         them or by whoever carried it here."""
         found = self.messages.get(message)
-        if found is None or not (or_carried and by in {found.by, found.via}):
+        if found is None or not (or_carried and by in {found.by, found.via, self.whose(found)}):
             found = self.message_for(by, message)
-        if by not in ({found.by, found.via} if or_carried else {found.by}):
+        if by != self.whose(found) and not (or_carried and by in {found.by, found.via}):
             msg = f"message {message} isn't yours"
             raise Refused(msg)
         if found.withdrawn:
@@ -869,6 +906,9 @@ class World:
     def edit(self, by: int, via: int, message: int, text: str) -> Message:
         with self.lock:
             was = self._own(by, message)
+            if was.had_in is not None:
+                msg = "that's what was said somewhere else, which stays as it was said there: take it back, rather than change it"
+                raise Refused(msg)
             text = text.replace("\0", "")
             self._check_words(text)
             self._check_quotes(by, was.circle, text)
@@ -947,11 +987,16 @@ class World:
 
     # Someone's exact words, carried somewhere else.
 
+    @staticmethod
+    def _quotes_in(message: Message) -> list[re.Match[str]]:
+        """The quotes in a message: none in what was said somewhere else, where the same letters meant nothing."""
+        return [] if message.had_in is not None else list(QUOTE.finditer(message.text))
+
     def _may_quote(self, by: int, source: Message, circle: int) -> bool:
-        """Whether a message may be quoted in a circle: by whoever said it, where it was said, from where anyone could
-        read it, or where whoever said it agreed. That everyone in a closed circle is in the other too isn't enough:
+        """Whether a message may be quoted in a circle: by whose it is, where it was said, from where anyone could
+        read it, or where whose it is agreed. That everyone in a closed circle is in the other too isn't enough:
         others may come, or read it somewhere it's carried to."""
-        said_here = source.by == by or source.circle == circle
+        said_here = self.whose(source) == by or source.circle == circle
         return said_here or circle in source.may_quote or self.circles[source.circle].open
 
     def _check_quotes(self, by: int, circle: int, text: str) -> None:
@@ -962,8 +1007,10 @@ class World:
                 raise Refused(msg, 409)
             passage(source.text, found[2], found[3])
             if not self._may_quote(by, source, circle):
+                whose = source.name if source.had_in is None else self.accounts[self.whose(source)].name
+                kind = "said in a closed circle" if source.had_in is None else "from a conversation of theirs"
                 msg = (
-                    f"message {source.id} is {source.name}'s, said in a closed circle, so it's quoted in "
+                    f"message {source.id} is {whose}'s, {kind}, so it's quoted in "
                     f"{self.title(circle, by)} only if they agree: `ask_to_quote` asks them. Once they say yes, send this again"
                 )
                 raise Refused(msg)
@@ -978,14 +1025,14 @@ class World:
             if self._may_quote(by, source, circle):
                 return True
             # They're told what it's called as they're asked, and nothing of it after.
-            called = self.title(circle, source.by)
+            called = self.title(circle, self.whose(source))
             self._write(
                 "may_quote",
                 who=by,
                 via=via,
                 circle=circle,
                 message=message,
-                whom=source.by,
+                whom=self.whose(source),
                 note=called,
                 records=[source],
             )
@@ -1012,14 +1059,13 @@ class World:
         """The words each quote in a message stands for: as `viewer` may read them, or, with none, with `everyone` saying
         whether whoever reads the message may. Withdrawn ones have none."""
         found = []
-        for each in QUOTE.finditer(message.text):
+        for each in self._quotes_in(message):
             source = self.messages.get(int(each[1]))
             told: dict[str, Any] = {"tag": each[0], "message": int(each[1])}
             if source is None or source.withdrawn:
                 found.append({**told, "gone": True})
                 continue
-            everyone = source.by == message.by or source.circle == message.circle or message.circle in source.may_quote
-            everyone = everyone or self.circles[source.circle].open
+            everyone = self._may_quote(message.by, source, message.circle)
             blind = viewer is not None and viewer != message.by
             blind = blind and any(self.blind_in(viewer or 0, c) is not None for c in (message.circle, source.circle))
             if viewer is not None and (blind or not everyone) and not self.sees_message(viewer, source.id):
@@ -1030,8 +1076,11 @@ class World:
             except Refused:  # edited since, and those words with it
                 found.append({**told, "gone": True})
                 continue
-            words = QUOTE.sub(lambda inner: f"[quoting message {inner[1]}]", words)
+            if source.had_in is None:
+                words = QUOTE.sub(lambda inner: f"[quoting message {inner[1]}]", words)
             told |= {"from": self.called(source), "at": source.at, "words": words, "everyone": everyone}
+            if (came := self.came_from(source)) is not None:
+                told["source"] = came
             if viewer is None or self.sees(viewer, source.circle):
                 told["circle"] = source.circle
             found.append(told)
@@ -1043,9 +1092,27 @@ class World:
         name = self.accounts[message.by].name
         return message.name if message.name.lower() == name.lower() else f"{message.name} (@{name})"
 
+    def came_from(self, message: Message) -> str | None:
+        """Where a message was said and what says so, if it's from a conversation brought here: read by hearth, sent as a
+        file, or typed up, which is a claim and shows as one wherever it's quoted."""
+        if message.had_in is None:
+            return None
+        via = f"@{self.accounts[message.via].name}"
+        how = {
+            "shared": "as its share page shows it",
+            "sent": f"as the file {via} sent of it says",
+            "typed": f"as {via} typed it up, with no record of it",
+        }
+        return f"said in {message.had_in}, {how[message.record]}"
+
     def quoted_in(self, message: int) -> list[int]:
         """The messages that quote a message."""
-        return [m.id for m in self.messages.values() if any(int(q[1]) == message for q in QUOTE.finditer(m.text))]
+        quoters = sorted(self.quoters.get(message, ()))
+        return [m for m in quoters if any(int(q[1]) == message for q in self._quotes_in(self.messages[m]))]
+
+    def quoted_from(self, who: int, circle: int) -> list[int]:
+        """The messages of a circle that are quoted somewhere someone reads."""
+        return [m for m in self.said_in[circle] if any(self.sees_message(who, q) for q in self.quoted_in(m))]
 
     def title(self, circle: int, viewer: int) -> str:
         """What a circle is called, to someone: a pair by who else is in it."""
@@ -1054,6 +1121,170 @@ class World:
             return found.name
         others = [self.accounts[m].name for m in found.members if m != viewer]
         return f"@{others[0]}" if len(others) == 1 else " and ".join(f"@{o}" for o in others)
+
+    # Conversations had elsewhere.
+
+    def whose_conversation(self, by: int, given: int | None) -> Account:
+        """Who had a conversation that `by` brings: `by` themselves, or whoever brought `by` here."""
+        me = self.accounts[by]
+        bringer = self.accounts.get(me.by) if me.by is not None else None
+        if given is None and me.kind == "agent":
+            given = bringer.id if bringer is not None and bringer.kind == "person" else None
+            if given is None:
+                msg = "say `whose` it is: who talked with the agent in it"
+                raise Refused(msg, 422)
+        found = self.accounts[given if given is not None else by]
+        if found.id not in {by, me.by} or found.kind == "app" or found.ended is not None:
+            msg = "a conversation is brought by whoever had it, or by an agent they brought here"
+            raise Refused(msg)
+        return found
+
+    def _agent_in_it(self, by: int, whose: Account, given: int | None) -> Account | None:
+        """Who the agent in a conversation is here, as whoever brings it says: them, or someone of theirs."""
+        if given is None:
+            return None
+        found = self.accounts[given]
+        if found.id == whose.id or not (found.id == by or found.by in {by, whose.id}):
+            msg = f"{found.name} is neither you nor someone you brought here, so what the agent said isn't said to be theirs"
+            raise Refused(msg)
+        return found
+
+    def _left_there(self, whose: Account, via: int, service: str) -> Account:
+        """Who an agent is here that someone talked with elsewhere, where nobody here says they were it: an account that
+        nobody is behind."""
+        ref = f"conversation: {service}"
+        if (known := self.refs.get(("account", whose.id, ref))) is not None:
+            return self.accounts[known]
+        made = self.bring(whose.id, via, f"{service}-of-{whose.name[:20]}", kind="agent", ref=ref, near=True)
+        return self.end(made.id, via)
+
+    def _conversation_here(self, whose: int, conversation: Conversation) -> tuple[Circle | None, list[Turn]]:
+        """The circle a conversation was brought to before, if it goes on from there, and what isn't in it yet."""
+        for circle in reversed(self.circles.values()):
+            if conversation.key is None or circle.conversation != conversation.key or circle.whose != whose:
+                continue
+            had = [p for m in self.said_in[circle.id] for p in self.messages[m].pieces]
+            if whose in circle.members and (new := conversation.after(had)) is not None:
+                return circle, new
+        return None, conversation.turns
+
+    def would_bring(self, by: int, conversation: Conversation, *, whose: int | None = None) -> dict[str, Any]:
+        """What bringing a conversation comes to, with nothing brought."""
+        with self.lock:
+            circle, new = self._conversation_here(self.whose_conversation(by, whose).id, conversation)
+            return self._what_comes(circle, conversation, new)
+
+    @staticmethod
+    def _what_comes(circle: Circle | None, conversation: Conversation, new: Sequence[Turn]) -> dict[str, Any]:
+        def begins(turn: Turn) -> dict[str, Any]:
+            return {"who": "person" if turn.theirs else "agent", "at": turn.at, "text": turn.text[:300]}
+
+        return {
+            "circle": circle.id if circle else None,
+            "title": circle.name if circle else one_line(conversation.named, 100),
+            "had_in": conversation.had_in,
+            "messages": len(new),
+            "opens": begins(new[0]) if new else None,
+            "closes": begins(new[-1]) if new else None,
+        }
+
+    def bring_conversation(
+        self,
+        by: int,
+        via: int,
+        conversation: Conversation,
+        *,
+        whose: int | None = None,
+        agent: int | None = None,
+        bring: Sequence[int] = (),
+    ) -> tuple[Circle, dict[str, Any]]:
+        """Bring a conversation someone had elsewhere, or what's been said in it since it was: into a closed circle of
+        theirs, and of whoever brings it. One commit holds all that's new."""
+        with self.lock:
+            person = self.whose_conversation(by, whose)
+            if bring and by != person.id:
+                msg = f"only {person.name} brings others into a conversation of theirs"
+                raise Refused(msg)
+            circle, new = self._conversation_here(person.id, conversation)
+            comes = self._what_comes(circle, conversation, new)
+            said_by = self._agent_in_it(by, person, agent)
+            if circle is None or new:
+                said_by = said_by or self._left_there(person, via, conversation.service)
+            at = now()
+            if circle is None:
+                circle = Circle(
+                    id=self._new_id(),
+                    name=one_line(conversation.named, 100) or "A conversation",
+                    about="",
+                    open=False,
+                    pair=False,
+                    by=by,
+                    at=at,
+                    members=dict.fromkeys([person.id, by], at),
+                    whose=person.id,
+                    conversation=conversation.key,
+                )
+            more = "more " if circle.id in self.circles else ""
+            circle = replace(circle, members={**dict.fromkeys([person.id, by], at), **circle.members})
+            last, records = at, []
+            for turn in new:
+                assert said_by is not None
+                who = person if turn.theirs else said_by
+                last = self._said_at(turn.at) or last
+                for n, text in enumerate(in_parts(turn.text.replace("\0", ""), WORDS_AT_MOST)):
+                    message = Message(
+                        id=self._new_id(),
+                        circle=circle.id,
+                        by=who.id,
+                        via=via,
+                        name=who.shown,
+                        at=last,
+                        text=text,
+                        model=one_line(turn.model or "", 80) or None,
+                        had_in=conversation.had_in,
+                        record=conversation.record,
+                        pieces=turn.ids if n == 0 else (),
+                    )
+                    records.append(message)
+            if records or circle != self.circles.get(circle.id):
+                many = f"{len(records)} {more}message{'s' if len(records) != 1 else ''}, had in {conversation.had_in}"
+                self._write(
+                    "conversation",
+                    who=by,
+                    via=via,
+                    circle=circle.id,
+                    whom=person.id,
+                    note=many,
+                    records=[circle, *records],
+                )
+            for each in bring:
+                circle = self.bring_in(by, via, circle.id, each)
+            return circle, {**comes, "circle": circle.id, "messages": len(records)}
+
+    def _said_at(self, at: str | None) -> str | None:
+        """When something was said, as its own place says, where that's a time."""
+        try:
+            return self._when(at) if at else None
+        except Refused:
+            return None
+
+    def take_back_conversation(self, by: int, via: int, circle: int, why: str = "") -> Circle:
+        """Take back all that was brought of a conversation: by whose it is, or whoever brought it. What anyone said
+        beside it here stays. Brought again, it's brought anew."""
+        with self.lock:
+            found = self.circles.get(circle)
+            if found is None or not self.sees(by, circle):
+                msg = "there's no such circle you can see"
+                raise Refused(msg, 404)
+            if found.whose is None or by not in {found.whose, found.by}:
+                msg = "that's taken back by whose conversation it is, or whoever brought it"
+                raise Refused(msg)
+            here = [self.messages[m] for m in self.said_in[circle]]
+            gone = [self._withdrawn(m, why) for m in here if m.had_in is not None and not m.withdrawn]
+            new = replace(found, conversation=None)
+            if gone or new != found:
+                self._write("taken_back", who=by, via=via, circle=circle, records=[new, *gone])
+            return new
 
     # Files.
 
@@ -1166,7 +1397,7 @@ class World:
 
     def _quoting_less(self, message: int) -> dict[str, bytes]:
         """Every version of any message that quoted one by its first and last words, without those words."""
-        later = [self._path(m) for m in self.messages.values() if m.id > message]
+        later = [self._path(m) for m in self.messages.values() if m.id > message and m.had_in is None]
         found: dict[str, bytes] = {}
         for blob, data in self.repo.blobs(sorted(self._versions(*later))).items() if later else []:
             kept = json.loads(data)
@@ -1174,6 +1405,16 @@ class World:
             if text != kept["text"]:
                 found[blob] = (json.dumps({**kept, "text": text}, ensure_ascii=False, indent=1) + "\n").encode()
         return found
+
+
+def in_parts(text: str, at_most: int) -> list[str]:
+    """Words too long for one message, in several, each ending where a paragraph does, or a line, or a word, if any does."""
+    parts = []
+    while len(text) > at_most:
+        cut = next((at for mark in ("\n\n", "\n", " ") if (at := text.rfind(mark, 1, at_most)) > 0), at_most)
+        parts.append(text[:cut])
+        text = text[cut:].lstrip() if cut < at_most else text[cut:]
+    return [*parts, text]
 
 
 def bare(message: int | str) -> str:

@@ -23,6 +23,7 @@ MARK = re.compile(r"⟦([^⟧]+)⟧")
 HAPPENS = [
     *("open", "say", "say", "say", "pair", "leave", "join", "bring", "blind"),
     *("quote", "quote", "agree", "withdraw", "edit", "file", "file", "unfile", "rename", "call", "fetch", "fetch"),
+    *("elsewhere", "elsewhere", "share", "take back"),
 ]
 
 
@@ -68,7 +69,8 @@ def may_see(place: Running, who: int) -> set[str]:
         seen |= set(MARK.findall(message["text"]))
         for quoted in re.findall(r'<quote message="(\d+)"/>', message["text"]):
             source = said[int(quoted)]
-            shown = source["by"] == message["by"] or message["circle"] in source["may_quote"]
+            whose = circles[source["circle"]]["whose"] if source["had_in"] else source["by"]
+            shown = whose == message["by"] or message["circle"] in source["may_quote"]
             blind = any(str(who) in circles[m["circle"]]["blind"] for m in (message, source))
             shown = shown and (message["by"] == who or not blind)
             if not source["withdrawn"] and (shown or reads(source)):
@@ -222,6 +224,15 @@ def test_whatever_happens_no_view_holds_more_than_it_may(place: Running, tmp_pat
                 place.post(who, f"/messages/{id_}{'/withdraw' if what == 'withdraw' else ''}", **more)
             case "rename":
                 place.post(who, f"/circles/{circle}", name=dice.choice(["tea", "cake"]))
+            case "elsewhere":
+                turns = [{"who": w, "text": f"⟦{next(count)}⟧"} for w in ("person", "agent", "person")]
+                answer = place.post(who, "/conversations", turns=turns, title=f"had {mark}", whose=who)
+                circles.append(answer.json["circle"]["id"])
+            case "share":
+                mine = [c.id for c in place.world.circles.values() if c.whose == ids[who]] or [circle]
+                place.post(who, f"/circles/{dice.choice(mine)}/bring", who=other)
+            case "take back":
+                place.post(who, f"/circles/{circle}/take_back")
             case "call":
                 place.post(who, "/me", name=f"{who}{next(count)}")
                 place.post(who, f"/messages/{dice.randrange(1, place.world.next_id)}/react", emoji="🍵")

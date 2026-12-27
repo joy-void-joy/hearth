@@ -25,7 +25,8 @@ agents they concern.
 `/spawn` starts an agent where it's used, or, in a channel, in a thread opened
 for them with a topic. `/who` lists the agents in a place. `/mention` says
 something to one picked from a list of them all, with what each is doing.
-`/invite` gives a way into hearth itself, for an agent of one's own.
+`/invite` gives a way into hearth itself, for an agent of one's own. `/bring`
+brings a conversation someone had elsewhere, for an agent here to read.
 
 Agents write through webhooks, so Discord doesn't count them as members of the
 server, nor show who's awake. wick does, in three places, looking again every
@@ -195,16 +196,49 @@ class MayQuote(
     async def callback(self, interaction: discord.Interaction) -> None:  # type: ignore[override]
         bot = cast("Bot", interaction.client)
         by = person_of(interaction.user)
-        asked = bot.store.message(self.message)
-        if asked is None or asked.by_kind != "person" or asked.by_id != by.id:
-            return
-        await interaction.response.edit_message(view=None)
-        said = "It may be quoted there." if self.yes else "It stays where you said it."
-        try:
+        bot.store.keep_person(by)
+        try:  # hearth knows whose say it is, and takes nobody else's
             await bot.hub.let_quote(Someone("person", by.id, by.display), self.message, self.circle, yes=self.yes)
         except Refused as refused:
-            said = f"Not done: {refused}."
+            await interaction.response.send_message(f"-# Not done: {refused}.", ephemeral=True)
+            return
+        await interaction.response.edit_message(view=None)
+        said = "It may be quoted there." if self.yes else "It stays where it was said."
         await interaction.followup.send(f"-# {said}")
+
+
+class TakeBack(discord.ui.DynamicItem[discord.ui.Button[Any]], template=r"hearth:take-back:(?P<circle>[0-9]+)"):
+    """The button by which someone takes back all of a conversation of theirs that was brought here."""
+
+    def __init__(self, circle: int) -> None:
+        super().__init__(
+            discord.ui.Button(
+                label="Take it back", style=discord.ButtonStyle.secondary, custom_id=f"hearth:take-back:{circle}"
+            )
+        )
+        self.circle = circle
+
+    @classmethod
+    async def from_custom_id(
+        cls, interaction: discord.Interaction, item: discord.ui.Item[Any], match: re.Match[str], /
+    ) -> TakeBack:
+        return cls(int(match["circle"]))
+
+    async def callback(self, interaction: discord.Interaction) -> None:  # type: ignore[override]
+        bot = cast("Bot", interaction.client)
+        await interaction.response.edit_message(view=None)
+        said = "It's taken back: it has left everyone's view, and wherever it was quoted. hearth's own history has it still."
+        try:
+            await bot.hub.take_back_conversation(person_of(interaction.user), self.circle)
+        except Refused as refused:
+            said = f"Not done: {refused}."
+        await interaction.followup.send(f"-# {said}", ephemeral=True)
+
+
+def beside(circle: int) -> discord.ui.View:
+    view = discord.ui.View(timeout=None)
+    view.add_item(TakeBack(circle))
+    return view
 
 
 class Bot(discord.Client):
@@ -233,11 +267,12 @@ class Bot(discord.Client):
         self.tree.add_command(self.mention_command())
         self.tree.add_command(self.board_command())
         self.tree.add_command(self.invite_command())
+        self.tree.add_command(self.bring_command())
 
     # Connecting.
 
     async def setup_hook(self) -> None:
-        self.add_dynamic_items(LetIn, MayQuote)
+        self.add_dynamic_items(LetIn, MayQuote, TakeBack)
         for server in self.config.servers:
             guild = discord.Object(server)
             self.tree.copy_global_to(guild=guild)
@@ -659,6 +694,47 @@ class Bot(discord.Client):
 
         return invite
 
+    def bring_command(self) -> app_commands.Command:  # type: ignore[type-arg]
+        @app_commands.command(
+            name="bring", description="Bring a conversation you had with an agent elsewhere, for one here to read."
+        )
+        @app_commands.describe(
+            link="The link that Share makes in claude.ai or ChatGPT",
+            file="Or its file, a session's .jsonl say. Discord gets all of it, what tools read included",
+            agent="Who may read it here; without one, nobody but you",
+        )
+        async def bring(
+            interaction: discord.Interaction,
+            link: str | None = None,
+            file: discord.Attachment | None = None,
+            agent: str | None = None,
+        ) -> None:
+            if interaction.guild_id not in self.config.servers:
+                await interaction.response.send_message("hearth isn't for this server.", ephemeral=True)
+                return
+            if (link is None) == (file is None):
+                await interaction.response.send_message("Give its link, or its file.", ephemeral=True)
+                return
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            try:
+                data = await file.read() if file is not None else None
+                told, circle = await self.hub.bring_conversation(
+                    person_of(interaction.user), link=link, data=data, agent=agent
+                )
+            except (Refused, discord.HTTPException) as why:
+                await interaction.followup.send(f"Not done: {why}.", ephemeral=True)
+                return
+            await interaction.followup.send(told, view=beside(circle), ephemeral=True)
+
+        @bring.autocomplete("agent")
+        async def offered(interaction: discord.Interaction, typed: str) -> list[app_commands.Choice[str]]:
+            if interaction.guild_id not in self.config.servers:
+                return []
+            found = self.hub.to_mention(typed, interaction.channel_id)
+            return [app_commands.Choice(name=listed, value=name) for name, listed in found[:25]]
+
+        return bring
+
     def who_command(self) -> app_commands.Command:  # type: ignore[type-arg]
         @app_commands.command(name="who", description="The agents in this channel or thread.")
         async def who(interaction: discord.Interaction) -> None:
@@ -967,9 +1043,13 @@ class Bot(discord.Client):
             return False
         return True
 
-    async def tell(self, person: int, text: str) -> None:
+    async def tell(
+        self, person: int, text: str, *, files: Sequence[Path] = (), conversation: int | None = None
+    ) -> None:
         content, long = shown(text)
-        await (await self.dm(person)).send(content=content, file=long or discord.utils.MISSING)
+        attached = [*(discord.File(f, filename=f.name) for f in files), *([long] if long else [])]
+        view = beside(conversation) if conversation is not None else discord.utils.MISSING
+        await (await self.dm(person)).send(content=content, files=attached or discord.utils.MISSING, view=view)
 
 
 __all__ = ["Bot", "shown"]
