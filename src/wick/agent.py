@@ -291,6 +291,7 @@ class Runner:
                     web=self.hub.web_url("<your name>"),
                     gpu=config.gpu,
                     app=self.hub.app,
+                    pages=bool(config.pages_url),
                 ),
             },
             mcp_servers={**(own or {}), **self.hub.tool_servers(self)},

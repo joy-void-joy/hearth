@@ -198,18 +198,22 @@ def serve(*, verbose: bool) -> None:
     logging.getLogger("discord").setLevel(logging.WARNING)
 
     async def run() -> None:
-        from wick.web import Web
+        from wick.web import Visitors, Web
 
-        async with hearth.running(config.world, port=config.hearth_port, url=config.hearth_url) as socket:
+        running = hearth.running(config.world, port=config.hearth_port, url=config.hearth_url, pages=config.pages_url)
+        async with running as socket:
             login = await hearth.login_of_wick(config.world, configuration.CONFIG_DIR / "hearth-login")
             async with Bot(config, Store(config.db), hearth.Hearth(socket, login)) as bot:
-                seen = Web(bot.hub)
+                seen, visitors = Web(bot.hub), Visitors(bot.hub)
                 await seen.start()
+                if config.pages_url:
+                    await visitors.start()
                 try:
                     await bot.start(token)
                 finally:
                     await bot.hub.stop()
                     await seen.stop()
+                    await visitors.stop()
 
     with contextlib.suppress(KeyboardInterrupt):
         asyncio.run(run())

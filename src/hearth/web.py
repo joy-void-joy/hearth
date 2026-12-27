@@ -21,6 +21,7 @@ import os
 import secrets
 import shutil
 import sys
+import re
 import tempfile
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -67,12 +68,15 @@ class Caller:
 class Hearth:
     """A running hearth: the world, everyone's view of it, and their logins."""
 
-    def __init__(self, root: Path, socket: Path, *, url: str = "") -> None:
+    def __init__(self, root: Path, socket: Path, *, url: str = "", pages: str = "") -> None:
         self.world = World(root)
         self.world.begin()
         self.logins = Logins(root / "logins.json")
         self.socket = socket
         self.url = url.rstrip("/")
+        self.pages = pages.rstrip("/")
+        """Where an app serves what accounts here serve, for browsers from elsewhere: `https://pages.example.org`, with
+        each account's at `https://<name>.pages.example.org`. None, where nothing does."""
         hooks = root / "hooks"
         hooks.mkdir(exist_ok=True)
         hook = hooks / "pre-receive"
@@ -325,6 +329,11 @@ class Hearth:
     async def fetched(self, who: int) -> Path:
         repo = await asyncio.to_thread(self.views.fetch, who)
         return repo.path
+
+
+def label(name: str) -> str:
+    """The part of an address that names whose served things are there: a name, as a host's name may be spelled."""
+    return re.sub(r"[^a-z0-9-]", "-", name.lower()).strip("-") or "someone"
 
 
 def said(text: str, status: int = 200) -> JSONResponse:
@@ -768,6 +777,51 @@ def app(hearth: Hearth) -> Starlette:
         circles = await do(world.shown_to, who.me, owner.id)
         return JSONResponse({"name": owner.name, "shown": bool(circles), "circles": circles})
 
+    async def visit(request: Request) -> Response:
+        """A link for the caller's browser to reach what someone serves, where it's shown to them: it opens once, soon."""
+        who = await caller(request)
+        owner = await do(world.named, request.path_params["who"])
+        if not await do(world.shown_to, who.me, owner.id) and owner.id != who.me:
+            msg = f"what {owner.name} serves isn't shown to you: it's shown where they show it, to whoever sees what's made there"
+            raise Refused(msg)
+        if owner.ended is not None:
+            msg = f"{owner.name} has ended"
+            raise Refused(msg, 409)
+        code, good_until = await asyncio.to_thread(hearth.logins.visiting, who.me, owner.id)
+        scheme, _, domain = hearth.pages.partition("://")
+        url = f"{scheme}://{label(owner.name)}.{domain}/_hearth/enter?code={code}" if hearth.pages else None
+        return JSONResponse(
+            {"code": code, "url": url, "until": good_until, "owner": owner.name, "label": label(owner.name)}
+        )
+
+    async def visiting(request: Request) -> Response:
+        """What a visit's code opens, and, posted, the opening of it: a token that carries the visit for a day."""
+        code = request.path_params["code"]
+        if request.method == "GET":
+            opens = hearth.logins.visit_opens(code)
+            if opens is None:
+                msg = "that link was opened already, or is past its ten minutes: ask for another"
+                raise Refused(msg, 404)
+            owner = world.accounts[opens[1]].name
+            return JSONResponse({"visitor": world.accounts[opens[0]].name, "owner": owner, "label": label(owner)})
+        visitor, owner, token, good_until = await asyncio.to_thread(hearth.logins.open_visit, code)
+        names = (world.accounts[visitor].name, world.accounts[owner].name)
+        told = {"visit": token, "visitor": names[0], "owner": names[1], "label": label(names[1]), "until": good_until}
+        return JSONResponse(told | {"owner_id": owner})
+
+    async def visit_check(request: Request) -> Response:
+        """Whether a visit still reaches what its owner serves: by whom, to whom, and whether it's shown to them now."""
+        found = hearth.logins.visit(str((await json_of(request)).get("visit") or ""))
+        if found is None or world.accounts[found[0]].ended is not None:
+            msg = "that visit is over: ask for another link"
+            raise Refused(msg, 401)
+        visitor, owner = found
+        shown = visitor == owner or bool(await do(world.shown_to, visitor, owner))
+        names = (world.accounts[visitor].name, world.accounts[owner].name)
+        return JSONResponse(
+            {"visitor": names[0], "owner": names[1], "owner_id": owner, "label": label(names[1]), "shown": shown}
+        )
+
     async def ask(request: Request) -> Response:
         who = await caller(request)
         await do(world.ask, who.me, who.via, request.path_params["circle"])
@@ -1184,6 +1238,9 @@ def app(hearth: Hearth) -> Starlette:
             route("/circles/{circle}/ask", ask, "POST"),
             route("/circles/{circle}/show", show, "POST"),
             route("/accounts/{who}/serving", serving),
+            route("/accounts/{who}/visit", visit, "POST"),
+            route("/visits/check", visit_check, "POST"),
+            route("/visits/{code}", visiting, "GET", "POST"),
             route("/circles/{circle}/bring", bring, "POST"),
             route("/circles/{circle}/messages", messages, "GET", "POST"),
             route("/messages/{id:int}", one_message, "GET", "POST"),

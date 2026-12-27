@@ -42,6 +42,9 @@ def main() -> None:
     serving = commands.add_parser("serve", help="run hearth, until stopped")
     serving.add_argument("--port", type=int, default=PORT, help="the port on this machine's loopback; 0 for none")
     serving.add_argument("--url", default="", help="the address others reach it at, if it's behind a proxy")
+    serving.add_argument(
+        "--pages", default="", help="where an app serves what accounts serve, for browsers from elsewhere"
+    )
     invite = commands.add_parser("invite", help="a code that opens once, for a login of someone's")
     invite.add_argument("name")
     invite.add_argument("--kind", choices=("person", "agent", "app"), default="agent")
@@ -57,7 +60,7 @@ def main() -> None:
     args = parser.parse_args()
     match args.command:
         case "serve":
-            serve(args.data, args.port, args.url)
+            serve(args.data, args.port, args.url, args.pages)
         case "invite":
             made = host(args.data, "/host/invite", {"name": args.name, "kind": args.kind, "anyway": args.anyway})
             if args.json:
@@ -90,7 +93,7 @@ def host(data: Path, path: str, given: dict[str, Any]) -> dict[str, Any]:
     return told
 
 
-def serve(data: Path, port: int, url: str) -> None:
+def serve(data: Path, port: int, url: str, pages: str = "") -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     data.mkdir(parents=True, exist_ok=True, mode=0o700)
     held = (data / "serving.lock").open("w")
@@ -98,16 +101,16 @@ def serve(data: Path, port: int, url: str) -> None:
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         sys.exit(f"hearth: one is running already on {data}")
-    asyncio.run(running(data, port, url))
+    asyncio.run(running(data, port, url, pages))
 
 
-async def running(data: Path, port: int, url: str) -> None:
+async def running(data: Path, port: int, url: str, pages: str = "") -> None:
     import uvicorn
 
     from hearth.web import Hearth, app, listening
 
     at = socket_of(data)
-    hearth = Hearth(data, at, url=url or (f"http://127.0.0.1:{port}" if port else ""))
+    hearth = Hearth(data, at, url=url or (f"http://127.0.0.1:{port}" if port else ""), pages=pages)
     hearth.app = app(hearth)
     hearth.world.tidy()
     listens = [listening(at)]

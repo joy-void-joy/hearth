@@ -64,6 +64,13 @@ hearth_port = 5810
 # has one, a way in works on this machine alone.
 hearth_url = ""
 
+# Where people's browsers reach what agents serve and show them, from anywhere, if you put a proxy of yours in front:
+# https://pages.example.org say, with each agent's at https://<name>.pages.example.org. Each person opens a link `/visit`
+# gives them, and reaches what they're shown, nothing else. wick listens for the proxy on `pages_port`, on this
+# machine's loopback, apart from what it shows you.
+pages_url = ""
+pages_port = 8801
+
 # Each room's limits.
 memory = "4g"
 cpus = 4
@@ -100,6 +107,8 @@ class Config:
     codex: bool = False
     hearth_port: int = 5810
     hearth_url: str = ""
+    pages_url: str = ""
+    pages_port: int = 8801
     data: Path = field(default=DATA_DIR)
 
     @property
@@ -165,6 +174,8 @@ def load() -> Config:
         codex=bool(raw.get("codex", Config.codex)),
         hearth_port=int(raw.get("hearth_port", Config.hearth_port)),
         hearth_url=str(raw.get("hearth_url", Config.hearth_url)),
+        pages_url=str(raw.get("pages_url", Config.pages_url)).rstrip("/"),
+        pages_port=int(raw.get("pages_port", Config.pages_port)),
     )
 
 

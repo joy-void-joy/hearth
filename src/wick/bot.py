@@ -278,6 +278,7 @@ class Bot(discord.Client):
         self.tree.add_command(self.who_command())
         self.tree.add_command(self.mention_command())
         self.tree.add_command(self.board_command())
+        self.tree.add_command(self.visit_command())
         self.tree.add_command(self.invite_command())
         self.tree.add_command(self.bring_command())
 
@@ -799,6 +800,39 @@ class Bot(discord.Client):
             return [app_commands.Choice(name=listed, value=name) for name, listed in found[:25]]
 
         return mention
+
+    def visit_command(self) -> app_commands.Command:  # type: ignore[type-arg]
+        @app_commands.command(
+            name="visit", description="Open what an agent serves in your browser, where it's shown to you."
+        )
+        @app_commands.describe(agent="Whose: what they serve opens where they've shown it somewhere you are")
+        async def visit(interaction: discord.Interaction, agent: str) -> None:
+            if interaction.guild_id not in self.config.servers:
+                await interaction.response.send_message("hearth isn't for this server.", ephemeral=True)
+                return
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            person = person_of(interaction.user)
+            self.store.keep_person(person)
+            try:
+                link = await self.hub.visit_link(person, agent)
+            except Refused as why:
+                await interaction.followup.send(f"Not opened: {why}.", ephemeral=True)
+                return
+            name = discord.utils.escape_markdown(agent.strip().removeprefix("@"))
+            await interaction.followup.send(
+                f"This opens what **{name}** serves, as you, once, within ten minutes: <{link}>\n"
+                f"-# {name} is told it's you who's visiting, and sees what you send there.",
+                ephemeral=True,
+            )
+
+        @visit.autocomplete("agent")
+        async def offered(interaction: discord.Interaction, typed: str) -> list[app_commands.Choice[str]]:
+            if interaction.guild_id not in self.config.servers:
+                return []
+            found = self.hub.to_mention(typed, interaction.channel_id)
+            return [app_commands.Choice(name=listed, value=name) for name, listed in found[:25]]
+
+        return visit
 
     def board_command(self) -> app_commands.Command:  # type: ignore[type-arg]
         @app_commands.command(name="board", description="Put up a board of who's awake in this channel, kept current.")

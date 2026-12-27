@@ -436,6 +436,7 @@ class CodexRunner(Runner):
                     web=self.hub.web_url("<your name>"),
                     gpu=config.gpu,
                     app=self.hub.app,
+                    pages=bool(config.pages_url),
                     codex=True,
                 ),
             }

@@ -672,8 +672,14 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
         name = agent().name
         return (
             f"Whoever sees what's made in {where} reaches what you serve at `http://{name}.localhost:5810/` from "
-            f"their room, or `http://localhost:5810/served/{name}/` where that address isn't taken as it is. "
-            f"Shown there by: {', '.join(circle['shows'])}."
+            f"their room, or `http://localhost:5810/served/{name}/` where that address isn't taken as it is."
+            + (
+                f" People there open it in their browsers, at {hub.config.pages_url.replace('://', f'://{name}.', 1)}, "
+                f"from a link `/visit {name}` gives them."
+                if hub.config.pages_url
+                else ""
+            )
+            + f" Shown there by: {', '.join(circle['shows'])}."
         )
 
     @tooled(

@@ -6,6 +6,10 @@ handed over, in a chat say, is worth nothing once it's been used.
 A client that comes in by OAuth, claude.ai's connector say, has a connection: a
 login that lasts a day, and a renewal it's exchanged for the next one with. Both
 end together, as every way in of that account's does.
+
+A visit is someone's browser reaching what another serves: a code that opens
+once, soon, and answers with a token good for a day, for that one account's
+served things alone. It opens nothing else here, and ends with the rest.
 """
 
 from __future__ import annotations
@@ -27,6 +31,10 @@ CONNECTED_FOR = timedelta(days=1)
 RENEWED_WITHIN = timedelta(days=180)
 STILL_GOOD = timedelta(minutes=1)
 """How long what a renewal replaces goes on working, in case the answer never reached the client."""
+VISIT_OPENS_FOR = timedelta(minutes=10)
+"""How long a link that opens a visit is good for: it's for whoever asked for it to open now."""
+VISITS_FOR = timedelta(days=1)
+"""How long a visit lasts, before its visitor asks for another link."""
 CLIENTS_WAIT = timedelta(days=1)
 """How long a client that registered, and that nobody let in, is remembered."""
 CLIENTS_AT_MOST = 500
@@ -51,12 +59,19 @@ class Logins:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.lock = threading.Lock()
-        self.kept: dict[str, dict[str, dict[str, Any]]] = {"logins": {}, "invited": {}, "renewals": {}, "clients": {}}
+        self.kept: dict[str, dict[str, dict[str, Any]]] = {
+            "logins": {},
+            "invited": {},
+            "renewals": {},
+            "clients": {},
+            "visiting": {},
+            "visits": {},
+        }
         if path.exists():
             self.kept |= json.loads(path.read_text())
 
     def _save(self) -> None:
-        for which in ("logins", "invited", "renewals"):
+        for which in ("logins", "invited", "renewals", "visiting", "visits"):
             self.kept[which] = {k: v for k, v in self.kept[which].items() if not past(v)}
         fresh = self.path.with_suffix(".new")
         fresh.touch(mode=0o600)
@@ -79,7 +94,7 @@ class Logins:
         """End every login of an account, connections included, and every invitation to it. Return how many logins there were."""
         with self.lock:
             many = 0
-            for which in ("logins", "invited", "renewals"):
+            for which in ("logins", "invited", "renewals", "visiting", "visits"):
                 theirs = [k for k, v in self.kept[which].items() if v["account"] == account]
                 many += len(theirs) if which == "logins" else 0
                 for each in theirs:
@@ -90,7 +105,7 @@ class Logins:
     def without_logins(self, text: str) -> str:
         """Words with any login or invitation of hearth's that's good still left out of them."""
         with self.lock:
-            good = {k for which in ("logins", "invited", "renewals") for k in self.kept[which]}
+            good = {k for which in ("logins", "invited", "renewals", "visiting", "visits") for k in self.kept[which]}
         return SECRET.sub(lambda found: "[a login, left out]" if digest(found[0]) in good else found[0], text)
 
     # Invitations.
@@ -122,6 +137,40 @@ class Logins:
     def open(self, code: str) -> tuple[int, str]:
         account = self.claim(code)
         return account, self.make(account, "from an invitation")
+
+    # Visits, by someone's browser, to what another serves.
+
+    def visiting(self, account: int, owner: int) -> tuple[str, str]:
+        """A code that opens once, within minutes, for a visit of an account's to what `owner` serves. Return it, and
+        until when it's good."""
+        code, good_until = secrets.token_urlsafe(18), until(VISIT_OPENS_FOR)
+        with self.lock:
+            self.kept["visiting"][digest(code)] = {"account": account, "owner": owner, "until": good_until}
+            self._save()
+        return code, good_until
+
+    def visit_opens(self, code: str) -> tuple[int, int] | None:
+        """Whose visit a code opens, and to whom, while it's good, without opening it."""
+        found = self.kept["visiting"].get(digest(code))
+        return (int(found["account"]), int(found["owner"])) if found and not past(found) else None
+
+    def open_visit(self, code: str) -> tuple[int, int, str, str]:
+        """Open a visit's code, once: whose visit it is, to whom, the token it's carried by, and until when."""
+        with self.lock:
+            opens = self.visit_opens(code)
+            if opens is None:
+                msg = "that link was opened already, or is past its ten minutes: ask for another"
+                raise Refused(msg, 404)
+            del self.kept["visiting"][digest(code)]
+            token, good_until = secrets.token_urlsafe(32), until(VISITS_FOR)
+            self.kept["visits"][digest(token)] = {"account": opens[0], "owner": opens[1], "until": good_until}
+            self._save()
+        return opens[0], opens[1], token, good_until
+
+    def visit(self, token: str) -> tuple[int, int] | None:
+        """Whose visit a token carries, and to whom, while it's good."""
+        found = self.kept["visits"].get(digest(token))
+        return (int(found["account"]), int(found["owner"])) if found and not past(found) else None
 
     # Connections, by OAuth.
 

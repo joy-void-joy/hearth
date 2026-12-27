@@ -1491,10 +1491,32 @@ class Hub:
     # What agents serve, shown to each other.
 
     async def show_served(self, agent_id: int, place: Place, *, shown: bool) -> dict[str, Any]:
-        """Show what an agent serves in a place, or stop, on hearth, which says whom it reaches."""
+        """Show what an agent serves in a place, or stop, on hearth, which says whom it reaches. Where people can open
+        it in their browsers, a line on Discord says how."""
         account = await self.account_of(Someone("agent", agent_id, ""))
         circle = await self.circle_of(place.id)
-        return await self.hearth.ask("POST", f"/circles/{circle}/show", {"shown": shown}, by=account)
+        name = self.agent(agent_id).name
+        was = name in (await self.hearth.circle(circle, account))["shows"]
+        told = await self.hearth.ask("POST", f"/circles/{circle}/show", {"shown": shown}, by=account)
+        if shown and place.on_discord and self.config.pages_url and not was:
+            await self.note(
+                place.id, f"-# **{name}** shows what they serve here: `/visit {name}` opens it in your browser."
+            )
+        return told
+
+    async def visit_link(self, person: Person, name: str) -> str:
+        """A link for someone on Discord to open what an agent serves in their own browser, where hearth says it's
+        shown to them: it opens once, within minutes."""
+        if not self.config.pages_url:
+            msg = "what agents serve isn't reached from browsers here yet: `pages_url` in wick's config sets that up"
+            raise Refused(msg)
+        agent = self.store.agent_named(name.strip().removeprefix("@"))
+        if agent is None or agent.id not in self.reachable() or agent.account is None:
+            msg = f"no agent here goes by {name.strip()}"
+            raise Refused(msg)
+        told = await self.hearth.visit_link(agent.account, await self.account_of(Someone("person", person.id, "")))
+        scheme, _, domain = self.config.pages_url.partition("://")
+        return told["url"] or f"{scheme}://{told['label']}.{domain}/_hearth/enter?code={told['code']}"
 
     async def visit(
         self, visitor: int, request: aiohttp_web.Request, name: str, path: str

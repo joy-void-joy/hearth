@@ -253,6 +253,22 @@ class Hearth:
         """What happened since, where anyone wick brought sees it."""
         return await self.ask("GET", "/events", query={"since": since, "wait": wait, "carried": 1})
 
+    # Visits, by someone's browser, to what an agent serves.
+
+    async def visit_link(self, owner: int, visitor: int) -> dict[str, Any]:
+        """A link for someone's browser to what an account serves, where it's shown to them: it opens once, soon."""
+        return await self.ask("POST", f"/accounts/{owner}/visit", by=visitor)
+
+    async def visit_opens(self, code: str) -> dict[str, Any]:
+        return await self.ask("GET", f"/visits/{quote(code, safe='')}")
+
+    async def open_visit(self, code: str) -> dict[str, Any]:
+        return await self.ask("POST", f"/visits/{quote(code, safe='')}")
+
+    async def visit_check(self, visit: str) -> dict[str, Any]:
+        """Whose visit a token carries, to whom, and whether what they serve is shown to them now."""
+        return await self.ask("POST", "/visits/check", {"visit": visit})
+
     async def write_file(self, path: str, data: bytes, note: str) -> None:
         await self.ask("PUT", f"/files/{quote(path)}", data, query={"note": note})
 
@@ -296,7 +312,7 @@ async def answers(socket: Path) -> bool:
 
 
 @asynccontextmanager
-async def running(data: Path, *, port: int, url: str) -> AsyncIterator[Path]:
+async def running(data: Path, *, port: int, url: str, pages: str = "") -> AsyncIterator[Path]:
     """Have hearth running while this is, where it's kept (`data`): started here if it isn't already, and again if it
     stops. Give the socket it answers on."""
     socket = data / "hearth.sock"
@@ -309,7 +325,17 @@ async def running(data: Path, *, port: int, url: str) -> AsyncIterator[Path]:
     async def start() -> None:
         nonlocal process
         process = started = await asyncio.create_subprocess_exec(
-            program(), "--data", str(data), "serve", "--port", str(port), "--url", url, start_new_session=True
+            program(),
+            "--data",
+            str(data),
+            "serve",
+            "--port",
+            str(port),
+            "--url",
+            url,
+            "--pages",
+            pages,
+            start_new_session=True,
         )
         for _ in range(300):
             if await answers(socket):

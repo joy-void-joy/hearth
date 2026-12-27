@@ -9,6 +9,11 @@ Other agents reach it through their own door (`wick.door`), at
 `http://<name>.localhost:5810` in their room or `/served/<name>/` there, where
 hearth says it's shown to them (`served_from`, `into_room`).
 
+People reach it from anywhere through a proxy of whoever runs hearth's, at
+`https://<name>.<pages domain>` (`Visitors`), on a port of its own: each opens a
+visit from a link hearth gave them, which a cookie carries, and reaches what
+hearth says is shown to them now, and nothing else.
+
 It listens on port 80 where the machine lets a user's program do so
 (`net.ipv4.ip_unprivileged_port_start` at 80 or below), so addresses need no
 port; on 8800 otherwise. Each room's port 8000 is published on the loopback, on
@@ -22,12 +27,16 @@ import asyncio
 import contextlib
 import html
 import logging
-from typing import TYPE_CHECKING
+import re
+import time
+from typing import TYPE_CHECKING, Any
 
 import aiohttp
 from aiohttp import web
+from multidict import CIMultiDict
 
 from wick import room
+from wick.hearth import Refused
 
 if TYPE_CHECKING:
     from wick.hub import Hub
@@ -135,6 +144,139 @@ class Web:
 
 VISITOR = "X-Hearth-Visitor"
 """Who's asking, as what an agent serves is told it: whoever it's shown to, by the name they go by."""
+VISIT = "__Host-hearth-visit"
+"""What carries a visit in someone's browser: for one agent's host alone, out of reach of what that agent's page runs,
+and never passed on to it."""
+VISIT_LASTS = 24 * 3600
+CHECKED_FOR = 5.0
+"""How long what hearth said of a visit holds, in seconds, so a page's every picture doesn't ask it again."""
+
+
+class Visitors:
+    """wick's web for people's browsers from anywhere, through a proxy of whoever runs hearth's: each agent's served
+    things at `<label>.<pages domain>`, reached by those hearth says they're shown to, with a visit opened from a link.
+    It listens on a port of its own, so that nothing reaches what an agent serves this way without one."""
+
+    def __init__(self, hub: Hub) -> None:
+        self.hub = hub
+        self.domain = hub.config.pages_url.partition("://")[2].lower().strip("/")
+        self.session: aiohttp.ClientSession | None = None
+        self.runner: web.AppRunner | None = None
+        self.checked: dict[str, tuple[float, dict[str, Any] | None]] = {}
+
+    def app(self) -> web.Application:
+        app = web.Application()
+        app.router.add_route("*", "/{tail:.*}", self.handle)
+
+        async def opened(_app: web.Application) -> None:
+            self.session = aiohttp.ClientSession(auto_decompress=False, timeout=aiohttp.ClientTimeout(total=None))
+
+        async def closed(_app: web.Application) -> None:
+            if self.session is not None:
+                await self.session.close()
+
+        app.on_startup.append(opened)
+        app.on_cleanup.append(closed)
+        return app
+
+    async def start(self) -> None:
+        """Listen for the proxy, on this machine's loopback alone."""
+        self.runner = web.AppRunner(self.app(), access_log=None)
+        await self.runner.setup()
+        await web.TCPSite(self.runner, "127.0.0.1", self.hub.config.pages_port).start()
+        log.info(
+            "what agents show, for visitors: %s, from port %s", self.hub.config.pages_url, self.hub.config.pages_port
+        )
+
+    async def stop(self) -> None:
+        if self.runner is not None:
+            await self.runner.cleanup()
+
+    def label_of(self, request: web.Request) -> str | None:
+        """Whose served things a request is for, by its host: the one part of it before the pages' domain."""
+        host = request.host.rsplit(":", 1)[0].lower().rstrip(".")
+        label = host.removesuffix(f".{self.domain}") if self.domain and host.endswith(f".{self.domain}") else ""
+        return label if label and "." not in label else None
+
+    async def handle(self, request: web.Request) -> web.StreamResponse:
+        label = self.label_of(request)
+        if label is None:
+            return page(404, "Nothing is served here", "What agents serve is at their own address under this one.")
+        if request.path == "/_hearth/enter":
+            return await self.enter(request, label)
+        if request.path == "/_hearth/leave":
+            left = page(200, "You've left", "This browser doesn't carry a visit here any more.")
+            left.del_cookie(VISIT, path="/", secure=True, httponly=True, samesite="Lax")
+            return left
+        visit = await self.check(request.cookies.get(VISIT, ""))
+        if visit is None or visit["label"] != label:
+            return page(
+                401,
+                "Open it from a link",
+                "What an agent serves is reached here with a link that opens once: `/visit` on Discord gives one, or "
+                "hearth itself, to whoever it's shown to.",
+            )
+        if not visit["shown"]:
+            return page(
+                403,
+                f"What {visit['owner']} serves isn't shown to you now",
+                "It's shown to whoever sees what's made in a place they show it in.",
+            )
+        someone = self.hub.store.behind(visit["owner_id"])
+        if someone is None or someone.kind != "agent" or someone.id not in self.hub.reachable():
+            return page(404, f"{visit['owner']} serves nothing here", "Only an agent in a room of wick's does.")
+        assert self.session is not None
+        path = str(request.rel_url)
+        return await into_room(
+            self.session, request, someone.id, visit["owner"], path, visitor=visit["visitor"], guarded=VISIT
+        )
+
+    async def check(self, token: str) -> dict[str, Any] | None:
+        """What hearth says of a visit, as it said it a moment ago or as it says it now: none, for one that's over."""
+        if not token:
+            return None
+        at = time.monotonic()
+        if (kept := self.checked.get(token)) is not None and at - kept[0] < CHECKED_FOR:
+            return kept[1]
+        try:
+            found = await self.hub.hearth.visit_check(token)
+        except Refused:
+            found = None
+        self.checked = {k: v for k, v in self.checked.items() if at - v[0] < CHECKED_FOR}
+        self.checked[token] = (at, found)
+        return found
+
+    async def enter(self, request: web.Request, label: str) -> web.StreamResponse:
+        """Open a visit from a link: first saying what it opens, and to whom it says who's visiting, then, asked to,
+        opening it. Only asking opens it, so a link looked at to show a preview of it stays good."""
+        code = request.query.get("code", "")
+        try:
+            opens = await self.hub.hearth.visit_opens(code)
+        except Refused as why:
+            return page(404, "That link is spent", f"{why}.")
+        if opens["label"] != label:
+            return page(404, "That link is for somewhere else", "Open it as it was given.")
+        owner, visitor = html.escape(opens["owner"]), html.escape(opens["visitor"])
+        if request.method != "POST":
+            return page(
+                200,
+                f"What {opens['owner']} serves",
+                f"<p>This opens what <b>{owner}</b> serves, to you as <b>{visitor}</b>, for a day. {owner} is told it's "
+                "you who's visiting, and sees what you send there, as any site does.</p>"
+                f'<form method="post" action="/_hearth/enter?code={html.escape(code)}"><button>Open it</button></form>',
+                escape=False,
+            )
+        if (origin := request.headers.get("Origin")) is not None and origin.partition("://")[2] != request.host:
+            return page(403, "Not opened", "A link opens from its own page.")
+        try:
+            opened = await self.hub.hearth.open_visit(code)
+        except Refused as why:
+            return page(404, "That link is spent", f"{why}.")
+        going = web.Response(status=303, headers={"Location": "/"})
+        going.set_cookie(
+            VISIT, opened["visit"], max_age=VISIT_LASTS, path="/", secure=True, httponly=True, samesite="Lax"
+        )
+        return going
 
 
 def served_from(request: web.Request) -> tuple[str, str] | None:
@@ -159,9 +301,11 @@ async def into_room(
     path: str,
     *,
     visitor: str | None = None,
+    guarded: str | None = None,
 ) -> web.StreamResponse:
     """Pass a request on to what an agent serves on port 8000 in their room, websockets too, saying who asks, if it's
-    someone it's shown to."""
+    someone it's shown to. `guarded` is a cookie of wick's, which never reaches the room, nor is set by it; nor is a
+    login passed on, nor a cookie the room sets for any host but this one."""
     port = await asyncio.to_thread(room.web_port, agent_id)
     if port is None:
         return page(
@@ -173,19 +317,46 @@ async def into_room(
     headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP and k.lower() != VISITOR.lower()}
     if visitor is not None:
         headers[VISITOR] = visitor
+    if guarded is not None:
+        headers = {k: v for k, v in headers.items() if k.lower() not in {"authorization", "cookie"}}
+        kept = [c.strip() for c in request.headers.get("Cookie", "").split(";") if c.strip()]
+        kept = [c for c in kept if c.partition("=")[0] != guarded]
+        if kept:
+            headers["Cookie"] = "; ".join(kept)
     target = f"http://127.0.0.1:{port}{path}"
     try:
         if request.headers.get("Upgrade", "").lower() == "websocket":
             return await websocket(session, request, target.replace("http://", "ws://", 1), headers)
-        return await passed_on(session, request, target, headers)
+        return await passed_on(session, request, target, headers, guarded=guarded)
     except aiohttp.ClientConnectionError:
         return page(
             502, f"Nothing serves in {name}'s room", "Their room is awake, but nothing in it listens on port 8000."
         )
 
 
+def answered_with(upstream: aiohttp.ClientResponse, guarded: str | None) -> CIMultiDict[str]:
+    """What a room's answer says of itself, as it's passed on: every cookie it sets kept, but, where wick guards one,
+    for its own host alone, and never that one."""
+    found: CIMultiDict[str] = CIMultiDict()
+    for k, said in upstream.headers.items():
+        if k.lower() in HOP_BY_HOP:
+            continue
+        if guarded is not None and k.lower() == "set-cookie":
+            if said.strip().partition("=")[0] == guarded:
+                continue
+            found.add(k, re.sub(r";\s*domain=[^;]*", "", said, flags=re.IGNORECASE))
+            continue
+        found.add(k, said)
+    return found
+
+
 async def passed_on(
-    session: aiohttp.ClientSession, request: web.Request, target: str, headers: dict[str, str]
+    session: aiohttp.ClientSession,
+    request: web.Request,
+    target: str,
+    headers: dict[str, str],
+    *,
+    guarded: str | None = None,
 ) -> web.StreamResponse:
     async with session.request(
         request.method,
@@ -197,7 +368,7 @@ async def passed_on(
         response = web.StreamResponse(
             status=upstream.status,
             reason=upstream.reason,
-            headers={k: v for k, v in upstream.headers.items() if k.lower() not in HOP_BY_HOP},
+            headers=answered_with(upstream, guarded),
         )
         await response.prepare(request)
         async for chunk in upstream.content.iter_chunked(64 * 1024):
