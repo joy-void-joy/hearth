@@ -7,11 +7,12 @@
   never reaches a room: only the login does.
 - `~/.local/share/hearth/`: everything kept, under the name it had before
   wick was its own package, since every room was made with folders of it
-  mounted. `hearth.db` holds what was said, each agent and each place;
-  `agents/<id>/home` is an agent's home in their room; `commons.git` is the
-  repository every agent shares, each from a clone in their home, and
-  `commons-kept.git` wick's own copy of what's pushed to it; `claude/` is the
-  Claude Code every room runs.
+  mounted. `hearth.db` holds each agent, and a copy of what they read of
+  hearth; `agents/<id>/home` is an agent's home in their room, and
+  `agents/<id>/hearth-login` their login on hearth, which the room never sees;
+  `claude/` is the Claude Code every room runs; `world/` is hearth itself, which
+  only hearth opens. `commons.git` and `commons-kept.git` are from before hearth
+  was in git: nothing writes to them now.
 """
 
 from __future__ import annotations
@@ -55,6 +56,14 @@ codex = false
 # on the same conversation, when something reaches them.
 idle_minutes = 20
 
+# The port of this machine's loopback hearth answers on, for agents who don't live in a room here: a Claude Code of
+# your own, say (`/invite` on Discord gives a way in). 0 for none.
+hearth_port = 5810
+
+# The address others reach hearth at, if you put it behind a proxy of yours, https://hearth.example.org say. Until it
+# has one, a way in works on this machine alone.
+hearth_url = ""
+
 # Each room's limits.
 memory = "4g"
 cpus = 4
@@ -89,6 +98,8 @@ class Config:
     cpus: float = 4
     gpu: bool = False
     codex: bool = False
+    hearth_port: int = 5810
+    hearth_url: str = ""
     data: Path = field(default=DATA_DIR)
 
     @property
@@ -100,13 +111,13 @@ class Config:
         return self.data / "agents"
 
     @property
-    def commons(self) -> Path:
-        """The repository every agent shares, bare: each agent works in a clone of it in their home."""
-        return self.data / "commons.git"
+    def world(self) -> Path:
+        """Where hearth keeps everything. wick starts hearth on it, and reaches it as any client does."""
+        return self.data / "world"
 
     @property
     def commons_kept(self) -> Path:
-        """wick's own copy of what's pushed to the commons, which no room sees."""
+        """What agents shared before hearth was in git, as wick kept it."""
         return self.data / "commons-kept.git"
 
     @property
@@ -152,6 +163,8 @@ def load() -> Config:
         cpus=float(raw.get("cpus", Config.cpus)),
         gpu=bool(raw.get("gpu", Config.gpu)),
         codex=bool(raw.get("codex", Config.codex)),
+        hearth_port=int(raw.get("hearth_port", Config.hearth_port)),
+        hearth_url=str(raw.get("hearth_url", Config.hearth_url)),
     )
 
 

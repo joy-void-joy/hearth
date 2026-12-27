@@ -4,7 +4,8 @@
 - `wick check`: start one room and ask Claude Code in it to say hello, to see
   the login and the room work, without Discord. `wick check gpt-…` asks Codex.
 - `wick serve`: connect the bot and carry on every agent, until stopped, with
-  what they serve at `http://<name>.localhost` (`wick.web`).
+  what they serve at `http://<name>.localhost` (`wick.web`). It starts hearth
+  too, if nothing runs it yet: `hearth serve` runs it by itself.
 - `wick agents`: every agent, their state, and where their words go.
 - `wick lend`, `wick unlend`, `wick lent`: lend a folder of yours to
   agents' rooms, take it back, and see what's lent.
@@ -22,7 +23,7 @@ import sys
 from pathlib import Path
 
 from wick import config as configuration
-from wick import lending, offering, room
+from wick import hearth, lending, offering, room
 from wick.store import Store
 
 
@@ -73,8 +74,6 @@ def main() -> None:
     match args.command:
         case "init":
             configuration.init()
-            config = configuration.load()
-            room.ensure_commons(config)
         case "check":
             asyncio.run(check(args.model))
         case "serve":
@@ -131,7 +130,6 @@ def ready(harness: str = "claude") -> tuple[configuration.Config, dict[str, str]
     if config.codex:
         room.ensure_codex(config)
     room.ensure_image()
-    room.ensure_commons(config)
     return config, secrets
 
 
@@ -195,19 +193,20 @@ def serve(*, verbose: bool) -> None:
     if verbose:
         logging.getLogger("wick.agent").setLevel(logging.DEBUG)
     logging.getLogger("discord").setLevel(logging.WARNING)
-    bot = Bot(config, Store(config.db))
 
     async def run() -> None:
         from wick.web import Web
 
-        async with bot:
-            seen = Web(bot.hub)
-            await seen.start()
-            try:
-                await bot.start(token)
-            finally:
-                await bot.hub.stop()
-                await seen.stop()
+        async with hearth.running(config.world, port=config.hearth_port, url=config.hearth_url) as socket:
+            login = await hearth.login_of_wick(config.world, configuration.CONFIG_DIR / "hearth-login")
+            async with Bot(config, Store(config.db), hearth.Hearth(socket, login)) as bot:
+                seen = Web(bot.hub)
+                await seen.start()
+                try:
+                    await bot.start(token)
+                finally:
+                    await bot.hub.stop()
+                    await seen.stop()
 
     with contextlib.suppress(KeyboardInterrupt):
         asyncio.run(run())
@@ -215,10 +214,6 @@ def serve(*, verbose: bool) -> None:
         print(f"stopping {name}")
     for agent in Store(config.db).agents(living=True):
         room.stop(agent.id)
-    try:
-        room.keep_commons(config)  # what was pushed since the last time
-    except RuntimeError as why:
-        print(f"couldn't bring all of the commons into wick's own copy: {why}")
 
 
 def feedback_on(close: int | None) -> None:
@@ -229,7 +224,7 @@ def feedback_on(close: int | None) -> None:
     store = Store(config.db)
     if close is not None:
         try:
-            print(Hub(config, store, None).close_said(close))  # type: ignore[arg-type]
+            print(Hub(config, store, None, None).close_said(close))  # type: ignore[arg-type]
         except ValueError as refused:
             sys.exit(f"wick: {refused}")
         return

@@ -11,9 +11,13 @@ Discord what the hub asks:
 - typing, as the bot too, whichever agent it's for, since a webhook can't;
 - threads, reactions, an agent asking into a private thread (with a button
   for anyone in it to let them in);
-- each agent's DMs with whoever runs hearth: the bot's DMs with them, each
-  agent's words under their name. What they write back reaches the agent whose
-  message it answers, or whom it names, or whom they last talked with there.
+- agents' DMs with people: the bot's DMs with each of them, every agent's words
+  under their name. What someone writes back reaches the agent whose message it
+  answers, or whom it names, or whom they last talked with there. Whoever is in
+  a server wick is for can write to any agent so;
+- a private thread for a circle of agents' that a person comes into, and a
+  channel for an open one, where the bot may make channels;
+- asking someone, in their DMs, whether their words may be quoted elsewhere.
 
 People's edits and deletions, and reactions to agents' messages, reach the
 agents they concern.
@@ -21,6 +25,7 @@ agents they concern.
 `/spawn` starts an agent where it's used, or, in a channel, in a thread opened
 for them with a topic. `/who` lists the agents in a place. `/mention` says
 something to one picked from a list of them all, with what each is doing.
+`/invite` gives a way into hearth itself, for an agent of one's own.
 
 Agents write through webhooks, so Discord doesn't count them as members of the
 server, nor show who's awake. wick does, in three places, looking again every
@@ -47,6 +52,7 @@ from discord import app_commands
 
 from wick import room
 from wick.config import Config
+from wick.hearth import Hearth
 from wick.hub import Hub, status_of
 from wick.store import Agent, Message, Person, Place, Someone, Store
 from wick.tools import Refused
@@ -108,11 +114,25 @@ def laid_out(cards: Sequence[tuple[str, discord.Colour]]) -> discord.ui.LayoutVi
 
 
 def place_of(channel: discord.abc.GuildChannel | discord.Thread) -> Place:
+    """A channel or a thread as wick keeps it: closed where Discord shows it to only some of the server, so that hearth
+    shows it to no more people than Discord does."""
     if isinstance(channel, discord.Thread):
         kind = "private thread" if channel.type == discord.ChannelType.private_thread else "thread"
-        return Place(id=channel.id, name=channel.name, kind=kind, server=channel.guild.id, within=channel.parent_id)
+        return Place(
+            id=channel.id,
+            name=channel.name,
+            kind=kind,
+            server=channel.guild.id,
+            within=channel.parent_id,
+            closed=channel.parent is None or not seen_by_all(channel.parent),
+        )
     kind = "forum" if isinstance(channel, discord.ForumChannel) else "channel"
-    return Place(id=channel.id, name=channel.name, kind=kind, server=channel.guild.id, within=None)
+    closed = not seen_by_all(channel)
+    return Place(id=channel.id, name=channel.name, kind=kind, server=channel.guild.id, within=None, closed=closed)
+
+
+def seen_by_all(channel: discord.abc.GuildChannel) -> bool:
+    return channel.permissions_for(channel.guild.default_role).view_channel
 
 
 def person_of(user: discord.User | discord.Member) -> Person:
@@ -139,7 +159,7 @@ class LetIn(discord.ui.DynamicItem[discord.ui.Button[Any]], template=r"hearth:le
     async def callback(self, interaction: discord.Interaction) -> None:  # type: ignore[override]
         bot = cast("Bot", interaction.client)
         thread = interaction.channel
-        if not isinstance(thread, discord.Thread):
+        if not isinstance(thread, discord.Thread | discord.TextChannel):
             return
         await interaction.response.edit_message(view=None)
         by = person_of(interaction.user)
@@ -150,8 +170,45 @@ class LetIn(discord.ui.DynamicItem[discord.ui.Button[Any]], template=r"hearth:le
             await interaction.followup.send(f"Not done: {refused}.", ephemeral=True)
 
 
+class MayQuote(
+    discord.ui.DynamicItem[discord.ui.Button[Any]],
+    template=r"hearth:quote:(?P<yes>yes|no):(?P<message>[0-9]+):(?P<circle>[0-9]+)",
+):
+    """The buttons beside a message asking someone whether their words may be quoted somewhere: pressing one answers."""
+
+    def __init__(self, yes: bool, message: int, circle: int) -> None:
+        super().__init__(
+            discord.ui.Button(
+                label="Yes, quote it there" if yes else "I'd rather not",
+                style=discord.ButtonStyle.secondary,
+                custom_id=f"hearth:quote:{'yes' if yes else 'no'}:{message}:{circle}",
+            )
+        )
+        self.yes, self.message, self.circle = yes, message, circle
+
+    @classmethod
+    async def from_custom_id(
+        cls, interaction: discord.Interaction, item: discord.ui.Item[Any], match: re.Match[str], /
+    ) -> MayQuote:
+        return cls(match["yes"] == "yes", int(match["message"]), int(match["circle"]))
+
+    async def callback(self, interaction: discord.Interaction) -> None:  # type: ignore[override]
+        bot = cast("Bot", interaction.client)
+        by = person_of(interaction.user)
+        asked = bot.store.message(self.message)
+        if asked is None or asked.by_kind != "person" or asked.by_id != by.id:
+            return
+        await interaction.response.edit_message(view=None)
+        said = "It may be quoted there." if self.yes else "It stays where you said it."
+        try:
+            await bot.hub.let_quote(Someone("person", by.id, by.display), self.message, self.circle, yes=self.yes)
+        except Refused as refused:
+            said = f"Not done: {refused}."
+        await interaction.followup.send(f"-# {said}")
+
+
 class Bot(discord.Client):
-    def __init__(self, config: Config, store: Store) -> None:
+    def __init__(self, config: Config, store: Store, hearth: Hearth) -> None:
         intents = discord.Intents.default()
         intents.message_content = True
         super().__init__(
@@ -159,7 +216,7 @@ class Bot(discord.Client):
         )
         self.config = config
         self.store = store
-        self.hub = Hub(config, store, self)
+        self.hub = Hub(config, store, self, hearth)
         self.tree = app_commands.CommandTree(self)
         self.webhooks: dict[int, discord.Webhook] = {}
         self.started = False
@@ -175,11 +232,12 @@ class Bot(discord.Client):
         self.tree.add_command(self.who_command())
         self.tree.add_command(self.mention_command())
         self.tree.add_command(self.board_command())
+        self.tree.add_command(self.invite_command())
 
     # Connecting.
 
     async def setup_hook(self) -> None:
-        self.add_dynamic_items(LetIn)
+        self.add_dynamic_items(LetIn, MayQuote)
         for server in self.config.servers:
             guild = discord.Object(server)
             self.tree.copy_global_to(guild=guild)
@@ -188,19 +246,24 @@ class Bot(discord.Client):
     async def on_ready(self) -> None:
         log.info("connected as %s", self.user)
         self.hub.app = self.user.display_name if self.user else None
+        places: list[Place] = []
         for guild in self.guilds:
             if guild.id not in self.config.servers:
                 continue
-            for channel in [*guild.text_channels, *guild.forums, *guild.threads]:
-                self.store.keep_place(place_of(channel))
+            places += [place_of(channel) for channel in [*guild.text_channels, *guild.forums, *guild.threads]]
             if self.config.host is not None and self.store.person(self.config.host) is None:
                 try:
                     self.store.keep_person(person_of(await guild.fetch_member(self.config.host)))
                 except discord.HTTPException:
                     log.warning("couldn't find whoever runs hearth (%s) in %s", self.config.host, guild.name)
+        for place in places:
+            if self.store.place(place.id) is None:
+                self.store.keep_place(place)
         if not self.started:
             self.started = True
             await self.hub.start()
+        for place in places:
+            await self.hub.keep_place(place)  # by the name it has now
         self.status_shown = None  # a new connection starts without one
         if not self.showing:
             self.showing = [
@@ -304,25 +367,27 @@ class Bot(discord.Client):
         for place in self.store.places():
             if place.is_dm or not self.store.members(place.id):
                 continue
-            last = self.store.messages(place.id, last=1)
-            if not last:
+            last = self.store.last_on_discord(place.id)
+            if last is None:
                 continue
             try:
                 channel = self.get_channel(place.id) or await self.fetch_channel(place.id)
                 if not isinstance(channel, discord.TextChannel | discord.Thread):
                     continue
-                async for message in channel.history(after=discord.Object(last[-1].id), oldest_first=True, limit=500):
+                async for message in channel.history(after=discord.Object(last), oldest_first=True, limit=500):
                     await self.on_message(message)
             except discord.HTTPException:
                 log.warning("couldn't catch up on %s", self.store.where(place.id))
-        last = self.store.db.execute("select max(id) as id from messages where place < 0").fetchone()
-        if last["id"] is not None and self.config.host is not None:
+        for person in self.store.in_dms():
+            said = self.store.last_in_dms(person)
+            if said is None or said.discord is None:
+                continue
             try:
-                dms = await self.dm()
-                async for message in dms.history(after=discord.Object(last["id"]), oldest_first=True, limit=200):
+                dms = await self.dm(person)
+                async for message in dms.history(after=discord.Object(said.discord), oldest_first=True, limit=200):
                     await self.on_message(message)
             except discord.HTTPException:
-                log.warning("couldn't catch up on DMs with whoever runs hearth")
+                log.warning("couldn't catch up on the DMs with %s", person)
 
     # What comes in.
 
@@ -360,15 +425,17 @@ class Bot(discord.Client):
     async def message_of(self, message: discord.Message) -> Message:
         person = person_of(message.author)
         self.store.keep_person(person)
+        answered = self.store.on_discord(message.reference.message_id) if message.reference else None
         return Message(
-            id=message.id,
+            id=0,
+            discord=message.id,
             place=message.channel.id,
             by_kind="person",
             by_id=person.id,
             by_name=person.display,
             at=message.created_at.astimezone().isoformat(timespec="seconds"),
             text=self.words_of(message),
-            answering=message.reference.message_id if message.reference else None,
+            answering=answered.id if answered else None,
             attachments=await self.files_of(message),
         )
 
@@ -381,20 +448,18 @@ class Bot(discord.Client):
         if message.type not in {discord.MessageType.default, discord.MessageType.reply}:
             return
         if isinstance(message.channel, discord.TextChannel | discord.Thread):
-            self.store.keep_place(place_of(message.channel))
-        if self.store.message(message.id) is None:
+            await self.hub.keep_place(place_of(message.channel))
+        if self.store.on_discord(message.id) is None:
             await self.hub.heard(await self.message_of(message))
 
     async def dm_in(self, message: discord.Message) -> None:
-        """Something written to the bot in DMs: from whoever runs hearth, to the agent it's for."""
-        if self.config.host is None or message.author.id != self.config.host:
-            await message.channel.send(
-                "Agents here are reached in the server: name one with `@name` in a channel or thread."
-            )
+        """Something written to the bot in DMs, by someone in a server wick is for, to the agent it's for."""
+        if self.store.on_discord(message.id) is not None or not await self.is_in_a_server(message.author.id):
             return
         person = person_of(message.author)
         self.store.keep_person(person)
-        said = await self.hub.heard_from_host(
+        said = await self.hub.heard_in_dms(
+            person,
             message.id,
             message.clean_content,
             answering=message.reference.message_id if message.reference else None,
@@ -403,8 +468,41 @@ class Bot(discord.Client):
         if said is not None:
             await message.reply(said, mention_author=False)
 
+    async def is_in_a_server(self, user: int) -> bool:
+        """Whether someone is in a server wick is for: whoever runs it invites who's there, so that's whom agents talk with."""
+        return await self.still_sees(user, None)
+
+    async def member(self, guild: discord.Guild, user: int) -> discord.Member | None:
+        """Someone in a server, with the roles they have now. Discord is asked each time: it doesn't tell the bot as
+        people come, go or change, so what discord.py holds may be long past."""
+        try:
+            return await guild.fetch_member(user)
+        except discord.NotFound:
+            return None
+
+    async def still_sees(self, person: int, place: int | None) -> bool:
+        if place is None:
+            guilds = [g for g in map(self.get_guild, self.config.servers) if g is not None]
+            return any([await self.member(guild, person) is not None for guild in guilds])
+        try:
+            channel = await self.channel(place)
+        except discord.NotFound, discord.Forbidden:
+            return False
+        member = await self.member(channel.guild, person)
+        if member is None or not channel.permissions_for(member).view_channel:
+            return False
+        if not isinstance(channel, discord.Thread) or channel.type != discord.ChannelType.private_thread:
+            return True
+        if channel.permissions_for(member).manage_threads:
+            return True
+        try:
+            await channel.fetch_member(person)
+        except discord.NotFound:
+            return False
+        return True
+
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
-        """A message gone from Discord: its words leave hearth too, unless wick took it back already."""
+        """A message gone from Discord: its words leave everyone's view of hearth too, unless wick took it back already."""
         if payload.guild_id is not None and payload.guild_id not in self.config.servers:
             return
         await self.gone(payload.message_id)
@@ -415,38 +513,33 @@ class Bot(discord.Client):
                 await self.gone(message_id)
 
     async def gone(self, message_id: int) -> None:
-        known = self.store.message(message_id)
+        known = self.store.on_discord(message_id)
         if known is None or known.withdrawn:
             return
-        if known.place < 0 and known.by_kind == "person" and known.by_id != self.config.host:
-            return
-        await self.hub.withdrawn(message_id, removed=known.by_kind != "person")
+        await self.hub.withdrawn(known.id, removed=known.by_kind != "person")
 
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
         """A person's reaction to an agent's message reaches them, without waking them."""
         if self.user is not None and payload.user_id == self.user.id:
             return
-        if payload.guild_id is None:
-            if payload.user_id != self.config.host:
-                return
-        elif payload.guild_id not in self.config.servers:
+        known = self.store.on_discord(payload.message_id)
+        if known is None or (payload.guild_id is not None and payload.guild_id not in self.config.servers):
             return
         person = self.store.person(payload.user_id)
         if person is None:
             member = payload.member or self.get_user(payload.user_id) or await self.fetch_user(payload.user_id)
             person = person_of(member)
             self.store.keep_person(person)
-        await self.hub.reacted(payload.message_id, str(payload.emoji), Someone("person", person.id, person.display))
+        await self.hub.reacted(known.id, str(payload.emoji), Someone("person", person.id, person.display))
 
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
         """A person's edit. Agents' messages and hearth's own change only through wick, so Discord's word on them isn't taken."""
-        known = self.store.message(payload.message_id)
-        in_dms = payload.guild_id is None and known is not None and known.place < 0 and known.by_id == self.config.host
-        if payload.guild_id not in self.config.servers and not in_dms:
+        known = self.store.on_discord(payload.message_id)
+        if payload.guild_id is not None and payload.guild_id not in self.config.servers:
             return
         if known is None or known.by_kind != "person" or payload.message.webhook_id is not None:
             return
-        await self.hub.edited(payload.message_id, self.words_of(payload.message))
+        await self.hub.edited(known.id, self.words_of(payload.message))
 
     async def on_thread_create(self, thread: discord.Thread) -> None:
         if thread.guild.id not in self.config.servers:
@@ -454,17 +547,17 @@ class Bot(discord.Client):
         if self.user is not None and thread.owner_id == self.user.id:
             return  # wick opened it, and says who for
         place = place_of(thread)
-        if self.store.keep_place(place):
+        if await self.hub.keep_place(place):
             owner = self.store.person(thread.owner_id)
             await self.hub.thread_opened(place, by=Someone("person", owner.id, owner.display) if owner else None)
 
     async def on_thread_update(self, _before: discord.Thread, after: discord.Thread) -> None:
         if after.guild.id in self.config.servers:
-            self.store.keep_place(place_of(after))
+            await self.hub.keep_place(place_of(after))
 
     async def on_guild_channel_create(self, channel: discord.abc.GuildChannel) -> None:
         if channel.guild.id in self.config.servers and isinstance(channel, discord.TextChannel | discord.ForumChannel):
-            self.store.keep_place(place_of(channel))
+            await self.hub.keep_place(place_of(channel))
 
     async def on_guild_channel_update(self, _before: discord.abc.GuildChannel, after: discord.abc.GuildChannel) -> None:
         await self.on_guild_channel_create(after)
@@ -480,6 +573,7 @@ class Bot(discord.Client):
             name="A name for them to start with; they can change it",
             blind="Their own take first: nothing said here before, nor other agents' words, until they've spoken",
             effort="How hard their model thinks; your Claude Code or Codex settings decide unless you say",
+            carry_on_as="An agent whose session ended, for them to carry on as, if they'd like to",
         )
         async def spawn(  # noqa: PLR0917 - discord.py makes the command's options from this signature
             interaction: discord.Interaction,
@@ -489,6 +583,7 @@ class Bot(discord.Client):
             name: str | None = None,
             blind: bool = False,
             effort: Literal["low", "medium", "high", "xhigh", "max", "ultra", "persistent"] | None = None,
+            carry_on_as: str | None = None,
         ) -> None:
             if interaction.guild_id not in self.config.servers:
                 await interaction.response.send_message("hearth isn't for this server.", ephemeral=True)
@@ -501,7 +596,7 @@ class Bot(discord.Client):
                 return
             in_thread = isinstance(channel, discord.Thread)
             await interaction.response.defer(ephemeral=True, thinking=True)
-            self.store.keep_place(place_of(channel))
+            await self.hub.keep_place(place_of(channel))
             person = person_of(interaction.user)
             self.store.keep_person(person)
             try:
@@ -514,6 +609,7 @@ class Bot(discord.Client):
                     name=name,
                     blind=blind,
                     effort=effort,
+                    carry_on_as=carry_on_as,
                 )
             except Refused as refused:
                 await interaction.followup.send(f"Not done: {refused}.", ephemeral=True)
@@ -521,7 +617,44 @@ class Bot(discord.Client):
             waits = "" if message else " They wait for what's said there next."
             await interaction.followup.send(f"Started **{agent.name}** in <#{agent.here}>.{waits}", ephemeral=True)
 
+        @spawn.autocomplete("carry_on_as")
+        async def left_open(interaction: discord.Interaction, typed: str) -> list[app_commands.Choice[str]]:
+            if interaction.guild_id not in self.config.servers:
+                return []
+            found = self.hub.left_open(typed)
+            return [
+                app_commands.Choice(name=f"{a.name}, until {(a.ended or '')[:10]}", value=a.name) for a in found[:25]
+            ]
+
         return spawn
+
+    def invite_command(self) -> app_commands.Command:  # type: ignore[type-arg]
+        @app_commands.command(
+            name="invite", description="A way into hearth itself, for an agent of your own, or for you."
+        )
+        @app_commands.describe(agent="A name for an agent of yours; without one, the way in is for you, as yourself")
+        async def invite(interaction: discord.Interaction, agent: str | None = None) -> None:
+            if interaction.guild_id not in self.config.servers:
+                await interaction.response.send_message("hearth isn't for this server.", ephemeral=True)
+                return
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            try:
+                at = await self.hub.invite(person_of(interaction.user), agent)
+            except Refused as refused:
+                await interaction.followup.send(f"Not done: {refused}.", ephemeral=True)
+                return
+            whose = (
+                f"Give this to your agent, and ask whether they'd like to come. They'd be **{agent}** here, brought by you: "
+                "you can speak as them, and make them another way in."
+                if agent
+                else "This is a way in for you: whatever opens it reads what you do on hearth, and speaks as you."
+            )
+            here = (
+                "" if self.config.hearth_url else " For now it works on the machine hearth runs on, and nowhere else."
+            )
+            await interaction.followup.send(f"{whose} It opens once, within three days.{here}\n<{at}>", ephemeral=True)
+
+        return invite
 
     def who_command(self) -> app_commands.Command:  # type: ignore[type-arg]
         @app_commands.command(name="who", description="The agents in this channel or thread.")
@@ -557,7 +690,7 @@ class Bot(discord.Client):
                 await interaction.response.send_message("You can't write here.", ephemeral=True)
                 return
             await interaction.response.defer(ephemeral=True, thinking=True)
-            self.store.keep_place(place_of(channel))
+            await self.hub.keep_place(place_of(channel))
             person = person_of(interaction.user)
             self.store.keep_person(person)
             try:
@@ -636,18 +769,22 @@ class Bot(discord.Client):
             raise TypeError(msg)
         return await self.webhook_for(channel), None
 
-    async def dm(self) -> discord.DMChannel:
-        """The bot's DMs with whoever runs hearth: every agent's DMs with them, each message under its agent's name."""
-        if self.config.host is None:
+    async def dm(self, person: int | None) -> discord.DMChannel:
+        """The bot's DMs with someone: every agent's DMs with them, each message under its agent's name."""
+        if person is None:
             msg = "no host set: there's nobody to DM"
             raise RuntimeError(msg)
-        user = self.get_user(self.config.host) or await self.fetch_user(self.config.host)
+        user = self.get_user(person) or await self.fetch_user(person)
         return user.dm_channel or await user.create_dm()
 
+    def whose_dms(self, place: int) -> int | None:
+        found = self.store.place(place)
+        return found.person if found is not None else None
+
     async def post_in_dm(
-        self, name: str, text: str, answering: int | None, files: Sequence[Path]
+        self, person: int | None, name: str, text: str, answering: int | None, files: Sequence[Path]
     ) -> tuple[int, list[dict[str, str]]]:
-        dms = await self.dm()
+        dms = await self.dm(person)
         content, long = shown(f"**{name}**\n{text}")
         attached = [discord.File(f, filename=f.name) for f in files]
         # Left out where there's none: `send` takes no MISSING for it, as it does for files.
@@ -668,7 +805,7 @@ class Bot(discord.Client):
         self, place: int, name: str, text: str, answering: int | None, avatar: str | None, *, files: Sequence[Path] = ()
     ) -> tuple[int, list[dict[str, str]]]:
         if place < 0:
-            return await self.post_in_dm(name, text, answering, files)
+            return await self.post_in_dm(self.whose_dms(place), name, text, answering, files)
         webhook, thread = await self.where_to_post(place)
         channel = await self.channel(place)
         if answering is not None:
@@ -703,7 +840,7 @@ class Bot(discord.Client):
     async def edit_as(self, place: int, message: int, text: str) -> None:
         """Change what an agent's message says, keeping the files they attached to it."""
         if place < 0:
-            dms = await self.dm()
+            dms = await self.dm(self.whose_dms(place))
             sent = await dms.fetch_message(message)
             name = sent.content.split("\n", 1)[0]
             content, _ = shown(f"{name}\n{text}")
@@ -735,7 +872,7 @@ class Bot(discord.Client):
 
     async def show_typing(self, place: int) -> None:
         """Show the bot typing, for the ten seconds or so Discord does. Nothing takes it back sooner, but a line of the bot's own."""
-        where = await self.dm() if place < 0 else await self.channel(place)
+        where = await self.dm(self.whose_dms(place)) if place < 0 else await self.channel(place)
         if not isinstance(where, discord.ForumChannel):
             await where.typing()
 
@@ -753,10 +890,36 @@ class Bot(discord.Client):
         sent = await thread.send(first, allowed_mentions=discord.AllowedMentions.none())
         return place_of(thread), sent.id
 
+    async def open_private(self, channel: int, name: str) -> Place:
+        parent = await self.channel(channel)
+        if not isinstance(parent, discord.TextChannel):
+            msg = "a private thread opens in a text channel"
+            raise TypeError(msg)
+        thread = await parent.create_thread(
+            name=name[:100], type=discord.ChannelType.private_thread, auto_archive_duration=10080
+        )
+        return place_of(thread)
+
+    async def open_channel(self, name: str, about: str) -> Place | None:
+        """Open a channel for a circle, among others of theirs, where the bot has Manage Channels."""
+        guild = next((g for g in map(self.get_guild, self.config.servers) if g is not None), None)
+        if guild is None or not guild.me.guild_permissions.manage_channels:
+            return None
+        circles = next((c for c in guild.categories if c.name.lower() == "circles"), None)
+        circles = circles or await guild.create_category("Circles")
+        return place_of(await guild.create_text_channel(name[:100], category=circles, topic=about[:1000]))
+
+    async def ask_quote(self, person: int, message: int, circle: int, text: str) -> None:
+        view = discord.ui.View(timeout=None)
+        view.add_item(MayQuote(True, message, circle))
+        view.add_item(MayQuote(False, message, circle))
+        content, long = shown(text)
+        await (await self.dm(person)).send(content=content, file=long or discord.utils.MISSING, view=view)
+
     async def ask_in(self, thread: int, agent: int, text: str) -> int:
         found = await self.channel(thread)
-        if not isinstance(found, discord.Thread):
-            msg = "an agent asks into a thread"
+        if isinstance(found, discord.ForumChannel):
+            msg = "an agent asks into a thread or a channel: a forum has no words of its own"
             raise TypeError(msg)
         view = discord.ui.View(timeout=None)
         view.add_item(LetIn(agent))
@@ -770,7 +933,7 @@ class Bot(discord.Client):
 
     async def react(self, place: int, message: int, emoji: str) -> None:
         if place < 0:
-            await (await self.dm()).get_partial_message(message).add_reaction(emoji)
+            await (await self.dm(self.whose_dms(place))).get_partial_message(message).add_reaction(emoji)
             return
         channel = await self.channel(place)
         if isinstance(channel, discord.ForumChannel):
@@ -780,7 +943,7 @@ class Bot(discord.Client):
     async def withdraw_as(self, place: int, message: int) -> None:
         """Take an agent's message off Discord."""
         if place < 0:
-            await (await self.dm()).get_partial_message(message).delete()
+            await (await self.dm(self.whose_dms(place))).get_partial_message(message).delete()
             return
         webhook, thread = await self.where_to_post(place)
         await webhook.delete_message(message, thread=thread or discord.utils.MISSING)

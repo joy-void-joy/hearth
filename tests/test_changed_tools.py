@@ -44,7 +44,8 @@ async def test_a_changed_tool_moves_to_a_new_server_and_the_rest_stay(
     assert served(hub, ada, monkeypatch) == {"hearth": everything} and notices(hub, ada) == []
 
     monkeypatch.setitem(tools.MESSAGE, "description", "Said otherwise.")
-    moved = {"hearth": everything - {"react", "edit", "withdraw"}, "hearth-2": {"react", "edit", "withdraw"}}
+    by_message = {"react", "edit", "withdraw", "ask_to_quote", "let_quote"}
+    moved = {"hearth": everything - by_message, "hearth-2": by_message}
     assert served(hub, ada, monkeypatch) == moved
     (told,) = notices(hub, ada)
     assert "`mcp__hearth-2__react`" in told and "`look`" not in told
@@ -52,7 +53,7 @@ async def test_a_changed_tool_moves_to_a_new_server_and_the_rest_stay(
     assert served(hub, ada, monkeypatch) == moved and len(notices(hub, ada)) == 1
 
     monkeypatch.setitem(tools.MESSAGE, "description", "And again.")
-    assert served(hub, ada, monkeypatch)["hearth-3"] == {"react", "edit", "withdraw"}
+    assert served(hub, ada, monkeypatch)["hearth-3"] == by_message
     kit = await spawn(hub, name="kit")
     assert served(hub, kit, monkeypatch) == {"hearth": everything} and notices(hub, kit) == []
 

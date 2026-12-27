@@ -332,9 +332,9 @@ def hooked(event: str, command: Sequence[str], **more: Any) -> list[str]:
     return ["-c", f'hooks.{event} = [{{ hooks = [{{ type = "command", command = {line}{settings} }}] }}]']
 
 
-async def trust_hooks(codex: Codex) -> None:
+async def trust_hooks(codex: Codex, folder: str) -> None:
     """Have Codex record the hooks wick gave it as trusted: it lists others, and runs none, until someone does."""
-    listed = await codex.ask("hooks/list", cwds=[room.COMMONS])
+    listed = await codex.ask("hooks/list", cwds=[folder])
     given = [h for each in listed["data"] for h in each["hooks"] if h.get("source") == "sessionFlags"]
     states = {h["key"]: {"trusted_hash": h["currentHash"]} for h in given if h.get("trustStatus") != "trusted"}
     if states:
@@ -344,7 +344,7 @@ async def trust_hooks(codex: Codex) -> None:
 
 SETTINGS = {
     "web_search": "live",
-    # An agent's Codex takes instructions from wick's guide, not from files in the commons, which any agent can push.
+    # An agent's Codex takes instructions from wick's guide, not from files in their view of hearth, which others write too.
     "project_doc_max_bytes": 0,
     "skills": {"include_instructions": False},
     # None of the login's ChatGPT connectors, as none of Claude Code's; `notes/` rather than Codex's own memory; and
@@ -417,17 +417,20 @@ class CodexRunner(Runner):
         try:
             await codex.start()
             await codex.ask("account/login/start", **login)
-            await trust_hooks(codex)
+            folder = f"{room.HOME}/{agent.starts_in}"
+            await trust_hooks(codex, folder)
             self.effort = await self.effort_for(codex, agent.model, agent.effort or their_effort())
             asked = {
                 "model": agent.model,
-                "cwd": room.COMMONS,
+                "cwd": folder,
                 # Their room is the sandbox, so Codex needs none of its own, and asks nobody.
                 "approvalPolicy": "never",
                 "sandbox": "danger-full-access",
                 "config": {**SETTINGS, "mcp_servers": reached},
                 "developerInstructions": guide(
                     host=self.hub.host(),
+                    everyone=self.hub.everyones(),
+                    commons=agent.starts_in == "commons",
                     warn_at=config.warn_at,
                     last_warning_at=config.last_warning_at,
                     web=self.hub.web_url("<your name>"),
@@ -553,7 +556,7 @@ async def hello(config: Config, model: str) -> str:
             await codex.start()
             await codex.ask("account/login/start", **await access())
             asked = {"approvalPolicy": "never", "sandbox": "danger-full-access", "config": SETTINGS}
-            thread = (await codex.ask("thread/start", model=model, cwd=room.COMMONS, ephemeral=True, **asked))["thread"]
+            thread = (await codex.ask("thread/start", model=model, cwd=room.VIEW, ephemeral=True, **asked))["thread"]
             words = "Say hello in one short sentence, and say which model you are."
             await codex.ask("turn/start", threadId=thread["id"], input=text_of(words), effort="low")
             async for method, given in codex.events():

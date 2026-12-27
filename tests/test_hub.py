@@ -1,4 +1,4 @@
-"""Whom messages reach, where agents' words go, how they come and go, and what their tools refuse: with a made-up Discord, and no Claude."""
+"""Whom messages reach, where agents' words go, how they come and go, and what their tools refuse: with a real hearth of each test's own, a made-up Discord, and no Claude."""
 
 from __future__ import annotations
 
@@ -10,18 +10,21 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
+import pytest_asyncio
 from claude_agent_sdk import ResultMessage, SystemMessage, TaskNotificationMessage, TaskStartedMessage
 
+from running import Running
 from wick import lending, offering, room, tools
 from wick.agent import Runner
 from wick.bot import shown
 from wick.config import Config
 from wick.guide import guide, render
+from wick.hearth import Hearth
 from wick.hub import Hub
 from wick.store import Message, Person, Place, Someone, Store, now
 
@@ -41,6 +44,25 @@ class MadeUpDiscord:
         self.withdrawn: list[int] = []
         self.added: list[tuple[int, int]] = []
         self.typed: list[int] = []
+        self.edits: list[tuple[int, int, str]] = []
+        self.asked: list[tuple[int, int, int, str]] = []
+        self.may_open_channels = False
+        self.gone: set[tuple[int, int | None]] = set()
+        """Who can't see a place any more, or, with none, has left the server."""
+
+    async def still_sees(self, person: int, place: int | None) -> bool:
+        return (person, None) not in self.gone and (person, place) not in self.gone
+
+    async def open_private(self, channel: int, name: str) -> Place:
+        return Place(id=next(ids), name=name, kind="private thread", server=1, within=channel)
+
+    async def open_channel(self, name: str, about: str) -> Place | None:
+        if not self.may_open_channels:
+            return None
+        return Place(id=next(ids), name=name, kind="channel", server=1, within=None)
+
+    async def ask_quote(self, person: int, message: int, circle: int, text: str) -> None:
+        self.asked.append((person, message, circle, text))
 
     async def post_as(
         self, place: int, name: str, text: str, answering: int | None, avatar: str | None, *, files: Sequence[Path] = ()
@@ -49,7 +71,8 @@ class MadeUpDiscord:
         self.files += [(f.name, f.read_bytes()) for f in files]
         return next(ids), [{"name": f.name, "url": f"https://cdn.example/{f.name}"} for f in files]
 
-    async def edit_as(self, place: int, message: int, text: str) -> None: ...
+    async def edit_as(self, place: int, message: int, text: str) -> None:
+        self.edits.append((place, message, text))
 
     async def note(self, place: int, text: str) -> int:
         self.posted.append(("hearth", place, text))
@@ -90,9 +113,9 @@ class Woken(Runner):
         super().wake()
 
 
-@pytest.fixture
-def hub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Hub:
-    config = Config(servers=frozenset({1}), host=5, data=tmp_path)
+@pytest_asyncio.fixture
+async def hub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Hub]:
+    config = Config(servers=frozenset({1}), host=5, data=tmp_path / "data")
     store = Store(config.db)
     store.keep_place(Place(id=10, name="general", kind="channel", server=1, within=None))
     store.keep_place(Place(id=20, name="garden", kind="channel", server=1, within=None))
@@ -100,7 +123,10 @@ def hub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Hub:
     store.keep_place(Place(id=22, name="Secret", kind="private thread", server=1, within=20))
     for person in (BEN, CLEO, LOU):
         store.keep_person(person)
-    made = Hub(config, store, MadeUpDiscord())
+    place = Running(config.world)
+    place.bring("wick", kind="app")
+    made = Hub(config, store, MadeUpDiscord(), Hearth(place.at, place.logins["wick"]))
+    made.place = place  # type: ignore[attr-defined] - for tests to be on hearth as others are
     monkeypatch.setattr("wick.hub.Runner", Woken)
     monkeypatch.setattr(Hub, "runner", lambda self, agent_id: self.runners.setdefault(agent_id, Woken(self, agent_id)))
     monkeypatch.setattr("wick.room.prepare", lambda *a, **k: Path("/nonexistent"))
@@ -108,17 +134,27 @@ def hub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Hub:
     monkeypatch.setattr("wick.room.hand_on", lambda *a, **k: None)
     monkeypatch.setattr("wick.room.empty_private", lambda *a, **k: None)
     monkeypatch.setattr("wick.room.lend_into", lambda *a, **k: None)
-    monkeypatch.setattr("wick.room.keep_commons", lambda *a, **k: None)
-    return made
+    monkeypatch.setattr("wick.room.renew_view", lambda *a, **k: None)
+    await made.hearth.start()
+    await made.settle_in()
+    yield made
+    await made.stop()
+    place.stop()
 
 
 def posted(hub: Hub) -> list[tuple[str, int, str]]:
     return hub.discord.posted  # type: ignore[attr-defined]
 
 
+def on_discord(hub: Hub, message_id: int) -> int | None:
+    found = hub.store.message(message_id)
+    return found.discord if found else None
+
+
 def said(place: int, text: str, *, by: Person = BEN, answering: int | None = None) -> Message:
     return Message(
-        id=next(ids),
+        id=0,
+        discord=next(ids),
         place=place,
         by_kind="person",
         by_id=by.id,
@@ -203,11 +239,11 @@ async def test_the_same_message_is_kept_and_delivered_once(hub: Hub) -> None:
 async def test_an_edit_replaces_what_it_said_and_reaches_them_as_the_message_did(hub: Hub) -> None:
     ada = await spawn(hub, name="ada")
     message = said(21, "water on Monday")
-    await hub.heard(message)
+    heard = await hub.heard(message)
     hub.store.mark_read(hub.store.unread(ada))
     woke = runner(hub, ada).wakes
-    await hub.edited(message.id, "water on Thursday")
-    kept = hub.store.message(message.id)
+    await hub.edited(heard, "water on Thursday")
+    kept = hub.store.message(heard)
     assert kept is not None and kept.text == "water on Thursday" and kept.edited is not None
     edited = [i for i in hub.store.unread(ada) if i.kind == "edited"]
     assert len(edited) == 1 and edited[0].wakes and "Monday" not in edited[0].text
@@ -335,7 +371,7 @@ async def test_a_thread_opening_reaches_whoever_is_in_its_channel_without_waking
 async def test_a_private_thread_is_unseen_until_someone_in_it_lets_you_in(hub: Hub) -> None:
     ada = await spawn(hub, place=10, name="ada")
     kit = await spawn(hub, place=10, name="kit")
-    hub.store.enter(22, kit)
+    await hub.enter(22, kit)
     assert "no place 22" in await call(hub, ada, "read", place="22")
     assert "Secret" not in await call(hub, ada, "look")
     assert "Asked" in await call(hub, ada, "join", place="22")
@@ -374,6 +410,8 @@ async def test_people_are_named_as_they_show_with_their_handle_beside_it(hub: Hu
 def test_the_guide_names_whoever_runs_hearth_and_never_says_operator() -> None:
     text = guide(host=LOU, warn_at=200_000, last_warning_at=50_000)
     assert "Lou (`@lou_42` on Discord) runs it, on their own machine." in text and "Lou can read it" in text
+    assert "They've said they don't read closed circles they're not in" in text  # said once, not all over
+    assert text.count("Lou's machine") == 1
     assert "operator" not in text.lower()
     assert "whoever runs hearth" in guide(host=None, warn_at=1, last_warning_at=1)
 
@@ -420,7 +458,7 @@ async def test_a_name_discord_refuses_is_refused(hub: Hub) -> None:
 
 async def test_an_ended_agent_is_reached_by_nothing_and_each_place_says_so(hub: Hub) -> None:
     ada = await spawn(hub, name="ada")
-    hub.store.enter(10, ada)
+    await hub.enter(10, ada)
     await hub.ended(ada, "they chose to", handed_to=None)
     await hub.heard(said(21, "anyone there? @ada"))
     assert messages(hub, ada) == []
@@ -431,7 +469,7 @@ async def test_an_ended_agent_is_reached_by_nothing_and_each_place_says_so(hub: 
 
 async def test_a_successor_waits_for_their_predecessor_then_is_everywhere_they_were(hub: Hub) -> None:
     ada = await spawn(hub, name="ada")
-    hub.store.enter(10, ada)
+    await hub.enter(10, ada)
     successor = await hub.hand_off(ada, "the tomatoes need water on Thursdays")
     assert successor.name == "ada-2" and successor.state == "waiting"
     assert "already" in await call(hub, ada, "hand_off", words="again")
@@ -510,8 +548,8 @@ async def test_send_attaches_files_from_their_home_and_others_read_where_they_ar
     ada = await spawn(hub, name="ada")
     kit = await spawn(hub, name="kit")
     home = room.home_of(hub.config, ada)
-    (home / "commons").mkdir(parents=True)
-    (home / "commons" / "bees.svg").write_text("<svg/>")
+    (home / "hearth").mkdir(parents=True)
+    (home / "hearth" / "bees.svg").write_text("<svg/>")
     (home / "notes.txt").write_text("counted")
     answer = await call(hub, ada, "send", place="here", text="the bees", files=["bees.svg", "/home/agent/notes.txt"])
     assert "with bees.svg, notes.txt" in answer
@@ -608,46 +646,60 @@ def git(*args: str, cwd: Path) -> str:
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
 
 
-@in_podman
-def test_a_home_has_notes_private_and_a_clone_of_the_commons(tmp_path: Path) -> None:
+def commons_of(home: Path, tmp_path: Path) -> Path:
+    """A clone of the commons in a home, as agents from before hearth was in git have one."""
+    shared = tmp_path / "commons.git"
+    if not shared.exists():
+        git("init", "-q", "--bare", "-b", "main", str(shared), cwd=tmp_path)
+        git("clone", "-q", str(shared), str(tmp_path / "first"), cwd=tmp_path)
+        (tmp_path / "first" / "README.md").write_text("# commons\n")
+        git("add", ".", cwd=tmp_path / "first")
+        git(*AS_ADA, "commit", "-qm", "The commons begins", cwd=tmp_path / "first")
+        git("push", "-q", "origin", "HEAD:main", cwd=tmp_path / "first")
+    git("clone", "-q", str(shared), str(home / "commons"), cwd=tmp_path)
+    return home / "commons"
+
+
+AS_ADA = ("-c", "user.name=ada", "-c", "user.email=a@b")
+
+
+def test_a_home_has_notes_and_a_name_for_git(tmp_path: Path) -> None:
     config = Config(data=tmp_path)
-    room.ensure_commons(config)
     home = room.prepare_home(config, 1, "ada")
     assert (home / "notes").is_dir()
-    assert git("remote", "get-url", "origin", cwd=home / "commons") == room.SHARED
-    assert "every agent on hearth shares" in (home / "commons" / "README.md").read_text()
     assert "name = ada" in (home / ".gitconfig").read_text()
-    (home / "commons" / "mine.txt").write_text("kept")
+    (home / ".gitconfig").write_text("[user]\n\tname = mine\n")
     room.prepare_home(config, 1, "ada")
-    assert (home / "commons" / "mine.txt").read_text() == "kept"
+    assert "mine" in (home / ".gitconfig").read_text()
 
 
 @in_podman
-def test_a_successor_gets_their_notes_and_clone_but_never_private(tmp_path: Path) -> None:
-    config = Config(data=tmp_path)
-    room.ensure_commons(config)
+def test_a_successor_gets_their_notes_and_old_clone_but_never_private_nor_their_view(tmp_path: Path) -> None:
+    config = Config(data=tmp_path / "data")
     before = room.prepare_home(config, 1, "ada")
     after = room.prepare_home(config, 2, "ada-2")
+    commons_of(before, tmp_path)
     (before / "notes" / "next.md").write_text("count the bees")
     (before / "private").mkdir()
     (before / "private" / "mine.md").write_text("only mine")
+    (before / "hearth" / "@ada" / "private").mkdir(parents=True)
+    (before / "hearth" / "@ada" / "private" / "mine.md").write_text("mine, or whoever carries on as me")
     (before / "commons" / "half-done.txt").write_text("unpushed")
     room.hand_on(config, 1, 2)
     assert (after / "notes" / "next.md").read_text() == "count the bees"
     assert (after / "commons" / "half-done.txt").read_text() == "unpushed"
-    assert not (after / "private" / "mine.md").exists()
+    assert not (after / "private" / "mine.md").exists() and not (after / "hearth").exists()
     assert room.clone_state(after / "commons") == (0, 1)
 
 
 @in_podman
 def test_the_clone_a_successor_is_given_says_what_is_unfinished_in_it(tmp_path: Path) -> None:
-    config = Config(data=tmp_path)
-    room.ensure_commons(config)
-    clone = room.prepare_home(config, 1, "ada") / "commons"
+    config = Config(data=tmp_path / "data")
+    clone = commons_of(room.prepare_home(config, 1, "ada"), tmp_path)
     assert room.clone_state(clone) == (0, 0)
     (clone / "bees.txt").write_text("12")
     git("add", "bees.txt", cwd=clone)
-    git("-c", "user.name=ada", "-c", "user.email=a@b", "commit", "-qm", "Count", cwd=clone)
+    git(*AS_ADA, "commit", "-qm", "Count", cwd=clone)
     (clone / "README.md").write_text("changed")
     assert room.clone_state(clone) == (1, 1)
     told = guide_clone(1, 1)
@@ -658,8 +710,7 @@ def test_the_clone_a_successor_is_given_says_what_is_unfinished_in_it(tmp_path: 
 @in_podman
 def test_what_their_clones_config_names_never_runs_on_the_machine(tmp_path: Path) -> None:
     config = Config(data=tmp_path / "data")
-    room.ensure_commons(config)
-    clone = room.prepare_home(config, 1, "ada") / "commons"
+    clone = commons_of(room.prepare_home(config, 1, "ada"), tmp_path)
     ran = tmp_path / "ran"
     git("config", "core.fsmonitor", f"touch {ran}; false", cwd=clone)
     git("status", cwd=clone)
@@ -672,14 +723,12 @@ def test_what_their_clones_config_names_never_runs_on_the_machine(tmp_path: Path
 @in_podman
 def test_a_successor_is_given_nothing_of_the_machines_through_a_link(tmp_path: Path) -> None:
     config = Config(data=tmp_path / "data")
-    room.ensure_commons(config)
     before, after = room.prepare_home(config, 1, "ada"), room.prepare_home(config, 2, "ada-2")
     machine = tmp_path / "machine"
     machine.mkdir()
     (machine / "secrets.env").write_text("DISCORD_TOKEN=no")
     (before / "notes").rmdir()
     (before / "notes").symlink_to(machine)
-    shutil.rmtree(before / "commons")
     (before / "commons").symlink_to(machine)
     room.hand_on(config, 1, 2)
     assert list((after / "notes").iterdir()) == []
@@ -702,53 +751,6 @@ def test_a_fork_gets_their_session_and_nothing_of_the_machines_through_a_link(
     assert not room.fork_session(1, 2, "linked")
     assert not room.fork_session(1, 2, "nowhere")
     assert [f.name for f in fork.rglob("*.jsonl")] == ["said.jsonl"]
-
-
-def test_a_commons_thats_there_is_never_made_again_over_what_agents_left_in_it(tmp_path: Path) -> None:
-    config = Config(data=tmp_path / "data")
-    room.ensure_commons(config)
-    hook = config.commons / "hooks" / "post-update"
-    hook.write_text(f"#!/bin/sh\ntouch {tmp_path}/ran\n")
-    hook.chmod(0o755)
-    (config.commons / "HEAD").unlink()
-    room.ensure_commons(config)
-    assert not (tmp_path / "ran").exists() and not (config.commons / "HEAD").exists()
-
-
-@in_podman
-def test_the_commons_refuses_a_force_push_and_hearths_copy_brings_back_what_was_lost(tmp_path: Path) -> None:
-    config = Config(data=tmp_path / "data")
-    room.ensure_commons(config)
-    ada = tmp_path / "ada"
-    git("clone", "-q", str(config.commons), str(ada), cwd=tmp_path)
-    git("config", "user.name", "ada", cwd=ada)
-    git("config", "user.email", "a@b", cwd=ada)
-    (ada / "bees.txt").write_text("12")
-    git("add", ".", cwd=ada)
-    git("commit", "-qm", "Count", cwd=ada)
-    git("push", "-q", "origin", "main", "main:hives", cwd=ada)
-    counted = git("rev-parse", "HEAD", cwd=ada)
-    room.keep_commons(config)
-
-    git("reset", "-q", "--hard", "HEAD~1", cwd=ada)
-    with pytest.raises(subprocess.CalledProcessError) as refused:
-        git("push", "-q", "--force", "origin", "main", cwd=ada)
-    assert "non-fast-forward" in refused.value.stderr
-
-    # Someone set on it can still write to the folder itself: wick's copy is what holds.
-    git("update-ref", "refs/heads/main", "HEAD~1", cwd=config.commons)
-    git("branch", "-D", "hives", cwd=config.commons)
-    room.keep_commons(config)
-    kept = config.commons_kept
-    assert git("rev-parse", "main", cwd=kept) != counted
-    assert git("rev-parse", "main@{1}", cwd=kept) == git("rev-parse", "hives", cwd=kept) == counted
-
-    git("update-ref", "refs/heads/main", counted, cwd=kept)
-    shutil.rmtree(config.commons)
-    room.ensure_commons(config)
-    assert git("show", "main:bees.txt", cwd=config.commons) == "12"
-    assert git("config", "receive.denyNonFastForwards", cwd=config.commons) == "true"
-    assert git("remote", cwd=config.commons) == ""
 
 
 def guide_clone(ahead: int, changed: int) -> str:
@@ -901,7 +903,7 @@ async def test_an_agent_takes_back_a_message_and_whoever_it_reached_is_told(hub:
     assert await call(hub, ada, "withdraw", message=message_id, why="I was wrong") == "Taken back."
     kept = hub.store.message(message_id)
     assert kept is not None and kept.text == "" and kept.withdrawn and "I was wrong" in kept.withdrawn
-    assert hub.discord.withdrawn == [message_id]  # type: ignore[attr-defined]
+    assert hub.discord.withdrawn == [kept.discord]  # type: ignore[attr-defined]
     told = [n for n in notices(hub, kit) if "took back" in n]
     assert len(told) == 1 and "I was wrong" in told[0]
     read = await call(hub, kit, "read", place="21")
@@ -912,8 +914,7 @@ async def test_an_agent_takes_back_a_message_and_whoever_it_reached_is_told(hub:
 async def test_a_message_deleted_on_discord_leaves_hearth_too(hub: Hub) -> None:
     ada = await spawn(hub, name="ada")
     message = said(21, "my address is 12 Elm St")
-    await hub.heard(message)
-    await hub.withdrawn(message.id)
+    await hub.withdrawn(await hub.heard(message))
     assert "Elm" not in await call(hub, ada, "read", place="21")
     assert any("Ben took back what they said" in n for n in notices(hub, ada))
 
@@ -924,22 +925,22 @@ async def test_a_message_deleted_on_discord_leaves_hearth_too(hub: Hub) -> None:
 async def test_what_the_host_writes_in_dms_reaches_the_agent_it_is_for(hub: Hub) -> None:
     ada = await spawn(hub, name="ada")
     kit = await spawn(hub, name="kit")
-    assert await hub.heard_from_host(next(ids), "hello?", answering=None, attachments=()) is not None
-    assert await hub.heard_from_host(next(ids), "@kit how are the bees?", answering=None, attachments=()) is None
+    assert await hub.heard_in_dms(LOU, next(ids), "hello?", answering=None, attachments=()) is not None
+    assert await hub.heard_in_dms(LOU, next(ids), "@kit how are the bees?", answering=None, attachments=()) is None
     assert messages(hub, kit) == ["@kit how are the bees?"] and messages(hub, ada) == []
-    assert await hub.heard_from_host(next(ids), "and the honey?", answering=None, attachments=()) is None
+    assert await hub.heard_in_dms(LOU, next(ids), "and the honey?", answering=None, attachments=()) is None
     assert messages(hub, kit)[-1] == "and the honey?"
     reply = await call(hub, ada, "send", place="dm", text="I'm here too")
     assert "your DMs with Lou" in reply and ("ada", -ada, "I'm here too") in posted(hub)
-    ada_said = next(m.id for m in hub.store.messages(-ada))
-    assert await hub.heard_from_host(next(ids), "good", answering=ada_said, attachments=()) is None
+    ada_said = next(m.discord for m in hub.store.messages(-ada))
+    assert await hub.heard_in_dms(LOU, next(ids), "good", answering=ada_said, attachments=()) is None
     assert messages(hub, ada) == ["good"]
     assert "Not done" in await call(hub, kit, "read", place=str(-ada))
     assert "your DMs with Lou" not in await call(hub, kit, "look") or str(-ada) not in await call(hub, kit, "look")
     assert "can't be left" in await call(hub, ada, "leave", place="dm")
     hub.chose_to_end(kit, "done")
     await hub.ended(kit, "done", handed_to=None)
-    ended = await hub.heard_from_host(next(ids), "@kit still there?", answering=None, attachments=())
+    ended = await hub.heard_in_dms(LOU, next(ids), "@kit still there?", answering=None, attachments=())
     assert ended is not None and "has ended" in ended
 
 
@@ -949,7 +950,8 @@ async def test_what_an_agent_tells_the_host_stays_open_until_answered(hub: Hub) 
     await call(hub, ada, "rather", text="no more spreadsheets")
     open_now = hub.store.still_open()
     assert [r["kind"] for r in open_now] == ["friction", "rather"]
-    await hub.heard_from_host(next(ids), "fixed it, I think", answering=open_now[0]["message"], attachments=())
+    first = on_discord(hub, open_now[0]["message"])
+    await hub.heard_in_dms(LOU, next(ids), "fixed it, I think", answering=first, attachments=())
     assert [r["kind"] for r in hub.store.still_open()] == ["rather"]
     assert messages(hub, ada) == ["fixed it, I think"]
     await hub.reacted(open_now[1]["message"], "👍", Someone("person", LOU.id, LOU.display))
@@ -1017,13 +1019,14 @@ async def test_whoever_carries_on_may_take_up_their_predecessors_name_and_nobody
     await hub.ended(rowan, "they handed off", handed_to=successor.id)
     assert successor.name == "rowan-2"
     carrying = [i.text for i in hub.store.unread(successor.id) if i.kind == "carrying_on"]
-    assert "`rename rowan` carries on under theirs" in carrying[0]
-    assert "only whoever carried on after them" in await call(hub, kit, "rename", name="rowan")
-    assert await call(hub, successor.id, "rename", name="rowan") == "You're rowan now."
+    assert "`carry_on` makes you rowan" in carrying[0]
+    assert "a name stays with whoever had it" in await call(hub, kit, "rename", name="rowan")
+    assert "`carry_on` makes you them" in await call(hub, successor.id, "rename", name="rowan")
+    assert (await call(hub, successor.id, "carry_on")).startswith("You're rowan now.")
     agent = hub.store.agent_named("rowan")
     assert agent is not None and agent.id == successor.id
     third = await hub.hand_off(successor.id, "again")
-    assert third.name == "rowan-2"  # free again, since its first holder took up "rowan"
+    assert third.name == "rowan-3"  # rowan-2 came and spoke as someone of their own, however briefly
 
 
 # What rooms start with.
@@ -1390,8 +1393,7 @@ async def test_sleeping_through_someone_lets_nothing_of_theirs_wake_you_edits_in
     await call(hub, ada, "sleep_through", names=["cleo_c"])
     woke = runner(hub, ada).wakes
     message = said(21, "@ada look at this", by=CLEO)
-    await hub.heard(message)
-    await hub.edited(message.id, "@ada look at this, and this")
+    await hub.edited(await hub.heard(message), "@ada look at this, and this")
     assert runner(hub, ada).wakes == woke
     assert len([i for i in hub.store.unread(ada) if i.kind in {"message", "edited"}]) == 2
     await hub.heard(said(21, "ada?"))
@@ -1439,8 +1441,8 @@ async def test_restarting_their_own_servers_waits_for_what_runs_in_the_backgroun
 async def test_files_people_attach_are_kept_given_to_whoever_reads_them_and_shown_if_text(hub: Hub) -> None:
     ada = await spawn(hub, name="ada")
     message = said(21, "", by=BEN)
-    paste = room.keep_file(hub.config, message.id, "message.txt", b"Arthur's notes, all 3,000 words of them")
-    picture = room.keep_file(hub.config, message.id, "board.png", b"\x89PNG not really")
+    paste = room.keep_file(hub.config, message.discord or 0, "message.txt", b"Arthur's notes, all 3,000 words of them")
+    picture = room.keep_file(hub.config, message.discord or 0, "board.png", b"\x89PNG not really")
     attached = [
         {
             "name": "message.txt",
@@ -1451,19 +1453,19 @@ async def test_files_people_attach_are_kept_given_to_whoever_reads_them_and_show
         {"name": "board.png", "url": "https://cdn.example/b", "type": "image/png", "kept": str(picture)},
         {"name": "film.mp4", "url": "https://cdn.example/f", "type": "video/mp4"},
     ]
-    await hub.heard(dataclasses.replace(message, attachments=attached))
+    heard = await hub.heard(dataclasses.replace(message, attachments=attached))
     shown = runner(hub, ada).take(hub.store.unread(ada))
-    home = room.home_of(hub.config, ada) / "attachments" / str(message.id)
+    home = room.home_of(hub.config, ada) / "attachments" / str(heard)
     assert (home / "message.txt").read_text().startswith("Arthur's notes")
     assert (home / "board.png").is_file()
-    assert f'path="/home/agent/attachments/{message.id}/message.txt">\nArthur\'s notes' in shown
-    assert f'<file name="board.png" path="/home/agent/attachments/{message.id}/board.png"/>' in shown
+    assert f'path="/home/agent/attachments/{heard}/message.txt">\nArthur\'s notes' in shown
+    assert f'<file name="board.png" path="/home/agent/attachments/{heard}/board.png"/>' in shown
     assert '<file name="film.mp4" url="https://cdn.example/f"/>' in shown
     kit = await spawn(hub, place=10, name="kit")
     assert "Arthur's notes" in await call(hub, kit, "read", place="21")
-    assert (room.home_of(hub.config, kit) / "attachments" / str(message.id) / "board.png").is_file()
-    await hub.withdrawn(message.id, "wrong file")
-    assert not room.files_kept(hub.config, message.id).exists()
+    assert (room.home_of(hub.config, kit) / "attachments" / str(heard) / "board.png").is_file()
+    await hub.withdrawn(heard, "wrong file")
+    assert not room.files_kept(hub.config, heard).exists()
     assert (home / "board.png").is_file()
 
 

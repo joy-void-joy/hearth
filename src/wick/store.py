@@ -1,15 +1,28 @@
-"""Everything wick keeps, in one SQLite file.
+"""What wick keeps, in one SQLite file: its agents, what's on Discord, and a copy of what they read of hearth.
 
-- `places`: every channel and thread of the servers wick is for, and each
-  agent's DMs with whoever runs hearth (`dm`, by the agent's id, negated).
-- `people`: everyone who has written there, by their Discord id: their handle,
-  and the name they show.
-- `messages`: everything said there, as it was written, whatever Discord shows
-  of it. An edit replaces what it said; a message taken back keeps only that
-  it was there.
-- `agents`: each agent, their session, where their last words go, how they
-  want what reaches them (held back, or heard without being woken), and how
-  hard their model thinks.
+What was said, who's in which circle, and what's made there is hearth's, and
+hearth keeps it (`wick.hearth`). Of that, wick holds what its agents read and
+what's on Discord, so that a turn never waits on it:
+
+- `places`: every channel and thread of the servers wick is for, each one-to-one
+  of an agent's, and each circle of theirs that isn't on Discord, with the circle
+  of hearth's that each is (`circle`). A place on Discord goes by its Discord id;
+  any other by a negative one of wick's.
+- `people`: everyone who has written on Discord, by their Discord id: their
+  handle, the name they show, and their account on hearth.
+- `guests`: whoever wick's agents meet on hearth who neither lives in a room of
+  wick's nor writes on Discord, by their account.
+- `messages`: what was said in those places, by hearth's id, with Discord's for
+  what's there too. An edit replaces what it said; a message taken back keeps
+  only that it was there.
+- `messages_before`: what was said before hearth was kept in git, by Discord's
+  ids. It's here alone: `read` shows it, and taking it back takes it from here.
+
+And what's wick's own:
+
+- `agents`: each agent, their session, their account on hearth, where their last
+  words go, how they want what reaches them (held back, or heard without being
+  woken), and how hard their model thinks.
 - `members`: who's in each place, of the agents.
 - `tools_given`: how each of hearth's tools was as an agent's session last got it.
 - `roles` and `boards`: what wick made on Discord to show who's here.
@@ -21,48 +34,62 @@
   to every agent, those to come included.
 - `offered`: the MCP servers whoever runs hearth offers agents, likewise,
   each run on the machine for whoever takes it.
-
-Agents read from here, never from Discord's API, so what they read is what was
-said.
+- `marks`: how far wick has read hearth's events.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 SCHEMA = """
 create table if not exists places (
     id integer primary key,
     name text not null,
-    kind text not null,          -- channel, forum, thread, private thread
+    kind text not null,          -- channel, forum, thread, private thread; dm, pair, circle, open circle
     server integer,
-    within integer               -- the channel a thread is in
+    within integer,              -- the channel a thread is in; of DMs, the agent whose they are
+    circle integer,              -- the circle of hearth's it is, once there's one
+    person integer,              -- whose DMs with an agent it is, by their Discord id
+    closed integer not null default 0     -- whether Discord shows it only to some of the server
 );
 create table if not exists people (
     id integer primary key,      -- their Discord id
     handle text not null,        -- their Discord username: unique, and stable
     display text not null,       -- the name they show here
-    avatar text
+    avatar text,
+    account integer,             -- theirs on hearth, once they have one
+    way_in integer not null default 0     -- whether they've had a way in of their own, for wick to keep in step with Discord
+);
+create table if not exists guests (
+    id integer primary key,      -- their account on hearth
+    name text not null,
+    kind text not null,          -- person, agent, app: as whoever brought them said
+    model text
 );
 create table if not exists messages (
-    id integer primary key,
+    id integer primary key,      -- hearth's
     place integer not null,
-    by_kind text not null,       -- person, agent, hearth
-    by_id integer,               -- a person's Discord id, or an agent's id
+    by_kind text not null,       -- person, agent, guest, hearth
+    by_id integer,               -- a person's Discord id, an agent's id, or a guest's account
     by_name text not null,       -- the name they showed as they wrote it
     at text not null,
     text text not null,
     answering integer,
     attachments text not null default '[]',
     edited text,                 -- when it last changed
-    withdrawn text               -- when it was taken back, and why if they said: its words are gone
+    withdrawn text,              -- when it was taken back, and why if they said: its words are gone
+    discord integer,             -- its id there, if it's there
+    quotes text not null default '[]'     -- the words its quotes stand for, as hearth gave them
 );
-create index if not exists messages_by_place on messages (place, id);
+create index if not exists said_in_place on messages (place, id);
+create unique index if not exists on_discord on messages (discord);
 create table if not exists agents (
     id integer primary key autoincrement,
     name text not null,          -- one living agent's at a time: whoever carries on may take it up
@@ -80,7 +107,11 @@ create table if not exists agents (
     sleeps_through text not null default '[]',  -- whom and where they hear without being woken: those keys, and `place:<id>`
     effort text,                 -- how hard their model thinks, if they or whoever started them said: their settings' otherwise
     debounce real not null default 0,
-    warned integer not null default 0     -- how many context warnings they've had
+    warned integer not null default 0,    -- how many context warnings they've had
+    account integer,             -- theirs on hearth
+    starts_in text not null default 'hearth',   -- the folder of their home their session starts in: it's found again by it
+    may_be integer,              -- the agent they may carry on as, if they were started to
+    closed integer not null default 0     -- whether they chose that nobody carries on as them
 );
 create table if not exists members (
     place integer not null,
@@ -155,6 +186,11 @@ create table if not exists said_to_host (
 """
 
 
+MARKS = """
+create table if not exists marks (name text primary key, value integer not null);
+"""
+
+
 def now() -> str:
     return datetime.now(UTC).astimezone().isoformat(timespec="seconds")
 
@@ -171,6 +207,10 @@ class Place:
     kind: str
     server: int | None
     within: int | None
+    circle: int | None = None
+    person: int | None = None
+    closed: bool = False
+    """Whether Discord shows it only to some of the server, a role's channel say, or a thread in one."""
 
     @property
     def is_thread(self) -> bool:
@@ -182,7 +222,15 @@ class Place:
 
     @property
     def private(self) -> bool:
-        return self.kind in {"private thread", "dm"}
+        return bool(self.closed) or self.kind in {"private thread", "dm", "pair", "circle"}
+
+    @property
+    def one_to_one(self) -> bool:
+        return self.kind in {"dm", "pair"}
+
+    @property
+    def on_discord(self) -> bool:
+        return self.id > 0 or self.is_dm
 
 
 @dataclass(frozen=True)
@@ -191,11 +239,23 @@ class Person:
     handle: str
     display: str
     avatar: str | None
+    account: int | None = None
+    way_in: int = 0
+
+
+@dataclass(frozen=True)
+class Guest:
+    """Someone on hearth who neither lives in a room of wick's nor writes on Discord."""
+
+    id: int
+    name: str
+    kind: str
+    model: str | None
 
 
 @dataclass(frozen=True)
 class Someone:
-    """A person or an agent, as a tool or a command names them."""
+    """A person, an agent or a guest, as a tool or a command names them."""
 
     kind: str
     id: int
@@ -219,6 +279,10 @@ class Message:
     attachments: Sequence[dict[str, str]]
     edited: str | None = None
     withdrawn: str | None = None
+    discord: int | None = None
+    quotes: Sequence[dict[str, Any]] = ()
+    before: bool = False
+    """Whether it's from before hearth was kept in git, so only here."""
 
 
 @dataclass(frozen=True)
@@ -240,6 +304,10 @@ class Agent:
     effort: str | None
     debounce: float
     warned: int
+    account: int | None
+    starts_in: str
+    may_be: int | None
+    closed: bool
 
 
 @dataclass(frozen=True)
@@ -289,7 +357,49 @@ class Store:
         self.db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute("pragma journal_mode=wal")
-        self.db.executescript(SCHEMA)
+        self.db.execute("pragma secure_delete=on")  # words taken back are written over, not only let go of
+        self.copy = path.with_name(f"{path.name}.before-git")
+        """What was kept before hearth was in git, as it was then."""
+        self._move_over()
+        self.db.executescript(SCHEMA + MARKS)
+
+    def _move_over(self) -> None:
+        """Make room, in what was kept before hearth was in git, for what's kept now, once: a copy of the file first.
+        What was said then stays as it was, in a table of its own."""
+        columns = {r["name"] for r in self.db.execute("pragma table_info(places)")}
+        if not columns or "circle" in columns:
+            return
+        if not self.copy.exists():
+            with contextlib.closing(sqlite3.connect(self.copy)) as kept:
+                self.db.backup(kept)
+            self.copy.chmod(0o600)
+        self.db.executescript(
+            """
+            begin;
+            alter table messages rename to messages_before;
+            drop index if exists messages_by_place;
+            create index if not exists before_by_place on messages_before (place, id);
+            alter table places add column circle integer;
+            alter table places add column person integer;
+            alter table places add column closed integer not null default 0;
+            alter table people add column account integer;
+            alter table people add column way_in integer not null default 0;
+            alter table agents add column account integer;
+            alter table agents add column starts_in text not null default 'commons';
+            alter table agents add column may_be integer;
+            alter table agents add column closed integer not null default 0;
+            update blind set since = 0;
+            update places set within = -id where kind = 'dm';
+            commit;
+            """
+        )
+
+    def mark(self, name: str) -> int | None:
+        row = self.db.execute("select value from marks where name = ?", (name,)).fetchone()
+        return int(row["value"]) if row else None
+
+    def set_mark(self, name: str, value: int) -> None:
+        self.db.execute("insert or replace into marks values (?, ?)", (name, value))
 
     # Places.
 
@@ -297,11 +407,91 @@ class Store:
         """Keep a place, or what it's called now. Return whether it was new."""
         new = self.place(place.id) is None
         self.db.execute(
-            "insert into places values (?, ?, ?, ?, ?) on conflict (id) do update set "
-            "name=excluded.name, kind=excluded.kind, server=excluded.server, within=excluded.within",
-            (place.id, place.name, place.kind, place.server, place.within),
+            "insert into places (id, name, kind, server, within, circle, person, closed) values (?, ?, ?, ?, ?, ?, ?, ?) "
+            "on conflict (id) do update set "
+            "name=excluded.name, kind=excluded.kind, server=excluded.server, within=excluded.within, closed=excluded.closed",
+            (
+                *(place.id, place.name, place.kind, place.server, place.within),
+                *(place.circle, place.person, int(place.closed)),
+            ),
         )
         return new
+
+    def new_place(self, name: str, kind: str, *, circle: int | None = None, person: int | None = None) -> Place:
+        """Keep a place that Discord has no channel or thread for."""
+        lowest = self.db.execute("select min(id) as id from places").fetchone()["id"] or 0
+        place = Place(min(lowest, 0) - 1, name, kind, None, None, circle, person)
+        self.keep_place(place)
+        return place
+
+    def dms(self, agent: int, person: int | None) -> Place | None:
+        """An agent's DMs with someone."""
+        row = self.db.execute(
+            "select * from places where kind = 'dm' and within = ? and person is ?", (agent, person)
+        ).fetchone()
+        return Place(**row) if row else None
+
+    def in_dms(self) -> list[int]:
+        """Everyone on Discord who has DMs with an agent that something was said in."""
+        rows = self.db.execute(
+            "select distinct person from places where kind = 'dm' and person is not null and circle is not null"
+        )
+        return [r["person"] for r in rows]
+
+    def dms_are_with(self, host: int | None) -> None:
+        """Keep that the DMs from before hearth was in git are with whoever runs it, as all were then."""
+        self.db.execute("update places set person = ? where kind = 'dm' and person is null", (host,))
+
+    def pass_dms(self, from_agent: int, to_agent: int) -> None:
+        """Have whoever carries on as an agent have their DMs, in place of any they came with."""
+        self.db.execute("delete from places where kind = 'dm' and within = ? and circle is null", (to_agent,))
+        self.db.execute("update places set within = ? where kind = 'dm' and within = ?", (to_agent, from_agent))
+        self.db.execute("delete from members where agent = ? and place not in (select id from places)", (to_agent,))
+        for row in self.db.execute("select id from places where kind = 'dm' and within = ?", (to_agent,)).fetchall():
+            self.enter(row["id"], to_agent)
+
+    def same_as(self, before: int, after: int) -> None:
+        """Have what everyone chose of an agent, to hold back or sleep through, hold for whoever carries on as them."""
+        for agent in self.agents(living=True):
+            kept = {
+                field: getattr(agent, field) | {f"agent:{after}"}
+                for field in ("quieted", "sleeps_through")
+                if f"agent:{before}" in getattr(agent, field)
+            }
+            if kept:
+                self.update_agent(agent.id, **kept)
+
+    def quoting(self, message: int) -> list[Message]:
+        """The messages kept here that quote a message."""
+        rows = self.db.execute(
+            "select m.id from messages m, json_each(m.quotes) q where json_extract(q.value, '$.message') = ?",
+            (message,),
+        )
+        return [found for r in rows.fetchall() if (found := self.message(r["id"])) is not None]
+
+    def link_circle(self, place: int, circle: int) -> None:
+        """Keep which circle of hearth's a place is."""
+        self.db.execute("update places set circle = ? where id = ?", (circle, place))
+
+    def place_of_circle(self, circle: int) -> Place | None:
+        row = self.db.execute("select * from places where circle = ?", (circle,)).fetchone()
+        return Place(**row) if row else None
+
+    def move_place(self, old: int, new: Place) -> None:
+        """Have a circle that's a place of wick's alone be one on Discord, with all that was there."""
+        was = self.place(old)
+        assert was is not None
+        self.keep_place(new)
+        for table, column in (("messages", "place"), ("inbox", "place"), ("agents", "here"), ("blind", "place")):
+            self.db.execute(f"update {table} set {column} = ? where {column} = ?", (new.id, old))
+        self.db.execute("update or replace members set place = ? where place = ?", (new.id, old))
+        for agent in self.agents():
+            if f"place:{old}" in agent.sleeps_through:
+                kept = (agent.sleeps_through - {f"place:{old}"}) | {f"place:{new.id}"}
+                self.update_agent(agent.id, sleeps_through=kept)
+        self.db.execute("delete from places where id = ?", (old,))
+        if was.circle is not None:
+            self.link_circle(new.id, was.circle)
 
     def place(self, place_id: int) -> Place | None:
         row = self.db.execute("select * from places where id = ?", (place_id,)).fetchone()
@@ -315,7 +505,7 @@ class Store:
         place = self.place(place_id) if place_id is not None else None
         if place is None:
             return "somewhere hearth doesn't know"
-        if place.is_dm:
+        if place.id < 0:
             return place.name
         if place.within is not None and (parent := self.place(place.within)):
             return f"#{parent.name} › {place.name}"
@@ -325,7 +515,7 @@ class Store:
 
     def keep_person(self, person: Person) -> None:
         self.db.execute(
-            "insert into people values (?, ?, ?, ?) on conflict (id) do update set "
+            "insert into people (id, handle, display, avatar) values (?, ?, ?, ?) on conflict (id) do update set "
             "handle=excluded.handle, display=excluded.display, avatar=coalesce(excluded.avatar, people.avatar)",
             (person.id, person.handle, person.display, person.avatar),
         )
@@ -345,55 +535,164 @@ class Store:
         )
         return [Person(**r) for r in rows]
 
+    def link_person(self, person: int, account: int) -> None:
+        self.db.execute("update people set account = ? where id = ?", (account, person))
+
+    def has_a_way_in(self, person: int, *, yes: bool) -> None:
+        self.db.execute("update people set way_in = ? where id = ?", (int(yes), person))
+
+    def with_a_way_in(self) -> list[Person]:
+        """Everyone on Discord with a way into hearth of their own."""
+        return [Person(**r) for r in self.db.execute("select * from people where way_in = 1")]
+
+    def keep_guest(self, guest: Guest) -> None:
+        self.db.execute(
+            "insert or replace into guests values (?, ?, ?, ?)", (guest.id, guest.name, guest.kind, guest.model)
+        )
+
+    def guest(self, account: int | None) -> Guest | None:
+        row = self.db.execute("select * from guests where id = ?", (account,)).fetchone()
+        return Guest(**row) if row else None
+
+    def guests_named(self, name: str) -> list[Guest]:
+        wanted = name.strip().removeprefix("@")
+        return [Guest(**r) for r in self.db.execute("select * from guests where lower(name) = lower(?)", (wanted,))]
+
+    def behind(self, account: int) -> Someone | None:
+        """Whoever goes by an account on hearth, as wick knows them. Of agents, whoever carries on as it now."""
+        row = self.db.execute(
+            "select * from agents where account = ? order by state = 'ended', id desc", (account,)
+        ).fetchone()
+        if row:
+            return Someone("agent", row["id"], row["name"])
+        row = self.db.execute("select * from people where account = ?", (account,)).fetchone()
+        if row:
+            return Someone("person", row["id"], row["display"])
+        guest = self.guest(account)
+        return Someone("guest", guest.id, guest.name) if guest else None
+
     # Messages.
 
     def keep_message(self, m: Message) -> bool:
         """Keep a message, once. Return whether it was new."""
         cur = self.db.execute(
-            "insert or ignore into messages (id, place, by_kind, by_id, by_name, at, text, answering, attachments) "
-            "values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (m.id, m.place, m.by_kind, m.by_id, m.by_name, m.at, m.text, m.answering, json.dumps(list(m.attachments))),
+            "insert or ignore into messages "
+            "(id, place, by_kind, by_id, by_name, at, text, answering, attachments, discord, quotes) "
+            "values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                *(m.id, m.place, m.by_kind, m.by_id, m.by_name, m.at, m.text, m.answering),
+                *(json.dumps(list(m.attachments)), m.discord, json.dumps(list(m.quotes))),
+            ),
         )
         return cur.rowcount == 1
 
-    def edit_message(self, message_id: int, text: str) -> bool:
+    def _kept_in(self, message_id: int) -> str:
+        """The table a message is in: what was said before hearth was in git is in one of its own."""
+        found = self.db.execute("select 1 from messages where id = ?", (message_id,)).fetchone()
+        return "messages" if found or not self._has_before() else "messages_before"
+
+    def _has_before(self) -> bool:
+        return bool(self.db.execute("select 1 from sqlite_master where name = 'messages_before'").fetchone())
+
+    def on_discord(self, discord: int | None) -> Message | None:
+        """A message by its id on Discord."""
+        if discord is None:
+            return None
+        row = self.db.execute("select id from messages where discord = ?", (discord,)).fetchone()
+        if row:
+            return self.message(row["id"])
+        found = self.message(discord)
+        return found if found is not None and found.before else None
+
+    def link_message(self, message_id: int, discord: int) -> None:
+        self.db.execute("update messages set discord = ? where id = ?", (discord, message_id))
+
+    def last_on_discord(self, place: int) -> int | None:
+        """The last message of a place that wick has from Discord, by its id there: where catching up goes on from."""
+        found = [self.db.execute("select max(discord) as id from messages where place = ?", (place,)).fetchone()["id"]]
+        if self._has_before():
+            row = self.db.execute("select max(id) as id from messages_before where place = ?", (place,)).fetchone()
+            found.append(row["id"])
+        return max((f for f in found if f is not None), default=None)
+
+    def last_in_dms(self, person: int) -> Message | None:
+        """The last thing said in someone's DMs with any agent."""
+        for table in ("messages", *(["messages_before"] if self._has_before() else [])):
+            row = self.db.execute(
+                f"select {table}.id from {table} join places on places.id = {table}.place "
+                f"where places.kind = 'dm' and places.person = ? order by {table}.id desc limit 1",
+                (person,),
+            ).fetchone()
+            if row:
+                return self.message(row["id"])
+        return None
+
+    def edit_message(self, message_id: int, text: str, quotes: Sequence[dict[str, Any]] = ()) -> bool:
         """Keep what a message says now, in place of what it said. Return whether it changed."""
-        row = self.db.execute("select text, withdrawn from messages where id = ?", (message_id,)).fetchone()
+        table = self._kept_in(message_id)
+        row = self.db.execute(f"select text, withdrawn from {table} where id = ?", (message_id,)).fetchone()
         if row is None or row["text"] == text or row["withdrawn"]:
             return False
-        self.db.execute("update messages set text = ?, edited = ? where id = ?", (text, now(), message_id))
+        self.db.execute(f"update {table} set text = ?, edited = ? where id = ?", (text, now(), message_id))
+        if table == "messages":
+            self.keep_quotes(message_id, quotes)
         return True
+
+    def keep_quotes(self, message_id: int, quotes: Sequence[dict[str, Any]], text: str | None = None) -> None:
+        """Keep the words a message's quotes stand for now, and what it says with them, where that changed too."""
+        if text is not None:
+            self.db.execute("update messages set text = ? where id = ?", (text, message_id))
+        self.db.execute("update messages set quotes = ? where id = ?", (json.dumps(list(quotes)), message_id))
 
     def withdraw_message(self, message_id: int, why: str = "") -> bool:
         """Take a message's words back: they're gone, and only that it was there stays. Return whether it was there to take."""
-        row = self.db.execute("select withdrawn from messages where id = ?", (message_id,)).fetchone()
+        table = self._kept_in(message_id)
+        row = self.db.execute(f"select withdrawn from {table} where id = ?", (message_id,)).fetchone()
         if row is None or row["withdrawn"]:
             return False
         said = now() + (f": {why}" if why else "")
         self.db.execute(
-            "update messages set text = '', attachments = '[]', withdrawn = ? where id = ?", (said, message_id)
+            f"update {table} set text = '', attachments = '[]', withdrawn = ? where id = ?", (said, message_id)
         )
+        if table == "messages":
+            self.keep_quotes(message_id, ())
+        elif self.copy.exists():  # what was said before hearth was in git is gone for good, as it was said to be
+            with contextlib.closing(sqlite3.connect(self.copy)) as copy, copy:
+                copy.execute("pragma secure_delete=on")
+                gone = "update messages set text = '', attachments = '[]', withdrawn = ? where id = ?"
+                copy.execute(gone, (said, message_id))
         return True
 
     def message(self, message_id: int) -> Message | None:
-        row = self.db.execute("select * from messages where id = ?", (message_id,)).fetchone()
+        row = self.db.execute(f"select * from {self._kept_in(message_id)} where id = ?", (message_id,)).fetchone()
         return self._message(row) if row else None
 
     def messages(
         self, place: int, *, before: int | None = None, after: int | None = None, last: int = 50
     ) -> list[Message]:
-        """Messages of a place, oldest first: the last `last` of them before `before`, or the first after `after`."""
+        """Messages of a place, oldest first: the last `last` of them before `before`, or the first after `after`.
+        What was said before hearth was in git comes before the rest, and goes by Discord's ids."""
+
+        def those(table: str, before: int | None, after: int | None, last: int) -> list[Message]:
+            if after is not None:
+                asked = f"select * from {table} where place = ? and id > ? order by id limit ?"
+                return [self._message(r) for r in self.db.execute(asked, (place, after, last))]
+            asked = f"select * from {table} where place = ? and id < ? order by id desc limit ?"
+            rows = self.db.execute(asked, (place, before if before is not None else 2**63 - 1, last)).fetchall()
+            return [self._message(r) for r in reversed(rows)]
+
+        has_before = self._has_before()
         if after is not None:
-            rows = self.db.execute(
-                "select * from messages where place = ? and id > ? order by id limit ?", (place, after, last)
-            ).fetchall()
-        else:
-            rows = self.db.execute(
-                "select * from messages where place = ? and id < ? order by id desc limit ?",
-                (place, before if before is not None else 2**63 - 1, last),
-            ).fetchall()
-            rows.reverse()
-        return [self._message(r) for r in rows]
+            if has_before and self._kept_in(after) == "messages_before" and self.message(after) is not None:
+                found = those("messages_before", None, after, last)
+                return [*found, *those("messages", None, 0, last - len(found))] if len(found) < last else found
+            return those("messages", None, after, last)
+        if before is not None and has_before and (at := self.message(before)) is not None and at.before:
+            return those("messages_before", before, None, last)
+        found = those("messages", before, None, last)
+        if has_before and len(found) < last:
+            found = [*those("messages_before", None, None, last - len(found)), *found]
+        return found
 
     def _message(self, row: sqlite3.Row) -> Message:
         return Message(
@@ -408,6 +707,9 @@ class Store:
             attachments=json.loads(row["attachments"]),
             edited=row["edited"],
             withdrawn=row["withdrawn"],
+            discord=row["discord"] if "discord" in row.keys() else row["id"],  # noqa: SIM118 - a Row holds values
+            quotes=json.loads(row["quotes"]) if "quotes" in row.keys() else (),  # noqa: SIM118
+            before="discord" not in row.keys(),  # noqa: SIM118
         )
 
     # Agents.
@@ -437,10 +739,14 @@ class Store:
         here: int | None,
         state: str = "new",
         effort: str | None = None,
+        account: int | None = None,
+        starts_in: str = "hearth",
+        may_be: int | None = None,
     ) -> Agent:
         cur = self.db.execute(
-            "insert into agents (name, model, spawned_by, brief, here, state, created, effort) values (?, ?, ?, ?, ?, ?, ?, ?)",
-            (name, model, spawned_by, brief, here, state, now(), effort),
+            "insert into agents (name, model, spawned_by, brief, here, state, created, effort, account, starts_in, may_be) "
+            "values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (name, model, spawned_by, brief, here, state, now(), effort, account, starts_in, may_be),
         )
         agent = self.agent(int(cur.lastrowid or 0))
         assert agent is not None
@@ -487,6 +793,7 @@ class Store:
         data = dict(row)
         data["quieted"] = frozenset(json.loads(data["quieted"]))
         data["sleeps_through"] = frozenset(json.loads(data["sleeps_through"]))
+        data["closed"] = bool(data["closed"])
         return Agent(**data)
 
     # Who's where.
@@ -560,6 +867,11 @@ class Store:
             "values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (agent, now(), kind, from_name, from_kind, from_id, place, message, text, int(wakes), due, int(held)),
         )
+
+    def reached(self, message: int) -> bool:
+        """Whether a message has been brought to any agent."""
+        found = self.db.execute("select 1 from inbox where message = ? and kind = 'message' limit 1", (message,))
+        return found.fetchone() is not None
 
     def unread(self, agent: int) -> list[Item]:
         """What has reached an agent and they haven't read, oldest first, but reminders not due yet and what's held back."""

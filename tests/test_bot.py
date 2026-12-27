@@ -8,9 +8,9 @@ from unittest.mock import AsyncMock, Mock
 
 import discord
 import pytest
-from test_hub import BEN, hub, messages, posted, spawn  # noqa: F401 - `hub` is a fixture
+from test_hub import BEN, CLEO, hub, ids, messages, posted, said, spawn  # noqa: F401 - `hub` is a fixture
 
-from wick.bot import ASLEEP, AWAKE, Bot, board_of, laid_out
+from wick.bot import ASLEEP, AWAKE, Bot, MayQuote, board_of, laid_out, place_of
 from wick.hub import STATUS_LIMIT, Hub, status_of
 from wick.tools import Refused
 
@@ -22,7 +22,7 @@ def wake(hub: Hub, agent_id: int) -> None:  # noqa: F811
 
 @pytest.fixture
 def bot(hub: Hub) -> Bot:  # noqa: F811
-    made = Bot(hub.config, hub.store)
+    made = Bot(hub.config, hub.store, hub.hearth)
     made.hub = hub
     made.change_presence = AsyncMock()
     return made
@@ -352,3 +352,117 @@ async def test_mention_says_why_when_it_posts_nothing(bot: Bot) -> None:
     with pytest.raises(Refused):
         await bot.hub.mention(BEN, 10, "nobody", "hello?")
     assert len(posted(bot.hub)) == before
+
+
+# Who sees what on Discord, and hearth no more than that.
+
+
+def channel_of(*, everyone: bool = True, seen_by: tuple[int, ...] = (), kind: type = discord.TextChannel) -> Any:
+    """A channel the whole server sees, or only some of it."""
+    made = Mock(spec=kind, id=70, parent_id=20)
+    made.name = "somewhere"
+    made.guild = Mock(id=1, default_role="everyone")
+
+    def permissions(who: Any) -> discord.Permissions:
+        return discord.Permissions(view_channel=everyone or getattr(who, "id", None) in seen_by)
+
+    made.permissions_for = permissions
+    return made
+
+
+def not_found() -> discord.NotFound:
+    return discord.NotFound(Mock(status=404, reason="Not Found"), "Unknown")
+
+
+def test_a_channel_and_its_threads_are_closed_where_some_dont_see_them() -> None:
+    assert not place_of(channel_of()).private and place_of(channel_of(everyone=False)).private
+    thread = channel_of(kind=discord.Thread)
+    thread.type = discord.ChannelType.public_thread
+    for parent, private in ((channel_of(), False), (channel_of(everyone=False), True), (None, True)):
+        thread.parent = parent
+        assert place_of(thread).private == private
+
+
+async def test_who_still_sees_a_place_is_asked_of_discord_each_time(bot: Bot, monkeypatch: pytest.MonkeyPatch) -> None:
+    channel = channel_of(everyone=False, seen_by=(CLEO.id,))
+    there = {CLEO.id, BEN.id}
+
+    async def fetch_member(user: int) -> Any:
+        if user not in there:
+            raise not_found()
+        return Mock(id=user)
+
+    channel.guild.fetch_member = fetch_member
+    monkeypatch.setattr(bot, "get_guild", lambda _: channel.guild)
+    monkeypatch.setattr(bot, "channel", AsyncMock(return_value=channel))
+    assert await bot.still_sees(CLEO.id, 70) and not await bot.still_sees(BEN.id, 70)
+    there.discard(CLEO.id)
+    assert not await bot.still_sees(CLEO.id, 70) and not await bot.still_sees(CLEO.id, None)
+    assert await bot.still_sees(BEN.id, None)
+    # In a private thread, seeing its channel isn't being in it.
+    thread = channel_of(kind=discord.Thread)
+    thread.type, thread.guild = discord.ChannelType.private_thread, channel.guild
+    thread.fetch_member = AsyncMock(side_effect=not_found())
+    monkeypatch.setattr(bot, "channel", AsyncMock(return_value=thread))
+    assert not await bot.still_sees(BEN.id, 71)
+    thread.fetch_member = AsyncMock()
+    assert await bot.still_sees(BEN.id, 71)
+    monkeypatch.setattr(bot, "channel", AsyncMock(side_effect=not_found()))
+    assert not await bot.still_sees(BEN.id, 72)
+
+
+async def test_only_whoever_is_in_the_server_reaches_an_agent_by_dm(bot: Bot, monkeypatch: pytest.MonkeyPatch) -> None:
+    ada = await spawn(bot.hub, name="ada")
+
+    def written(text: str) -> Any:
+        user = Mock(id=CLEO.id, display_name="Cleo", display_avatar=Mock(url="https://cdn.example/c.png"))
+        user.name = CLEO.handle
+        return Mock(id=next(ids), author=user, clean_content=text, reference=None, attachments=[], reply=AsyncMock())
+
+    monkeypatch.setattr(bot, "still_sees", AsyncMock(return_value=False))
+    await bot.dm_in(written("@ada let me in"))
+    assert messages(bot.hub, ada) == []
+    monkeypatch.setattr(bot, "still_sees", AsyncMock(return_value=True))
+    unsure = written("hello?")
+    await bot.dm_in(unsure)
+    assert "Who's it for?" in unsure.reply.await_args.args[0]
+    once = written("@ada it's Cleo")
+    await bot.dm_in(once)
+    await bot.dm_in(once)  # Discord says it again as the bot catches up
+    assert messages(bot.hub, ada) == ["@ada it's Cleo"]
+
+
+async def test_only_whoever_said_something_answers_whether_it_may_be_quoted(bot: Bot) -> None:
+    ada = await spawn(bot.hub, name="ada")
+    await bot.hub.enter(22, ada)
+    message = await bot.hub.heard(said(22, "I half expected it"))
+    circle = await bot.hub.circle_of(10)
+    account = await bot.hub.account_of(bot.hub.named("ada")[0])
+    await bot.hub.hearth.ask_to_quote(message, circle, account)
+    may = lambda: bot.hub.hearth.would_say(circle, f'<quote message="{message}"/>', account)  # noqa: E731
+    for who, allowed in ((CLEO, False), (BEN, True)):
+        interaction, _ = used()
+        interaction.client = bot
+        interaction.user.id = who.id
+        interaction.response.edit_message = AsyncMock()
+        await MayQuote(True, message, circle).callback(interaction)
+        assert interaction.response.edit_message.await_count == int(allowed)
+        if allowed:
+            assert (await may())[0]["words"] == "I half expected it"
+        else:
+            with pytest.raises(Refused, match="only if they agree"):
+                await may()
+
+
+async def test_invite_gives_whoever_asks_a_way_in_that_nobody_else_sees(bot: Bot) -> None:
+    command: Any = bot.tree.get_command("invite")
+    for agent in ("cairn", None):
+        interaction, _ = used()
+        await command.callback(interaction, agent)
+        assert interaction.response.defer.await_args.kwargs["ephemeral"]
+        sent = interaction.followup.send.await_args
+        assert sent.kwargs["ephemeral"] and "/in/" in sent.args[0] and "on the machine hearth runs on" in sent.args[0]
+    assert [p.id for p in bot.store.with_a_way_in()] == [BEN.id]
+    interaction, answered = used(server=2)
+    await command.callback(interaction, "cairn")
+    assert "isn't for this server" in answered.await_args.args[0]

@@ -61,6 +61,7 @@ from claude_agent_sdk import (
 )
 
 from wick import room
+from wick.door import Door
 from wick.guide import guide, render, replies_to
 from wick.offering import Running
 from wick.store import Item, Offer
@@ -126,6 +127,8 @@ class Runner:
         self.answered = asyncio.Event()
         self.in_turn = False
         """Whether their Claude Code is in a turn: one hearth started, or one of its own."""
+        self.door = Door(hub.hearth.socket, room.pipes(hub.config, agent_id), lambda: hub.login_of(agent_id))
+        """Where their room reaches hearth, with their login, while it's awake."""
         self.background: set[str] = set()
         """What they started in the background that's still running: their room stays awake for it."""
         self.restart_servers = False
@@ -280,6 +283,8 @@ class Runner:
                 "preset": "claude_code",
                 "append": guide(
                     host=self.hub.host(),
+                    everyone=self.hub.everyones(),
+                    commons=agent.starts_in == "commons",
                     warn_at=config.warn_at,
                     last_warning_at=config.last_warning_at,
                     web=self.hub.web_url("<your name>"),
@@ -303,7 +308,13 @@ class Runner:
             agent = self.store.agent(self.id)
             assert agent is not None
             config = self.hub.config
-            room.prepare(config, self.id, agent.name, self.store.lent_to(self.id), harness=self.harness)
+            await self.door.open()
+            await asyncio.to_thread(
+                room.prepare,
+                *(config, self.id, agent.name, self.store.lent_to(self.id)),
+                harness=self.harness,
+                starts_in=agent.starts_in,
+            )
             self.mcp_seen = room.mcp_stamp(config, self.id)
             own, problem = room.own_mcp(config, self.id)
             servers, unstarted = await self.start_offered(own)
@@ -457,12 +468,14 @@ class Runner:
             return
         self.serving = False
         await asyncio.to_thread(room.stop, self.id)
+        await self.door.close()
 
     async def stop_if_not_serving(self) -> None:
         """Let their room sleep once nothing in it serves any more, while they're idle."""
         if self.serving and self.client is None and not await asyncio.to_thread(room.serving, self.id):
             self.serving = False
             await asyncio.to_thread(room.stop, self.id)
+            await self.door.close()
 
     def woken_from(self, items: list[Item]) -> None:
         """Move where their last words go to where the latest of what woke them was said."""
@@ -484,6 +497,9 @@ class Runner:
 
     async def show_typing(self, place: int) -> None:
         """Have Discord show typing in `place` while their last words go there, for `TYPING_FOR` at most. A turn never fails over it."""
+        where = self.store.place(place)
+        if where is None or not where.on_discord:
+            return
         until = time.monotonic() + TYPING_FOR
         while time.monotonic() < until:
             agent = self.store.agent(self.id)

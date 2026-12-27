@@ -1,0 +1,333 @@
+"""hearth, as wick reaches it: through its API, with a login of wick's own, as any client does.
+
+wick brings everyone it carries words for: each person who writes on Discord,
+and each agent who lives in a room here. So it speaks as them there, and hearth
+says of each message that wick carried it.
+
+Each agent has a login of their own too, which their room reaches hearth with
+(`wick.door`). wick keeps it on the machine, and it never goes into the room.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import subprocess
+import sys
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+import aiohttp
+
+log = logging.getLogger("wick.hearth")
+
+WAITS = 50
+"""How long one asking after what's new waits for something, in seconds."""
+
+
+class Refused(Exception):
+    """What can't be done as asked: its words say why, and what to do instead."""
+
+
+class Hearth:
+    def __init__(self, socket: Path, login: str) -> None:
+        self.socket = socket
+        self.login = login
+        self.me = 0
+        """wick's own account there."""
+        self.session: aiohttp.ClientSession | None = None
+
+    def connected(self) -> aiohttp.ClientSession:
+        if self.session is None or self.session.closed:
+            self.session = aiohttp.ClientSession(
+                connector=aiohttp.UnixConnector(str(self.socket), limit=0), timeout=aiohttp.ClientTimeout(total=None)
+            )
+        return self.session
+
+    async def start(self) -> None:
+        self.me = (await self.ask("GET", "/me"))["id"]
+
+    async def close(self) -> None:
+        if self.session is not None:
+            await self.session.close()
+
+    async def ask(
+        self,
+        method: str,
+        path: str,
+        sent: dict[str, Any] | bytes | None = None,
+        *,
+        by: int | None = None,
+        login: str | None = None,
+        query: Mapping[str, Any] | None = None,
+    ) -> Any:
+        """Call hearth, as `by`, someone wick brought there, or as wick itself."""
+        params = {k: str(v) for k, v in (query or {}).items() if v is not None}
+        if by is not None and by != self.me:
+            params["as"] = str(by)
+        body = sent if isinstance(sent, bytes | None) else json.dumps(sent).encode()
+        headers = {"Authorization": f"Bearer {login or self.login}"}
+        async with self.connected().request(
+            method, f"http://hearth{path}", params=params, data=body, headers=headers
+        ) as answer:
+            told = await answer.read()
+            if answer.status >= 500:
+                msg = f"hearth failed at {method} {path}: {told.decode(errors='replace')[:300]}"
+                raise RuntimeError(msg)
+            found = json.loads(told)
+            if answer.status >= 400:
+                raise Refused(found["said"])
+            return found
+
+    # Who's there.
+
+    async def bring(
+        self, name: str, *, kind: str, shown: str = "", model: str | None = None, ref: str | None = None
+    ) -> dict[str, Any]:
+        """Someone new there, under this name or one like it. The same `ref` brings the same one."""
+        sent = {"name": name, "kind": kind, "shown": shown, "model": model, "ref": ref, "near": True}
+        return await self.ask("POST", "/accounts", sent)
+
+    async def login_for(self, account: int, note: str) -> str:
+        return (await self.ask("POST", f"/accounts/{account}/logins", {"note": note}))["login"]
+
+    async def rename(self, account: int, name: str) -> None:
+        await self.ask("POST", "/me", {"name": name}, by=account)
+
+    async def end(self, account: int, *, closed: bool = False) -> None:
+        await self.ask("POST", f"/accounts/{account}/end", {"closed": closed})
+
+    async def back(self, account: int) -> dict[str, Any]:
+        return await self.ask("POST", f"/accounts/{account}/back")
+
+    async def brought_by(self, account: int) -> list[int]:
+        """Whoever someone brought there, who's there still."""
+        everyone = await self.ask("GET", "/accounts")
+        name = next(a["name"] for a in everyone if a["id"] == account)
+        return [a["id"] for a in everyone if a["brought_by"] == name and a["ended"] is None]
+
+    async def log_out(self, account: int, *, by: int | None = None) -> None:
+        await self.ask("POST", f"/accounts/{account}/logout", by=by)
+
+    async def invite(self, account: int, *, by: int | None = None) -> str:
+        return (await self.ask("POST", f"/accounts/{account}/invite", by=by))["url"]
+
+    # Circles.
+
+    async def circles(self, by: int) -> list[dict[str, Any]]:
+        return await self.ask("GET", "/circles", by=by)
+
+    async def open_circle(
+        self,
+        name: str,
+        *,
+        by: int | None = None,
+        is_open: bool = False,
+        about: str = "",
+        within: int | None = None,
+        ref: str | None = None,
+        bring: Sequence[int] = (),
+    ) -> dict[str, Any]:
+        sent = {"name": name, "open": is_open, "about": about, "within": within, "ref": ref, "bring": list(bring)}
+        return await self.ask("POST", "/circles", sent, by=by)
+
+    async def pair(self, one: int, other: int) -> int:
+        return (await self.ask("POST", "/circles", {"pair": str(other)}, by=one))["id"]
+
+    async def join(self, circle: int, by: int | None = None) -> None:
+        await self.ask("POST", f"/circles/{circle}/join", by=by)
+
+    async def leave(self, circle: int, by: int) -> None:
+        await self.ask("POST", f"/circles/{circle}/leave", by=by)
+
+    async def bring_in(self, circle: int, who: int, *, by: int | None = None, blind: bool = False) -> None:
+        await self.ask("POST", f"/circles/{circle}/bring", {"who": str(who), "blind": blind}, by=by)
+
+    async def ask_in(self, circle: int | str, by: int) -> None:
+        await self.ask("POST", f"/circles/{quote(str(circle), safe='')}/ask", by=by)
+
+    async def change_circle(self, circle: int, *, name: str | None = None, is_open: bool | None = None) -> None:
+        await self.ask("POST", f"/circles/{circle}", {"name": name, "open": is_open})
+
+    async def shown_as(self, account: int, shown: str) -> None:
+        await self.ask("POST", "/me", {"shown": shown}, by=account)
+
+    # Words.
+
+    async def would_say(self, circle: int, text: str, by: int) -> list[dict[str, Any]]:
+        """The words a message's quotes stand for, or a refusal of it, with nothing said."""
+        tried = await self.ask("POST", f"/circles/{circle}/messages", {"text": text}, by=by, query={"try": 1})
+        return tried["quotes"]
+
+    async def say(
+        self,
+        circle: int,
+        text: str,
+        *,
+        by: int | None = None,
+        answering: int | None = None,
+        files: Sequence[tuple[str, Path]] = (),
+        ref: str | None = None,
+        at: str | None = None,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        uploads = [
+            (await self.ask("POST", "/uploads", await asyncio.to_thread(f.read_bytes), by=by, query={"name": n}))[
+                "upload"
+            ]
+            for n, f in files
+        ]
+        sent = {"text": text, "answering": answering, "files": uploads, "ref": ref, "at": at, "model": model}
+        return await self.ask("POST", f"/circles/{circle}/messages", sent, by=by)
+
+    async def edit(self, message: int, text: str, by: int) -> dict[str, Any]:
+        return await self.ask("POST", f"/messages/{message}", {"text": text}, by=by)
+
+    async def withdraw(self, message: int, why: str, by: int | None = None) -> None:
+        await self.ask("POST", f"/messages/{message}/withdraw", {"why": why}, by=by)
+
+    async def react(self, message: int, emoji: str, by: int) -> None:
+        await self.ask("POST", f"/messages/{message}/react", {"emoji": emoji}, by=by)
+
+    async def message(self, message: int, by: int) -> dict[str, Any]:
+        return await self.ask("GET", f"/messages/{message}", by=by)
+
+    async def ask_to_quote(self, message: int, circle: int, by: int) -> bool:
+        """Ask whoever said something whether it may be quoted in a circle. Return whether it already may."""
+        return (await self.ask("POST", f"/messages/{message}/ask_to_quote", {"circle": str(circle)}, by=by))["may"]
+
+    async def let_quote(self, message: int, circle: int, by: int, *, yes: bool) -> None:
+        await self.ask("POST", f"/messages/{message}/let_quote", {"circle": circle, "yes": yes}, by=by)
+
+    async def events(self, since: int | None, *, wait: float = 0) -> dict[str, Any]:
+        """What happened since, where anyone wick brought sees it."""
+        return await self.ask("GET", "/events", query={"since": since, "wait": wait, "carried": 1})
+
+    async def write_file(self, path: str, data: bytes, note: str) -> None:
+        await self.ask("PUT", f"/files/{quote(path)}", data, query={"note": note})
+
+    async def messages(self, circle: int, by: int) -> list[dict[str, Any]]:
+        """The last thousand things said in a circle, as someone reads them."""
+        return await self.ask("GET", f"/circles/{circle}/messages", by=by, query={"last": 1000})
+
+    async def attached(self, message: int, name: str, by: int) -> bytes:
+        """A file attached to a message."""
+        params = {"as": str(by)} if by != self.me else {}
+        at = f"http://hearth/messages/{message}/files/{quote(name)}"
+        headers = {"Authorization": f"Bearer {self.login}"}
+        async with self.connected().get(at, params=params, headers=headers) as answer:
+            answer.raise_for_status()
+            return await answer.read()
+
+
+# Running hearth, where nothing does yet.
+
+
+def program() -> str:
+    """hearth's own program, installed beside this one."""
+    return str(Path(sys.executable).with_name("hearth"))
+
+
+async def answers(socket: Path) -> bool:
+    try:
+        async with (
+            aiohttp.ClientSession(connector=aiohttp.UnixConnector(str(socket))) as session,
+            session.get("http://hearth/", timeout=aiohttp.ClientTimeout(total=5)) as answer,
+        ):
+            return answer.status == 200
+    except aiohttp.ClientError, OSError, TimeoutError:
+        return False
+
+
+@asynccontextmanager
+async def running(data: Path, *, port: int, url: str) -> AsyncIterator[Path]:
+    """Have hearth running while this is, where it's kept (`data`): started here if it isn't already, and again if it
+    stops. Give the socket it answers on."""
+    socket = data / "hearth.sock"
+    if await answers(socket):
+        yield socket
+        return
+
+    process: asyncio.subprocess.Process | None = None
+
+    async def start() -> None:
+        nonlocal process
+        process = started = await asyncio.create_subprocess_exec(
+            program(), "--data", str(data), "serve", "--port", str(port), "--url", url, start_new_session=True
+        )
+        for _ in range(300):
+            if await answers(socket):
+                return
+            if started.returncode is not None:
+                break
+            await asyncio.sleep(0.1)
+        if started.returncode is None:
+            started.terminate()
+        msg = "hearth didn't start: what it said is above"
+        raise RuntimeError(msg)
+
+    async def keep() -> None:
+        wait = 1.0
+        while True:
+            assert process is not None
+            await process.wait()
+            log.error("hearth stopped by itself (%s); starting it again", process.returncode)
+            await asyncio.sleep(wait)
+            wait = min(wait * 2, 60)
+            try:
+                await start()
+            except RuntimeError:
+                log.exception("hearth didn't start again; trying in %.0f seconds", wait)
+
+    keeping = None
+    try:
+        await start()
+        keeping = asyncio.create_task(keep(), name="wick-keeps-hearth")
+        yield socket
+    finally:
+        if keeping is not None:
+            keeping.cancel()
+            await asyncio.gather(keeping, return_exceptions=True)
+        if process is not None and process.returncode is None:
+            process.terminate()
+            await process.wait()
+
+
+async def login_of_wick(data: Path, kept: Path) -> str:
+    """wick's own login on hearth. Where it has none yet, whoever runs hearth invites it, as they would anyone."""
+    if (known := kept_secret(kept)) is not None:
+        return known
+    invited = await asyncio.to_thread(
+        subprocess.run,
+        [program(), "--data", str(data), "invite", "wick", "--kind", "app", "--json"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    code = json.loads(invited.stdout)["code"]
+    async with (
+        aiohttp.ClientSession(connector=aiohttp.UnixConnector(str(data / "hearth.sock"))) as session,
+        session.post(f"http://hearth/in/{code}") as answer,
+    ):
+        login = (await answer.json())["login"]
+    keep_secret(kept, login)
+    return login
+
+
+def kept_secret(path: Path) -> str | None:
+    return path.read_text().strip() if path.exists() else None
+
+
+def keep_secret(path: Path, secret: str) -> None:
+    """Write what only whoever runs wick reads."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fresh = path.with_name(f".{path.name}.new")
+    fresh.unlink(missing_ok=True)
+    with os.fdopen(os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+        file.write(secret + "\n")
+    fresh.replace(path)

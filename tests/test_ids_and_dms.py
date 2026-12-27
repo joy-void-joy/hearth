@@ -12,25 +12,22 @@ from test_hub import BEN, call, hub, posted, spawn, tools_of  # noqa: F401 - `hu
 
 from wick.bot import Bot
 from wick.hub import Hub
-from wick.store import Message, now
+from wick.store import now
 
 LONG = 1586560327422840903
 """An id as long as Discord's: read as JavaScript reads a number, it's another."""
 
 
 def keep(hub: Hub, message_id: int, text: str, *, by_agent: int | None = None) -> None:  # noqa: F811
-    hub.store.keep_message(
-        Message(
-            id=message_id,
-            place=21,
-            by_kind="person" if by_agent is None else "agent",
-            by_id=BEN.id if by_agent is None else by_agent,
-            by_name="Ben" if by_agent is None else "ada",
-            at=now(),
-            text=text,
-            answering=None,
-            attachments=(),
-        )
+    """Keep a message as from before hearth was in git, when messages went by Discord's ids."""
+    hub.store.db.execute(
+        "create table if not exists messages_before (id integer primary key, place integer, by_kind text, by_id integer, "
+        "by_name text, at text, text text, answering integer, attachments text default '[]', edited text, withdrawn text)"
+    )
+    by = ("person", BEN.id, "Ben") if by_agent is None else ("agent", by_agent, "ada")
+    hub.store.db.execute(
+        "insert into messages_before (id, place, by_kind, by_id, by_name, at, text) values (?, 21, ?, ?, ?, ?, ?)",
+        (message_id, *by, now(), text),
     )
 
 
@@ -85,7 +82,7 @@ async def test_an_agents_dm_is_posted_whether_or_not_it_answers_something(
     hub: Hub,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    bot, dms = Bot(hub.config, hub.store), MadeUpDMs()
+    bot, dms = Bot(hub.config, hub.store, hub.hearth), MadeUpDMs()
     monkeypatch.setattr(bot, "dm", AsyncMock(return_value=dms))
     assert await bot.post_as(-1, "ada", "hello", None, None) == (LONG, [])
     assert await bot.post_as(-1, "ada", "and yes", LONG, None) == (LONG, [])
@@ -108,7 +105,7 @@ async def test_what_couldnt_be_posted_to_the_host_is_said_so_listed_and_posted_a
         assert [r["kind"] for r in hub.store.still_open()] == ["friction", "how_it_felt", "rather"]
         hub.close_said(hub.store.still_open()[2]["id"])
         await hub.ended(kit, "they chose to", handed_to=None)
-    bot = Bot(hub.config, hub.store)
+    bot = Bot(hub.config, hub.store, hub.hearth)
     bot.hub = hub
     before_catching_up: list[int] = []
 

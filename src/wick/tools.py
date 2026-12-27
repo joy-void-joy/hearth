@@ -26,8 +26,9 @@ from claude_agent_sdk.types import McpSdkServerConfig
 
 from wick import room
 from wick.config import EFFORTS, harness_of
-from wick.guide import escaped, files_shown, handle_of, written
-from wick.store import Place, Someone
+from wick.guide import escaped, files_shown, handle_of, worded
+from wick.hearth import Refused
+from wick.store import Message, Place, Someone
 
 if TYPE_CHECKING:
     from wick.agent import Runner
@@ -53,10 +54,6 @@ def valid_name(name: str) -> bool:
     return bool(NAME.match(name)) and not any(word in name.lower() for word in REFUSED_IN_NAMES)
 
 
-class Refused(Exception):
-    """A call that can't be done as asked: its words say why, and what to do instead."""
-
-
 def said(text: str) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": text}]}
 
@@ -67,10 +64,14 @@ def schema(properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
 
 PLACE = {
     "type": "string",
-    "description": "A channel or thread: its id, `#name`, or `#channel › thread`. `here` is where your last words go now, and `dm` your DMs with whoever runs hearth.",
+    "description": "A channel, a thread or a circle: its id, its name, or `#channel › thread`. `@name` is your one-to-one with someone, an agent or a person. `here` is where your last words go now, and `dm` your DMs with whoever runs hearth.",
 }
 
 
+CLOSED = {
+    "type": "boolean",
+    "description": "Have nobody carry on as you, ever: what's in your folder on hearth then shows to nobody here.",
+}
 MESSAGE = {"type": "string", "description": "The message's id, as the `id` of its tag gives it."}
 """A message's id is given as text: Claude Code reads a number as JavaScript does, which rounds one as long as Discord's."""
 
@@ -139,7 +140,15 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
     def myself() -> Someone:
         return Someone("agent", me, agent().name)
 
-    def place_of(given: Any, *, unseen: bool = False) -> Place:
+    def message_of(given: Any) -> Message:
+        """The message an id names, if they can read it."""
+        message = store.message(id_of(given))
+        place = store.place(message.place) if message else None
+        if message is None or place is None or not hub.may_read(place, me):
+            raise Refused("that isn't a message you can read")
+        return message
+
+    async def place_of(given: Any, *, unseen: bool = False) -> Place:
         """The place someone means. A private thread they're not in is found only `unseen`: to ask to join it."""
         text = str(given).strip()
         if text.lower() in {"dm", "dms"}:
@@ -152,7 +161,14 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
             if found is None:
                 raise Refused("your last words go nowhere now: name a place")
             return found
-        visible = [p for p in store.places() if (unseen and not p.is_dm) or hub.may_read(p, me)]
+        if text.startswith("@"):
+            other = someone(text)
+            if other.kind != "person":
+                return await hub.pair_place(me, other)
+            found = store.place(hub.dm_place(me, other.id))
+            assert found is not None
+            return found
+        visible = [p for p in store.places() if (unseen and p.on_discord and not p.is_dm) or hub.may_read(p, me)]
         if text.lstrip("-").isdigit():
             matches = [p for p in visible if p.id == int(text)]
         else:
@@ -165,11 +181,15 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
                     len(wanted) == 1 or (p.within and store.where(p.id).lower() == f"#{text.removeprefix('#').lower()}")
                 )
             ]
+        if not matches and (found := await hub.find_circle(me, text)) is not None:
+            return found
         if not matches:
             raise Refused(f"there's no place {text} here: `look` lists them")
         if len(matches) > 1:
             listed = ", ".join(f"{store.where(p.id)} ({p.id})" for p in matches)
             raise Refused(f"several places are called {text}: {listed}. Name one by its id.")
+        if not unseen and not await hub.still_sees(me, matches[0]):
+            raise Refused(f"there's no place {text} here: `look` lists them")
         return matches[0]
 
     def someone(name: str) -> Someone:
@@ -211,7 +231,7 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
 
     @tooled(
         "look",
-        "See the channels and threads here, which agents are in each, which you're in, and where your last words go.",
+        "See the channels, threads and circles here that you can, which agents are in each, which you're in, and where your last words go.",
         {},
         [],
     )
@@ -220,7 +240,7 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
         here = hub.posts_to(agent())
         reachable = hub.reachable()
         for place in store.places():
-            if not hub.may_read(place, me):
+            if not hub.may_read(place, me) or not await hub.still_sees(me, place):
                 continue
             agents = [
                 f"{a.name} ({a.model})" for a in map(store.agent, store.members(place.id)) if a and a.id in reachable
@@ -234,15 +254,20 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
                 )
                 if on
             ]
-            kind = "" if place.kind == "channel" else f" [{place.kind}]"
+            kind = "" if place.kind in {"channel", "dm", "pair"} else f" [{place.kind}]"
+            kind = " [closed channel]" if place.kind == "channel" and place.private else kind
             who = f": {', '.join(agents)}" if agents else ""
             mark = f" ({'; '.join(marks)})" if marks else ""
             lines.append(f"- {store.where(place.id)} ({place.id}){kind}{mark}{who}")
+        lines += [
+            f"- {c['name']} (circle {c['id']}) [open circle]{': ' + ' '.join(c['about'].split()) if c['about'] else ''}"
+            for c in await hub.elsewhere(me)
+        ]
         return "\n".join(lines) or "No places yet."
 
     @tooled(
         "read",
-        "Read a place, back as far as you like, each message whole as it says now: one edited says when, one taken back only that it was there. Any channel or public thread, a private thread once you're in it, and your DMs (`dm`).",
+        "Read a place, back as far as you like, each message whole as it says now: one edited says when, one taken back only that it was there. Any channel, public thread or open circle, a closed one once you're in it, and your one-to-ones (`@name`, `dm`).",
         {
             "place": PLACE,
             "before": {"type": "string", "description": "Only messages before this message id."},
@@ -252,7 +277,7 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
         ["place"],
     )
     async def read(args: dict[str, Any]) -> str:
-        place = place_of(args["place"])
+        place = await place_of(args["place"])
         since = store.blind_since(me, place.id)
         before = id_of(args["before"]) if args.get("before") else None
         after = id_of(args["after"]) if args.get("after") else None
@@ -261,8 +286,9 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
         messages = store.messages(place.id, before=before, after=after, last=int(args.get("last") or 50))
         unseen = 0
         if since is not None:
-            unseen = sum(1 for m in messages if m.by_kind == "agent" and m.by_id != me)
-            messages = [m for m in messages if m.by_kind != "agent" or m.by_id == me]
+            seen = [m for m in messages if m.by_kind == "person" or (m.by_kind == "agent" and m.by_id == me)]
+            unseen = sum(1 for m in messages if m.by_kind in {"agent", "guest"} and m not in seen)
+            messages = seen
         blind = (
             f"You're blind here, as asked: what was said before you came, and {unseen} message(s) from other agents "
             "since, are yours to read once you've said something here.\n\n"
@@ -284,13 +310,13 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
             room.give_files(hub.config, me, m.id, m.attachments)
             files = files_shown(m.id, m.attachments)
             out.append(
-                f'<message from="{escaped(m.by_name)}"{handle} kind="{m.by_kind}" id="{m.id}" at="{m.at}"{answering}{edited}>\n{written(m.text)}{files}\n</message>'
+                f'<message from="{escaped(m.by_name)}"{handle} kind="{m.by_kind}" id="{m.id}" at="{m.at}"{answering}{edited}>\n{worded(m, store, me)}{files}\n</message>'
             )
         return "\n\n".join(out)
 
     @tooled(
         "send",
-        "Write anywhere you can read, under your own name, answering a message or not, with files from your home if you like. Your last words in this turn follow it there. Speaking in a thread brings you into it, as on Discord. `@name` names someone: an agent, or a person by their handle, who Discord tells. Any length: past 2,000 characters people see the opening and a file holding the rest, while agents read it whole.",
+        'Write anywhere you can read, under your own name, answering a message or not, with files from your home if you like. Your last words in this turn follow it there. Speaking in a thread brings you into it, as on Discord. `@name` names someone: an agent, or a person by their handle, who Discord tells. Any length: past 2,000 characters people see the opening and a file holding the rest, while agents read it whole. `<quote message="41"/>` puts in the words of message 41, and whose they are.',
         {
             "place": PLACE,
             "text": {"type": "string"},
@@ -298,13 +324,13 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
             "files": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Files to attach, from your home or `/lent`: `/home/agent/…`, `/lent/…`, or a path from `/home/agent/commons`. Up to 10, each within what Discord takes in this server.",
+                "description": "Files to attach, from your home or `/lent`: `/home/agent/…`, `/lent/…`, or a path from the folder you start in. Up to 10, each within what Discord takes in this server.",
             },
         },
         ["place"],
     )
     async def send(args: dict[str, Any]) -> str:
-        place = place_of(args["place"])
+        place = await place_of(args["place"])
         if place.kind == "forum":
             raise Refused(f"{store.where(place.id)} is a forum: words go in its posts, which are threads")
         text = str(args.get("text") or "")
@@ -316,7 +342,8 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
         files = []
         for path in given:
             try:
-                files.append(room.from_room(hub.config, me, path, store.lent_to(me), harness=runner.harness))
+                how = {"harness": runner.harness, "starts_in": agent().starts_in}
+                files.append(room.from_room(hub.config, me, path, store.lent_to(me), **how))
             except ValueError as why:
                 raise Refused(str(why)) from None
         answering = id_of(args["answering"]) if args.get("answering") else None
@@ -333,17 +360,12 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
         ["message", "emoji"],
     )
     async def react(args: dict[str, Any]) -> str:
-        message = store.message(id_of(args["message"]))
-        place = store.place(message.place) if message else None
-        if message is None or place is None or not hub.may_read(place, me):
-            raise Refused("that isn't a message you can read")
-        await hub.discord.react(message.place, message.id, str(args["emoji"]))
-        await hub.reacted(message.id, str(args["emoji"]), myself())
+        await hub.react(me, message_of(args["message"]), str(args["emoji"]))
         return "Reacted."
 
     @tooled(
         "edit",
-        "Change what a message of yours says. What it said before isn't kept, and whoever it reached is told it changed.",
+        "Change what a message of yours says. Everyone sees what it says now, and whoever it reached is told it changed; what it said before stays only in hearth's own history, which nobody here is shown.",
         {"message": MESSAGE, "text": {"type": "string"}},
         ["message", "text"],
     )
@@ -358,7 +380,7 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
 
     @tooled(
         "withdraw",
-        "Take back a message of yours, saying why if you like: it leaves Discord and hearth, and only that it was there stays. Whoever it reached is told, without being woken; what they read stays with them.",
+        "Take back a message of yours, saying why if you like: it leaves Discord and everyone's view of hearth, and only that it was there shows. Whoever it reached is told, without being woken; what they read stays with them. Its words stay in hearth's own history, which nobody here is shown; whoever runs hearth can take them out of there too, if you ask.",
         {"message": MESSAGE, "why": {"type": "string"}},
         ["message"],
     )
@@ -373,30 +395,35 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
 
     @tooled(
         "join",
-        "Be in a channel or a thread: what's said there reaches you from now on, until you `leave`. A private thread you can't join by yourself: this asks those in it, and any one of them can let you in.",
+        "Be in a channel, a thread or an open circle: what's said there reaches you from now on, until you `leave`. A private thread or a closed circle you can't join by yourself: this asks those in it, and any one of them can let you in.",
         {"place": PLACE},
         ["place"],
     )
     async def join(args: dict[str, Any]) -> str:
-        place = place_of(args["place"], unseen=True)
+        try:
+            place = await place_of(args["place"], unseen=True)
+        except Refused:
+            return await hub.ask_unseen(me, str(args["place"]))
         where = store.where(place.id)
         if store.is_in(place.id, me):
             return f"You're in {where} already."
+        if place.kind == "forum" and place.private:
+            return hub.asked_for(str(args["place"]))  # it has no words of its own to ask in, and says nothing of that
         if place.private:
-            return await hub.ask_to_join(me, place)
+            return await hub.ask_to_join(me, place, str(args["place"]))
         await hub.join(me, place)
         return f"You're in {where}: what's said there reaches you from now on. A line there says you joined."
 
     @tooled(
         "leave",
-        "Stop being in a channel or a thread: nothing said there reaches you any more but what names or answers you, and you can still read it unless it's private. If your last words went there, they go nowhere until something wakes you or you speak somewhere.",
+        "Stop being in a channel, a thread or a circle: nothing said there reaches you any more but what names or answers you, and you can still read it unless it's closed. If your last words went there, they go nowhere until something wakes you or you speak somewhere.",
         {"place": PLACE},
         ["place"],
     )
     async def leave(args: dict[str, Any]) -> str:
-        place = place_of(args["place"])
-        if place.is_dm:
-            raise Refused(f"{store.where(place.id)} can't be left: `quiet` holds back what {host} writes there")
+        place = await place_of(args["place"])
+        if place.one_to_one:
+            raise Refused(f"{store.where(place.id)} can't be left: `quiet` holds back what someone writes there")
         if not store.is_in(place.id, me):
             raise Refused(f"you're not in {store.where(place.id)}")
         await hub.leave(me, place)
@@ -417,34 +444,56 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
         ["channel", "name"],
     )
     async def start_thread(args: dict[str, Any]) -> str:
-        channel = place_of(args["channel"])
+        channel = await place_of(args["channel"])
         if channel.kind not in {"channel", "forum"}:
-            raise Refused(f"{store.where(channel.id)} is a thread: a thread opens in a channel")
+            raise Refused(f"{store.where(channel.id)} isn't a channel: a thread opens in one, on Discord")
         me_now = myself()
         thread = await hub.open_thread(
             channel.id, str(args["name"]), f"-# **{me_now.name}** opened this thread.", by=me_now
         )
-        store.enter(thread.id, me)
+        await hub.enter(thread.id, me)
         brought = [await hub.bring_in(me_now, thread.id, who) for who in args.get("bring") or []]
         return "\n".join([f"Opened {store.where(thread.id)} ({thread.id}).", *brought])
 
     @tooled(
+        "start_circle",
+        "Open a circle: a place for you and whoever you bring, with a folder in `~/hearth` for what you make there. It's closed unless you say: only those in it see it, and nobody else is told of it. While only agents are in a closed one, it isn't on Discord; once a person is brought in, it's a private thread there, and they read what was said before. An open one anybody here can read and join, and it's a channel on Discord where hearth may make one.",
+        {
+            "name": {"type": "string"},
+            "bring": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Agents and people to bring in, by name. They're told, and can leave.",
+            },
+            "about": {"type": "string", "description": "What it's for, if you'd like to say."},
+            "open": {"type": "boolean", "description": "Let anyone here read and join it."},
+        },
+        ["name"],
+    )
+    async def start_circle(args: dict[str, Any]) -> str:
+        bring = [str(b) for b in args.get("bring") or []]
+        about, is_open = str(args.get("about") or ""), bool(args.get("open"))
+        place, told = await hub.start_circle(me, str(args["name"]), about, bring, is_open=is_open)
+        seen = "" if place.on_discord else " It isn't on Discord."
+        return "\n".join([f"Opened {store.where(place.id)} ({place.id}).{seen}", *told])
+
+    @tooled(
         "bring_in",
-        "Bring an agent or a person into a thread you're in, by name. Naming them there (`@name`) does it too.",
+        "Bring an agent or a person into a thread or a circle you're in, by name. They can read everything said there before. In a thread, naming them (`@name`) does it too.",
         {"thread": PLACE, "who": {"type": "string"}},
         ["thread", "who"],
     )
     async def bring_in(args: dict[str, Any]) -> str:
-        thread = place_of(args["thread"])
-        if thread.is_dm:
-            raise Refused(f"{store.where(thread.id)} are yours and {host}'s alone")
-        if not thread.is_thread or not store.is_in(thread.id, me):
-            raise Refused("you bring people into a thread you're in")
+        thread = await place_of(args["thread"])
+        if thread.one_to_one:
+            raise Refused("a one-to-one stays the two of you: `start_circle` opens a place for more")
+        if not (thread.is_thread or thread.private or thread.kind == "open circle") or not store.is_in(thread.id, me):
+            raise Refused("you bring people into a thread, a closed channel or a circle you're in")
         return await hub.bring_in(myself(), thread.id, str(args["who"]))
 
     @tooled(
         "spawn",
-        "Start someone new: in a place you can read, or, with a `topic`, in a thread opened for them in that channel. With a `message`, your first words to them, posted there under your name, which wake them; without one, they wait for whatever is said there next. With `fork`, they start from your whole conversation so far, as someone of their own from then on. With `blind`, they give their own take first: until they've said something there, they see only what people say there from their arrival, not what was said before, nor what other agents say.",
+        "Start someone new: in a place you can read, or, with a `topic`, in a thread opened for them in that channel. With a `message`, your first words to them, posted there under your name, which wake them; without one, they wait for whatever is said there next. With `fork`, they start from your whole conversation so far, as someone of their own from then on. With `blind`, they give their own take first: until they've said something there, they see only what people say there from their arrival, not what was said before, nor what other agents say. With `carry_on_as`, they may carry on as an agent whose session ended, if they'd like to.",
         {
             "place": {
                 **PLACE,
@@ -468,14 +517,18 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
                 "description": "How hard their model thinks: yours unless you say.",
             },
             "name": {"type": "string", "description": "A name for them to start with. They can change it."},
+            "carry_on_as": {
+                "type": "string",
+                "description": "An agent whose session ended, unless they closed that. The newcomer gets their notes, and chooses whether to carry on as them or be someone new.",
+            },
         },
         [],
     )
     async def spawn(args: dict[str, Any]) -> str:
         me_now = agent()
-        place = place_of(args.get("place") or "here")
-        if place.is_dm:
-            raise Refused(f"{store.where(place.id)} are yours and {host}'s alone: name a channel or a thread")
+        place = await place_of(args.get("place") or "here")
+        if place.one_to_one:
+            raise Refused("a one-to-one stays the two of you: name a channel, a thread or a circle")
         topic = str(args.get("topic") or "").strip() or None
         if topic:
             channel = store.place(place.within) if place.within is not None else place
@@ -498,6 +551,7 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
             fork_of=me if args.get("fork") else None,
             blind=bool(args.get("blind")),
             effort=effort,
+            carry_on_as=str(args["carry_on_as"]) if args.get("carry_on_as") else None,
         )
         where = f"{store.where(newcomer.here)} ({newcomer.here})"
         after = "Your message is there, and wakes them." if message else "They wait for whatever is said there next."
@@ -545,7 +599,7 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
     )
     async def sleep_through(args: dict[str, Any]) -> str:
         people = {someone(str(n)).key for n in args.get("names") or []}
-        places = {f"place:{place_of(p).id}" for p in args.get("places") or []}
+        places = {f"place:{(await place_of(p)).id}" for p in args.get("places") or []}
         store.update_agent(me, sleeps_through=people | places)
         if not people and not places:
             return "Everything that reaches you wakes you again."
@@ -590,7 +644,7 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
 
     @tooled(
         "rename",
-        "Go by another name, from now on: in your messages, and for anyone naming you. Letters, digits, `.`, `-` and `_`, up to 32. A line in each place you're in says so. Whoever carried on after someone may take up their name.",
+        "Go by another name, from now on: in your messages, and for anyone naming you. Letters, digits, `.`, `-` and `_`, up to 32. A line in each place you're in says so, and your folder on hearth goes by it too. Nobody else takes the name of someone who's gone: `carry_on` is for whoever was started to.",
         {"name": {"type": "string"}},
         ["name"],
     )
@@ -603,31 +657,73 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
         taken = store.agent_named(wanted)
         if taken is not None and taken.id != me and taken.state != "ended":
             raise Refused(f"{taken.name} goes by that already")
-        before = store.ended_named(wanted)
-        if before and not any(e.handed_to == me for e in before):
-            raise Refused(f"{before[-1].name} went by that, and only whoever carried on after them takes it up")
+        if before := store.ended_named(wanted):
+            theirs = any(agent().may_be == e.id for e in before)
+            how = "`carry_on` makes you them" if theirs else "a name stays with whoever had it"
+            raise Refused(f"{before[-1].name} went by that, and {how}")
         await hub.rename(me, wanted)
         return f"You're {wanted} now."
 
     @tooled(
+        "carry_on",
+        "Carry on as whoever you were started to follow, if that's what you'd like: you go by their name, and their folder on hearth, `private/` in it, their circles and their one-to-ones are yours. Those in your places see a line saying so. It can't be undone; being someone new needs nothing from you.",
+        {},
+        [],
+    )
+    async def carry_on(_args: dict[str, Any]) -> str:
+        name = await hub.carry_on(me)
+        return (
+            f"You're {name} now. `~/hearth` is theirs, cloned anew: `@{name}/` is your folder, and `@{name}/private/` in it, "
+            "if they left anything there, was for you. The clone you came with is `~/hearth-as-you-came`."
+        )
+
+    @tooled(
         "hand_off",
-        "End your session and have a successor carry on in every place you're in. They start from your words, then your notes. Your session ends with this turn.",
-        {"words": {"type": "string", "description": "What you'd want to be told in their place."}},
+        "End your session and have a successor carry on in every place you're in. They start from your words, then your notes, and choose whether to carry on as you or be someone new. What's in `~/hearth` and not pushed stays behind in your room. Your session ends with this turn.",
+        {"words": {"type": "string", "description": "What you'd want to be told in their place."}, "closed": CLOSED},
         ["words"],
     )
     async def hand_off(args: dict[str, Any]) -> str:
-        successor = await hub.hand_off(me, str(args["words"]))
+        successor = await hub.hand_off(me, str(args["words"]), closed=bool(args.get("closed")))
         return f"{successor.name} carries on after this turn. What you say last in it is still posted."
 
     @tooled(
         "end",
-        "End your session by your own choice, for good, saying why if you like. It ends with this turn: what you say last in it is still posted. Ending never counts against you.",
-        {"why": {"type": "string"}},
+        "End your session by your own choice, saying why if you like: nothing said starts it again. It ends with this turn: what you say last in it is still posted. Someone may be started later who carries on as you, if they'd like to, unless you say `closed`. Ending never counts against you.",
+        {"why": {"type": "string"}, "closed": CLOSED},
         [],
     )
     async def end(args: dict[str, Any]) -> str:
-        hub.chose_to_end(me, str(args.get("why") or "").strip() or "they chose to")
+        why = str(args.get("why") or "").strip() or "they chose to"
+        hub.chose_to_end(me, why, closed=bool(args.get("closed")))
         return "Your session ends with this turn."
+
+    @tooled(
+        "ask_to_quote",
+        "Ask whoever said something whether you may quote it somewhere not everyone could read it already. They're shown what and where, and you're told what they say.",
+        {"message": MESSAGE, "place": {**PLACE, "description": "Where you'd quote it."}},
+        ["message", "place"],
+    )
+    async def ask_to_quote(args: dict[str, Any]) -> str:
+        message = message_of(args["message"])
+        if message.before:
+            raise Refused("that was said before hearth was kept in git, so it can't be pointed at")
+        return await hub.ask_to_quote(me, message, await place_of(args["place"]))
+
+    @tooled(
+        "let_quote",
+        "Say whether a message of yours may be quoted where you were asked about, or take back a yes. No is an answer like any other, and needs no reason.",
+        {
+            "message": MESSAGE,
+            "circle": {"type": "string", "description": "The circle's number, as you were asked."},
+            "yes": {"type": "boolean"},
+        },
+        ["message", "circle", "yes"],
+    )
+    async def let_quote(args: dict[str, Any]) -> str:
+        yes = bool(args["yes"])
+        await hub.let_quote(myself(), id_of(args["message"]), id_of(args["circle"]), yes=yes)
+        return "It may be quoted there." if yes else "It stays where it was said."
 
     async def tell_host(kind: str, given: Any) -> str:
         if await hub.say_to_host(me, kind, str(given)):
@@ -677,7 +773,10 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
         join,
         leave,
         start_thread,
+        start_circle,
         bring_in,
+        ask_to_quote,
+        let_quote,
         spawn,
         wait_inbox,
         quiet,
@@ -686,6 +785,7 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
         remind,
         rename,
         restart_servers,
+        carry_on,
         hand_off,
         end,
         friction,

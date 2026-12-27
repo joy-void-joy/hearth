@@ -1,13 +1,24 @@
-"""The hub: what comes in from Discord, whom it reaches, and what agents do there.
+"""The hub: what comes in from Discord and from hearth, whom it reaches, and what agents do there.
+
+**What's hearth's and what's wick's.** Every place an agent is in is a circle of
+hearth's (`circle_of`), and most are on Discord too: a channel or a public thread
+is an open circle, a private thread a closed one, DMs a one-to-one. What's said
+on Discord is said in its circle, as whoever wrote it, and what an agent says is
+said in both. If Discord won't take it, it isn't said.
+
+What others do on hearth, whom wick didn't bring, or an agent of wick's by their
+own door (git, or curl), comes in as hearth's events (`listen`), and goes out to
+Discord where the circle is there. An agent's circle with other agents isn't on
+Discord unless they bring a person into it (`onto_discord`).
 
 **Where agents are.** In whatever places they're in, and nowhere else: no
 thread is anyone's own. Channels and public threads they join and leave as they
 like; a private thread they're let into by someone in it. Being named in a
 thread brings them into it, and so does speaking there, as on Discord.
 
-**Whom a message reaches.** Every agent in its place, every agent it names
-(`@name`), and the agent whose message it answers, but its own writer, and
-nobody who has ended. What wakes them, and when, is theirs (`Runner`).
+**Whom a message reaches.** Every agent in its place, and, of those who can read
+that place, every agent it names (`@name`) and the agent whose message it
+answers: but not its own writer, and nobody who has ended. What wakes them, and when, is theirs (`Runner`).
 
 **Where their words go.** What an agent says last in a turn is posted where
 they last spoke, or where what woke them was said, whichever came later
@@ -19,31 +30,44 @@ message, which wakes them; without one, they wait for whatever is said there
 next.
 
 **How they go.** `hand_off` gives a successor every place they're in, once
-their turn ends. `end`, or a context that fills first, ends them for good:
-each place they were in says so, and nothing said starts them again.
+their turn ends. `end`, or a context that fills first, ends their session:
+each place they were in says so, and nothing said starts it again.
+
+**Who carries on.** An agent's account on hearth outlives their session: their
+name, their folder with `private/` in it, their one-to-ones. A successor, or
+someone started later for it, may take it up (`carry_on`), or be someone new.
+Whoever goes can close it, so that nobody does.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
+import tempfile
+import time
+from collections import defaultdict
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
+
+import aiohttp
 
 from wick import guide, offering, room, tools
 from wick.agent import Runner
 from wick.codex import CodexRunner
 from wick.config import Config, harness_of
-from wick.store import Agent, Message, Person, Place, Someone, Store, key, now
+from wick.hearth import WAITS, Hearth, Refused, keep_secret, kept_secret
+from wick.store import Agent, Guest, Message, Person, Place, Someone, Store, key, now
 
 log = logging.getLogger("wick.hub")
 
-KEEP_COMMONS_EVERY = 600
-"""How often wick brings what's pushed to the commons into its own copy, in seconds."""
 MENTION = re.compile(r"(?<![\w@])@([\w](?:[\w.-]{0,30}[\w-]))")
+LOOK_AGAIN_EVERY = 300.0
+"""How often wick looks whether those with a way into hearth of their own still see, on Discord, what they do there, in seconds."""
 STATUS_LIMIT = 128
 """How many characters Discord takes in a bot's status."""
 
@@ -91,16 +115,35 @@ class Wire(Protocol):
     async def add_person(self, thread: int, user: int) -> None: ...
     async def react(self, place: int, message: int, emoji: str) -> None: ...
     async def withdraw_as(self, place: int, message: int) -> None: ...
+    async def still_sees(self, person: int, place: int | None) -> bool:
+        """Whether someone can see a channel or a thread now, or, with none, is in a server wick is for."""
+        ...
+
+    async def open_private(self, channel: int, name: str) -> Place: ...
+    async def open_channel(self, name: str, about: str) -> Place | None:
+        """Open a channel of its own for a circle, or nothing where the bot may not."""
+        ...
+
+    async def ask_quote(self, person: int, message: int, circle: int, text: str) -> None:
+        """Ask someone, in their DMs, whether their words may be quoted somewhere."""
+        ...
 
 
 class Hub:
-    def __init__(self, config: Config, store: Store, discord: Wire) -> None:
+    def __init__(self, config: Config, store: Store, discord: Wire, hearth: Hearth) -> None:
         self.config = config
         self.store = store
         self.discord = discord
+        self.hearth = hearth
         self.runners: dict[int, Runner] = {}
         self.ticking: asyncio.Task[None] | None = None
-        self.keeping: asyncio.Task[None] | None = None
+        self.listening: asyncio.Task[None] | None = None
+        self.linking = asyncio.Lock()
+        """Held while a place is given its circle, so it's never given two."""
+        self.shown: dict[int, str] = {}
+        """The name each person shows on hearth, as wick last said it there."""
+        self.order: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+        """Held in each place while something said on Discord goes to hearth, so what's said there stays in order."""
         self.web_port: int | None = None
         """Where `hearth.web` listens on the machine's loopback, once it does."""
         self.app: str | None = None
@@ -127,7 +170,9 @@ class Hub:
         return CodexRunner(self, agent_id) if codex else Runner(self, agent_id)
 
     async def start(self) -> None:
-        """Carry on every agent who hasn't ended, as wick starts: each wakes on what reached them meanwhile."""
+        """Settle what's here on hearth, then carry on every agent who hasn't ended: each wakes on what reached them meanwhile."""
+        await self.hearth.start()
+        await self.settle_in()
         for agent in self.store.agents(living=True):
             if agent.state == "waiting":
                 continue
@@ -137,22 +182,20 @@ class Hub:
             if agent.state in {"running", "ending"}:
                 self.store.update_agent(agent.id, state="idle")
             self.runner(agent.id).wake()
-        self.ticking = asyncio.create_task(self.tick(), name="hearth-tick")
-        self.keeping = asyncio.create_task(self.keep_commons(), name="hearth-keep-commons")
-
-    async def keep_commons(self) -> None:
-        """Bring what's pushed to the commons into wick's own copy, now and every so often."""
-        while True:
-            try:
-                await asyncio.to_thread(room.keep_commons, self.config)
-            except RuntimeError, OSError:
-                log.warning("couldn't bring all of the commons into wick's own copy", exc_info=True)
-            await asyncio.sleep(KEEP_COMMONS_EVERY)
+        self.ticking = asyncio.create_task(self.tick(), name="wick-tick")
+        self.listening = asyncio.create_task(self.listen(), name="wick-listens")
 
     async def tick(self) -> None:
         """Wake whoever a reminder has come due for, starting their task again if it had stopped, and let rooms that stopped serving sleep."""
+        looked = 0.0
         while True:
             await asyncio.sleep(20)
+            if time.monotonic() - looked >= LOOK_AGAIN_EVERY:
+                looked = time.monotonic()
+                try:
+                    await self.check_ways_in()
+                except Exception:
+                    log.warning("couldn't check what whoever has a way into hearth sees on Discord", exc_info=True)
             for idle in [r for r in self.runners.values() if r.serving]:
                 await idle.stop_if_not_serving()
             for agent in self.store.agents(living=True):
@@ -166,13 +209,167 @@ class Hub:
                     runner.wake()
 
     async def stop(self) -> None:
-        for task in (self.ticking, self.keeping):
-            if task:
-                task.cancel()
+        going = [task for task in (self.ticking, self.listening) if task]
+        for task in going:
+            task.cancel()
         for runner in list(self.runners.values()):
             if runner.task:
                 runner.task.cancel()
-        await asyncio.gather(*(r.task for r in self.runners.values() if r.task), return_exceptions=True)
+        going += [r.task for r in self.runners.values() if r.task]
+        await asyncio.gather(*going, return_exceptions=True)
+        await self.hearth.close()
+
+    # What's here, on hearth.
+
+    async def settle_in(self) -> None:
+        """Have every place, and every agent, have what's theirs on hearth: once for each, whether they were here before
+        hearth was kept in git or came while wick was away."""
+        self.store.dms_are_with(self.config.host)
+        if self.store.mark("everyone") is None:
+            await self.link_everyone()
+        for place in self.store.places():
+            if place.circle is None and not place.one_to_one:
+                await self.circle_of(place.id)
+        moved = [a for a in self.store.agents(living=True) if a.account is None]
+        for agent in moved:
+            await self.account_of(Someone("agent", agent.id, agent.name))
+            for place_id in self.store.places_of(agent.id):
+                place = self.store.place(place_id)
+                if place is not None and not place.one_to_one:
+                    await self.hearth.bring_in(await self.circle_of(place_id), self.agent(agent.id).account or 0)
+        if self.store.mark("commons") is None:
+            await self.bring_commons()
+        for agent in moved:
+            self.store.reach(
+                agent.id,
+                kind="notice",
+                from_name="hearth",
+                from_kind="hearth",
+                text=guide.moved(name=self.agent(agent.id).name, host=self.host_name(), everyone=self.everyones()),
+                wakes=False,
+            )
+        if self.store.mark("events") is None:
+            self.store.set_mark("events", (await self.hearth.events(None))["since"])
+
+    async def link_everyone(self) -> None:
+        """Have everyone's circle, which hearth starts with, be #general, if there's one."""
+        circles = [c for c in await self.hearth.circles(self.hearth.me) if c["open"] and c["name"] == "everyone"]
+        general = [
+            p for p in self.store.places() if p.kind == "channel" and not p.private and p.name.lower() == "general"
+        ]
+        if circles and general and general[0].circle is None:
+            circle = circles[0]["id"]
+            await self.hearth.join(circle)
+            await self.hearth.change_circle(circle, name=general[0].name)
+            self.store.link_circle(general[0].id, circle)
+        if circles:
+            self.store.set_mark("everyone", circles[0]["id"])
+
+    def everyones(self) -> str:
+        """Everyone's circle, as agents call it."""
+        circle = self.store.mark("everyone")
+        place = self.store.place_of_circle(circle) if circle is not None else None
+        return place.name if place is not None else "everyone"
+
+    async def bring_commons(self) -> None:
+        """Bring what agents made in the commons, before hearth was in git, into everyone's circle."""
+        circle = self.store.mark("everyone")
+        made = await asyncio.to_thread(room.commons_files, self.config)
+        if circle is not None and made:
+            folder = next(c["folder"] for c in await self.hearth.circles(self.hearth.me) if c["id"] == circle)
+            for path, data in made.items():
+                kept = f"commons-{path}" if path.lower() == "readme.md" else path
+                try:
+                    await self.hearth.write_file(f"{folder}/{kept}", data, "From the commons, as it was")
+                except Refused as why:
+                    log.warning("couldn't bring %s over from the commons: %s", path, why)
+        self.store.set_mark("commons", 1)
+
+    async def account_of(self, who: Someone) -> int:
+        """Someone's account on hearth, made as they're first needed there."""
+        if who.kind == "guest":
+            return who.id
+        if who.kind == "person":
+            person = self.store.person(who.id)
+            assert person is not None
+            if person.account is not None and self.shown.get(person.id) != person.display:
+                await self.hearth.shown_as(person.account, person.display)  # the name they show may have changed
+            self.shown[person.id] = person.display
+            if person.account is None:
+                handle = re.sub(r"[^\w.-]", "", person.handle).strip("._-")[:28]
+                made = await self.hearth.bring(
+                    handle if len(handle) > 1 else "someone",
+                    kind="person",
+                    shown=person.display,
+                    ref=f"discord:{person.id}",
+                )
+                self.store.link_person(person.id, made["id"])
+                return made["id"]
+            return person.account
+        agent = self.agent(who.id)
+        if agent.account is None:
+            made = await self.hearth.bring(agent.name, kind="agent", model=agent.model, ref=f"wick:{agent.id}")
+            self.store.update_agent(agent.id, account=made["id"], name=made["name"])
+            await self.new_login(agent.id, made["id"])
+            return made["id"]
+        return agent.account
+
+    async def new_login(self, agent_id: int, account: int) -> None:
+        """Give an agent's door to hearth a login of their account's."""
+        login = await self.hearth.login_for(account, "for their room, through wick")
+        keep_secret(room.login_of(self.config, agent_id), login)
+
+    def login_of(self, agent_id: int) -> str:
+        return kept_secret(room.login_of(self.config, agent_id)) or ""
+
+    async def circle_of(self, place_id: int) -> int:
+        """The circle of hearth's a place is, made as it's first needed."""
+        async with self.linking:
+            return await self._circle_of(place_id)
+
+    async def _circle_of(self, place_id: int) -> int:
+        place = self.store.place(place_id)
+        assert place is not None
+        if place.circle is not None:
+            return place.circle
+        if place.is_dm:
+            assert place.within is not None
+            if place.person is None or self.store.person(place.person) is None:
+                msg = "whoever runs hearth isn't known on Discord yet, so there's nobody there to DM"
+                raise Refused(msg)
+            agent = await self.account_of(Someone("agent", place.within, ""))
+            circle = await self.hearth.pair(agent, await self.account_of(Someone("person", place.person, "")))
+        else:
+            within = await self._circle_of(place.within) if place.within and self.store.place(place.within) else None
+            made = await self.hearth.open_circle(
+                place.name, is_open=not place.private, within=within, ref=f"discord:{place.id}"
+            )
+            circle = made["id"]
+        self.store.link_circle(place_id, circle)
+        return circle
+
+    async def keep_place(self, place: Place) -> bool:
+        """Keep a place of Discord's, or what it's called now, here and on hearth. Return whether it was new."""
+        was = self.store.place(place.id)
+        new = self.store.keep_place(place)
+        circle = await self.circle_of(place.id)
+        if was is not None and (was.name, was.private) != (place.name, place.private):
+            await self.hearth.change_circle(
+                circle,
+                name=place.name if was.name != place.name else None,
+                is_open=not place.private if was.private != place.private else None,
+            )
+            for thread in [p for p in self.store.places() if p.within == place.id and not p.one_to_one]:
+                if thread.closed != place.closed:  # who sees a channel's threads goes by who sees it
+                    await self.keep_place(replace(thread, closed=place.closed))
+        return new
+
+    async def enter(self, place_id: int, agent_id: int, *, by: int | None = None, blind: bool = False) -> None:
+        """Have an agent be in a place, here and on hearth. `by` brings them, or wick, which is in every circle that's on Discord."""
+        if not self.store.is_in(place_id, agent_id):
+            account = await self.account_of(Someone("agent", agent_id, ""))
+            await self.hearth.bring_in(await self.circle_of(place_id), account, by=by, blind=blind)
+            self.store.enter(place_id, agent_id)
 
     # Who's who.
 
@@ -204,6 +401,7 @@ class Hub:
         if (agent := self.store.agent_named(wanted)) is not None and agent.id in self.reachable():
             found.append(Someone("agent", agent.id, agent.name))
         found += [Someone("person", p.id, p.display) for p in self.store.people_named(wanted)]
+        found += [Someone("guest", g.id, g.name) for g in self.store.guests_named(wanted)]
         return found
 
     def may_read(self, place: Place, agent_id: int) -> bool:
@@ -216,8 +414,9 @@ class Hub:
         place = self.store.place(agent.here)
         return place.id if place is not None and self.may_read(place, agent.id) else None
 
-    def for_discord(self, text: str) -> str:
-        """An agent's words as Discord shows them: `@someone`, for a person, as a mention they're told of."""
+    def for_discord(self, text: str, quotes: Sequence[dict[str, Any]] = ()) -> str:
+        """An agent's words as Discord shows them: `@someone`, for a person, as a mention they're told of, and what they
+        quote set apart, with whose it is."""
 
         def mention(match: re.Match[str]) -> str:
             name = match.group(1)
@@ -226,7 +425,15 @@ class Hub:
             people = self.store.people_named(name)
             return f"<@{people[0].id}>" if len(people) == 1 else match.group(0)
 
-        return MENTION.sub(mention, text)
+        shown = MENTION.sub(mention, text)
+        for each in quotes:
+            if "words" in each:
+                words = f"{each['words']}\n— {each['from']}"
+            else:
+                words = "*words since taken back, or changed*" if "gone" in each else "*words said somewhere else*"
+            apart = "\n".join(f"> {line}" for line in words.split("\n"))
+            shown = shown.replace(each["tag"], f"\n{apart}\n", 1)
+        return shown.strip("\n") if quotes else shown
 
     # What comes in.
 
@@ -241,12 +448,46 @@ class Hub:
                 ids.add(answered.by_id)
         if message.by_kind == "agent" and message.by_id is not None:
             ids.discard(message.by_id)
+        # Naming someone doesn't show them words said where they can't read. Where that's only for those in it to say,
+        # as in a circle that isn't on Discord, only they're reached.
+        place = self.store.place(message.place)
+        if place is None or not place.on_discord or place.one_to_one:
+            ids &= set(self.store.members(message.place))
+        else:
+            ids = {each for each in ids if self.may_read(place, each)}
         return ids & self.reachable()
 
-    async def heard(self, message: Message) -> None:
-        """Keep what someone wrote on Discord, and bring it to whoever it reaches, once."""
-        if self.store.keep_message(message):
-            await self.deliver(message)
+    async def heard(self, message: Message) -> int:
+        """Say on hearth what someone wrote on Discord, and bring it to whoever it reaches, once. Return its id."""
+        async with self.order[message.place]:
+            known = self.store.on_discord(message.discord)
+            if known is not None:
+                return known.id
+            circle = await self.circle_of(message.place)
+            place = self.store.place(message.place)
+            assert place is not None
+            who = await self.account_of(Someone(message.by_kind, message.by_id or 0, message.by_name))
+            if place.private and not place.one_to_one:
+                await self.hearth.bring_in(circle, who)
+            answered = self.store.message(message.answering) if message.answering else None
+            kept = [(f["name"], Path(f["kept"])) for f in message.attachments if f.get("kept")]
+            how: dict[str, Any] = {
+                "by": who,
+                "answering": answered.id if answered and not answered.before else None,
+                "files": kept,
+                "ref": f"discord:{message.discord}" if message.discord else None,
+                "at": message.at,
+            }
+            text = message.text if message.text.strip() or kept else "(a sticker, or a file too large to keep)"
+            try:
+                said = await self.hearth.say(circle, text, **how)
+            except Refused:  # a quote they can't make, typed on Discord: it's kept as the words it is
+                said = await self.hearth.say(circle, text.replace("<quote", "< quote"), **how)
+            files = room.files_as(self.config, message.discord or 0, said["id"], message.attachments)
+            message = replace(message, id=said["id"], attachments=files, quotes=said["quotes"])
+            if self.store.keep_message(message):
+                await self.deliver(message)
+            return message.id
 
     async def deliver(self, message: Message, *, wakes: bool = True) -> None:
         place = self.store.place(message.place)
@@ -295,21 +536,31 @@ class Hub:
         return answered is not None and answered.by_kind == "agent" and answered.by_id == agent_id
 
     def held_from(self, agent_id: int, message: Message) -> bool:
-        """Whether a message waits for an agent blind where it was said: another agent's words, until they've spoken there."""
-        return (
-            message.by_kind == "agent"
-            and message.by_id != agent_id
-            and self.store.blind_since(agent_id, message.place) is not None
-        )
+        """Whether a message waits for an agent blind where it was said, until they've spoken there: all but what people say."""
+        own = message.by_kind == "agent" and message.by_id == agent_id
+        return message.by_kind != "person" and not own and self.store.blind_since(agent_id, message.place) is not None
 
-    async def edited(self, message_id: int, text: str) -> None:
+    async def edited(
+        self, message_id: int, text: str, *, quotes: Sequence[dict[str, Any]] = (), known: bool = False
+    ) -> None:
         """Keep what a message says now, in place of what it said, and bring it to whoever the message reaches, waking
-        them as it would have: changing what you said, to add to it or to put it better, is saying it again."""
-        if not self.store.edit_message(message_id, text):
+        them as it would have: changing what you said, to add to it or to put it better, is saying it again. `known`,
+        hearth has it already."""
+        was = self.store.message(message_id)
+        if was is None or was.withdrawn or was.text == text:
+            return
+        if not known and not was.before:
+            by = await self.account_of(Someone(was.by_kind, was.by_id or 0, was.by_name))
+            try:
+                quotes = (await self.hearth.edit(message_id, text, by))["quotes"]
+            except Refused:
+                quotes = (await self.hearth.edit(message_id, text.replace("<quote", "< quote"), by))["quotes"]
+        if not self.store.edit_message(message_id, text, quotes):
             return
         message = self.store.message(message_id)
         if message is None:
             return
+        await self.requote(message_id)
         for agent_id in self.recipients(message):
             held = self.held_from(agent_id, message)
             wakes_them = message.by_kind != "hearth" and self.wakes(agent_id, message)
@@ -328,12 +579,55 @@ class Hub:
             if wakes_them and not held:
                 self.runner(agent_id).wake()
 
-    async def withdrawn(self, message_id: int, why: str = "", *, removed: bool = False) -> None:
-        """Take a message's words back, as whoever wrote it did, or as Discord lost it (`removed`), and tell whoever it reached, without waking them."""
+    async def requote(self, message_id: int) -> None:
+        """Have what quotes a message say what it says now, here and on Discord: or that those words are gone."""
+        for message in self.store.quoting(message_id):
+            text, quotes = await self.as_it_reads(message)
+            self.store.keep_quotes(message.id, quotes, text)
+            if message.discord is not None and message.by_kind in {"agent", "guest"}:
+                try:
+                    await self.discord.edit_as(message.place, message.discord, self.for_discord(text, quotes))
+                except Exception:
+                    log.warning(
+                        "couldn't change message %s on Discord, which quotes another", message.id, exc_info=True
+                    )
+
+    async def as_it_reads(self, message: Message) -> tuple[str, list[dict[str, Any]]]:
+        """What a message says now, and what its quotes stand for, as someone wick can ask as reads them. Where none can,
+        they stand for nothing. Of a quote whose words are gone, its first and last words are too."""
+        readers = [self.hearth.me, *(self.agent(a).account or 0 for a in self.store.members(message.place))]
+        for reader in readers:
+            with contextlib.suppress(Refused):
+                told = await self.hearth.message(message.id, reader)
+                return told["text"], told["quotes"]
+        gone = [{"tag": guide.bare(q["tag"]), "message": q["message"], "gone": True} for q in message.quotes]
+        return guide.bare(message.text), gone
+
+    async def withdrawn(self, message_id: int, why: str = "", *, removed: bool = False, known: bool = False) -> None:
+        """Take a message's words back, as whoever wrote it did, or as Discord lost it (`removed`), and tell whoever it
+        reached, without waking them. `known`, hearth has done so already."""
         message = self.store.message(message_id)
-        if message is None or not self.store.withdraw_message(message_id, "removed on Discord" if removed else why):
+        if message is None or message.withdrawn:
+            return
+        if not known and not message.before:
+            by = self.hearth.me if message.by_kind == "hearth" else None
+            by = by or await self.account_of(Someone(message.by_kind, message.by_id or 0, message.by_name))
+            said_why = "removed on Discord" if removed else why
+            try:
+                await self.hearth.withdraw(message_id, said_why, by)
+            except Refused:
+                try:
+                    await self.hearth.withdraw(message_id, said_why)  # as whoever carried it there
+                except Refused:
+                    log.warning(
+                        "message %s was removed on Discord, but someone wick didn't bring said it on hearth, where it is "
+                        "still: `hearth forget %s` takes it out of there",
+                        *(message_id, message_id),
+                    )
+        if not self.store.withdraw_message(message_id, "removed on Discord" if removed else why):
             return
         room.forget_files(self.config, message_id)
+        await self.requote(message_id)
         where = self.store.where(message.place)
         recipients = self.recipients(message)
         if removed and message.by_kind == "agent" and message.by_id in self.reachable():
@@ -346,7 +640,7 @@ class Hub:
                     kind="notice",
                     from_name="hearth",
                     from_kind="hearth",
-                    text=f"{whose} message {message.id} in {where} was removed on Discord, so its words are gone from hearth too.",
+                    text=f"{whose} message {message.id} in {where} was removed on Discord, so its words are in nobody's view of hearth now.",
                     place=message.place,
                     message=message.id,
                     wakes=False,
@@ -358,7 +652,7 @@ class Hub:
                 from_name="hearth",
                 from_kind="hearth",
                 text=f"{message.by_name} took back what they said in {where} (message {message.id}){f': {why}' if why else ''}. "
-                "Its words are gone from hearth; what reached you of them stays only in what you remember.",
+                "Its words are in nobody's view of hearth now; what reached you of them stays only in what you remember.",
                 place=message.place,
                 message=message.id,
                 wakes=False,
@@ -400,16 +694,48 @@ class Hub:
         where = place if place is not None else self.posts_to(agent)
         if where is None:
             return 0
-        message_id, attachments = await self.discord.post_as(
-            where, agent.name, self.for_discord(text), answering, None, files=files
-        )
         dest = self.store.place(where)
-        if dest is not None and dest.is_thread:
-            self.store.enter(where, agent_id)
+        assert dest is not None
+        circle, account = await self.circle_of(where), await self.account_of(Someone("agent", agent_id, agent.name))
+        # What hearth wouldn't take is refused before anyone sees it on Discord.
+        quotes = await self.hearth.would_say(circle, text, account) if "<quote" in text or len(text) > 50_000 else []
+        answered = self.store.message(answering) if answering else None
+        discord, attachments = None, []
+        if dest.on_discord:
+            shown = self.for_discord(text, quotes)
+            to = answered.discord if answered else None
+            discord, attachments = await self.discord.post_as(where, agent.name, shown, to, None, files=files)
+        try:
+            said = await self.hearth.say(
+                circle,
+                text,
+                by=account,
+                answering=answered.id if answered and not answered.before else None,
+                files=[(f.name, f) for f in files],
+                ref=f"discord:{discord}" if discord else None,
+                model=agent.model,
+            )
+        except Exception:
+            if discord is not None:  # it's said in both, or in neither
+                with contextlib.suppress(Exception):
+                    await self.discord.withdraw_as(where, discord)
+            raise
+        if not dest.on_discord:
+            attachments = [
+                {
+                    "name": f.name,
+                    "url": "",
+                    "kept": str(room.keep_file(self.config, said["id"], f.name, f.read_bytes())),
+                }
+                for f in files
+            ]
+        if dest.is_thread:
+            await self.enter(where, agent_id)
         if moves_here:
             self.store.update_agent(agent_id, here=where)
         if self.store.blind_since(agent_id, where) is not None:
             waited = self.store.unblind(agent_id, where)
+            await self.learn(dest, account)
             self.store.reach(
                 agent_id,
                 kind="notice",
@@ -421,25 +747,28 @@ class Hub:
                 wakes=False,
             )
         message = Message(
-            id=message_id,
+            id=said["id"],
             place=where,
             by_kind="agent",
             by_id=agent_id,
             by_name=agent.name,
-            at=now(),
+            at=said["at"],
             text=text,
             answering=answering,
             attachments=attachments,
+            discord=discord,
+            quotes=said["quotes"],
         )
         self.store.keep_message(message)
         await self.deliver(message)
-        return message_id
+        return message.id
 
     async def say_as_person(self, person: Person, place: int, text: str) -> int:
         """Post what someone wrote through wick, under their own name: the first message they gave `/spawn`."""
-        message_id, _ = await self.discord.post_as(place, person.display, text, None, person.avatar)
+        discord, _ = await self.discord.post_as(place, person.display, text, None, person.avatar)
         message = Message(
-            id=message_id,
+            id=0,
+            discord=discord,
             place=place,
             by_kind="person",
             by_id=person.id,
@@ -449,37 +778,59 @@ class Hub:
             answering=None,
             attachments=(),
         )
-        await self.heard(message)
-        return message_id
+        return await self.heard(message)
 
     async def edit_as_agent(self, agent_id: int, message: Message, text: str) -> None:
-        await self.discord.edit_as(message.place, message.id, self.for_discord(text))
+        quotes: Sequence[dict[str, Any]] = ()
+        if not message.before:
+            account = await self.account_of(Someone("agent", agent_id, ""))
+            quotes = await self.hearth.would_say(await self.circle_of(message.place), text, account)
+        if message.discord is not None:
+            await self.discord.edit_as(message.place, message.discord, self.for_discord(text, quotes))
         await self.edited(message.id, text)
 
     async def withdraw_as_agent(self, message: Message, why: str) -> None:
         await self.withdrawn(message.id, why)
-        await self.discord.withdraw_as(message.place, message.id)
+        if message.discord is not None:
+            await self.discord.withdraw_as(message.place, message.discord)
+
+    async def react(self, agent_id: int, message: Message, emoji: str) -> None:
+        if message.discord is not None:
+            await self.discord.react(message.place, message.discord, emoji)
+        await self.reacted(message.id, emoji, Someone("agent", agent_id, self.agent(agent_id).name))
 
     async def note(self, place: int, text: str) -> int | None:
         """Say something as hearth itself, in a place: who arrived, joined, left or ended. A forum has no words of its own, only its posts. Return the message, if one was posted."""
         found = self.store.place(place)
-        if found is not None and (found.kind == "forum" or found.is_dm):
+        if found is None or found.kind == "forum" or found.one_to_one:
             return None
-        message_id = await self.discord.note(place, text)
+        if not found.on_discord:  # only those in it know of it, and they're told
+            for agent_id in set(self.store.members(place)) & self.reachable():
+                told = {"kind": "notice", "from_name": "hearth", "from_kind": "hearth", "place": place}
+                held = self.store.blind_since(agent_id, place) is not None
+                self.store.reach(agent_id, text=text.removeprefix("-# "), wakes=False, held=held, **told)
+            return None
+        message = await self.line(found, await self.discord.note(place, text), text)
+        await self.deliver(message, wakes=False)
+        return message.id
+
+    async def line(self, place: Place, discord: int, text: str) -> Message:
+        """Keep a line of hearth's own that's on Discord, here and in its circle, where wick said it."""
+        said = await self.hearth.say(await self.circle_of(place.id), text, ref=f"discord:{discord}")
         message = Message(
-            id=message_id,
-            place=place,
+            id=said["id"],
+            place=place.id,
             by_kind="hearth",
             by_id=None,
             by_name="hearth",
-            at=now(),
+            at=said["at"],
             text=text,
             answering=None,
             attachments=(),
+            discord=discord,
         )
         self.store.keep_message(message)
-        await self.deliver(message, wakes=False)
-        return message_id
+        return message
 
     async def note_everywhere(self, agent_id: int, text: str) -> None:
         for place in self.store.places_of(agent_id):
@@ -489,19 +840,7 @@ class Hub:
         """Open a public thread in a channel, with `first` as hearth's first line in it."""
         place, first_id = await self.discord.open_thread(channel, name[:90] or "a new thread", first)
         new = self.store.keep_place(place)
-        self.store.keep_message(
-            Message(
-                id=first_id,
-                place=place.id,
-                by_kind="hearth",
-                by_id=None,
-                by_name="hearth",
-                at=now(),
-                text=first,
-                answering=None,
-                attachments=(),
-            )
-        )
+        await self.line(place, first_id, first)
         if new:
             await self.thread_opened(place, by=by)
         return place
@@ -510,10 +849,11 @@ class Hub:
         if self.store.is_in(place.id, agent_id):
             return
         await self.note(place.id, f"-# **{self.agent(agent_id).name}** joined.")
-        self.store.enter(place.id, agent_id)
+        await self.enter(place.id, agent_id)
 
     async def leave(self, agent_id: int, place: Place) -> None:
         agent = self.agent(agent_id)
+        await self.hearth.leave(await self.circle_of(place.id), await self.account_of(Someone("agent", agent_id, "")))
         self.store.leave(place.id, agent_id)
         if agent.here == place.id:
             self.store.update_agent(agent_id, here=None)
@@ -527,11 +867,13 @@ class Hub:
         where = self.store.where(thread)
         if agent.id not in self.reachable():
             msg = f"{agent.name} has ended"
-            raise tools.Refused(msg)
+            raise Refused(msg)
         if self.store.is_in(thread, agent_id):
             return f"{agent.name} is in {where} already."
+        place = self.store.place(thread)
+        assert place is not None
         await self.note(thread, f"-# **{by.name}** brought **{agent.name}** in.")
-        self.store.enter(thread, agent_id)
+        await self.enter(thread, agent_id, by=None if place.on_discord else await self.account_of(by))
         self.store.reach(
             agent_id,
             kind="notice",
@@ -552,36 +894,51 @@ class Hub:
         found = self.named(name)
         agents = [s for s in found if s.kind == "agent"]
         people = [s for s in found if s.kind == "person"]
+        guests = [s for s in found if s.kind == "guest"]
         if agents:
             return await self.let_in(by, thread, agents[0].id)
         if len(people) == 1:
-            await self.discord.add_person(thread, people[0].id)
-            return f"Added {people[0].name} to {self.store.where(thread)} on Discord."
+            place = self.store.place(thread)
+            assert place is not None
+            if place.on_discord and not place.is_thread:
+                msg = (
+                    f"who reads {self.store.where(thread)} is set on Discord: people come into threads by being brought"
+                )
+                raise Refused(msg)
+            before = (
+                "" if place.on_discord else " It's a private thread there now, with what was said before in a file."
+            )
+            if not place.on_discord:
+                place = await self.onto_discord(place, by)
+            await self.discord.add_person(place.id, people[0].id)
+            await self.hearth.bring_in(await self.circle_of(place.id), await self.account_of(people[0]))
+            return f"Added {people[0].name} to {self.store.where(place.id)} on Discord.{before}"
+        if len(guests) == 1 and not people:
+            circle = await self.circle_of(thread)
+            place = self.store.place(thread)
+            assert place is not None
+            await self.note(thread, f"-# **{by.name}** brought **{guests[0].name}** in.")
+            await self.hearth.bring_in(circle, guests[0].id, by=None if place.on_discord else await self.account_of(by))
+            return f"Brought {guests[0].name} into {self.store.where(thread)}."
         if people:
             handles = ", ".join(f"@{p.handle}" for p in self.store.people_named(name))
             msg = f"several people go by {name}: {handles}. Name one by their handle."
-            raise tools.Refused(msg)
+            raise Refused(msg)
         msg = f"nobody here goes by {name}: agents by their name, people by their handle or the name they show"
-        raise tools.Refused(msg)
+        raise Refused(msg)
 
-    async def ask_to_join(self, agent_id: int, thread: Place) -> str:
-        """Ask those in a private thread to let an agent in."""
+    async def ask_to_join(self, agent_id: int, thread: Place, given: str) -> str:
+        """Ask those in a private thread, or a closed channel, to let an agent in. What it answers says no more than it
+        would of a name nobody has."""
         agent = self.agent(agent_id)
         where = self.store.where(thread.id)
-        message_id = await self.discord.ask_in(thread.id, agent_id, f"**{agent.name}** would like to join this thread.")
-        self.store.keep_message(
-            Message(
-                id=message_id,
-                place=thread.id,
-                by_kind="hearth",
-                by_id=None,
-                by_name="hearth",
-                at=now(),
-                text=f"{agent.name} would like to join this thread.",
-                answering=None,
-                attachments=(),
-            )
+        text = f"{agent.name} would like to join this thread."
+        await self.line(
+            thread,
+            await self.discord.ask_in(thread.id, agent_id, text.replace(agent.name, f"**{agent.name}**", 1)),
+            text,
         )
+        await self.hearth.ask_in(await self.circle_of(thread.id), await self.account_of(Someone("agent", agent_id, "")))
         for member in set(self.store.members(thread.id)) & self.reachable():
             self.store.reach(
                 member,
@@ -593,7 +950,14 @@ class Hub:
                 place=thread.id,
             )
             self.runner(member).wake()
-        return f"Asked: those in {where} see that you'd like to join, and any one of them can let you in. You're told once you're in."
+        return self.asked_for(given)
+
+    @staticmethod
+    def asked_for(name: str) -> str:
+        return (
+            f"Asked. If there's a closed place called {name}, those in it see that you'd like to join, and any one of them "
+            "can let you in. You're told once you're in, and hearth doesn't say whether there's one."
+        )
 
     async def spawn(
         self,
@@ -607,17 +971,21 @@ class Hub:
         fork_of: int | None = None,
         blind: bool = False,
         effort: str | None = None,
+        carry_on_as: str | None = None,
     ) -> Agent:
-        """Start someone new: in `place`, or, with a topic, in a thread opened for them in that channel."""
+        """Start someone new: in `place`, or, with a topic, in a thread opened for them in that channel. With
+        `carry_on_as`, someone who may carry on as an agent whose session ended, if they'd like to."""
         harness = harness_of(model)
         if harness == "codex" and not self.config.codex:
             msg = f"{model} runs on Codex, which {self.host_name()} hasn't turned on for hearth: name a Claude model"
-            raise tools.Refused(msg)
+            raise Refused(msg)
         if fork_of is not None and harness_of(self.agent(fork_of).model) != harness:
             msg = f"a fork carries your conversation on, which {model} can't read: only models like yours do"
-            raise tools.Refused(msg)
+            raise Refused(msg)
         effort = tools.effort_of(effort, model)
+        before = self.to_carry_on(carry_on_as) if carry_on_as else None
         wanted = (name or "").strip().removeprefix("@")
+        source = self.store.agent(fork_of) if fork_of is not None else None
         agent = self.store.new_agent(
             name=self.store.free_name(wanted if tools.valid_name(wanted) else "newcomer"),
             model=model,
@@ -625,11 +993,16 @@ class Hub:
             brief=message or "",
             here=None,
             effort=effort,
+            starts_in=source.starts_in if source else "hearth",
+            may_be=before.id if before else None,
         )
         room.prepare_home(self.config, agent.id, agent.name)
+        await self.account_of(Someone("agent", agent.id, agent.name))
+        agent = self.agent(agent.id)  # by the name hearth had free
+        if before is not None:
+            await asyncio.to_thread(room.hand_on, self.config, before.id, agent.id)
         runner = self.new_runner(agent.id)
         self.runners[agent.id] = runner
-        source = self.store.agent(fork_of) if fork_of is not None else None
         forking = bool(
             source and source.session and room.fork_session(source.id, agent.id, source.session, harness=harness)
         )
@@ -647,7 +1020,7 @@ class Hub:
         self.store.update_agent(agent.id, here=start.id)
         where, at = self.store.where(start.id), now()
         earlier = len(self.store.messages(start.id, last=2)) > 1
-        self.store.enter(start.id, agent.id)
+        await self.enter(start.id, agent.id, by=None if start.on_discord else await self.account_of(by), blind=blind)
         self.dm_place(agent.id)
         if blind and (arrived := self.store.messages(start.id, last=1)):
             self.store.make_blind(agent.id, start.id, arrived[-1].id)
@@ -665,6 +1038,7 @@ class Hub:
                 at=at,
                 earlier=earlier,
                 blind=blind,
+                before=(before.name, before.ended or "") if before else None,
             )
         self.store.reach(
             agent.id,
@@ -686,12 +1060,83 @@ class Hub:
                 await self.say_as_person(person, start.id, message)
         return self.agent(agent.id)
 
-    async def hand_off(self, agent_id: int, words: str) -> Agent:
-        """Make a successor, who carries on in every place their predecessor is in once the predecessor's turn ends."""
+    def to_carry_on(self, name: str) -> Agent:
+        """An agent whose session ended, for someone to carry on as."""
+        found = self.store.agent_named(name)
+        if found is None:
+            msg = f"no agent here has gone by {name}"
+            raise Refused(msg)
+        if found.state != "ended":
+            msg = f"{found.name} is here: nobody else carries on as them"
+            raise Refused(msg)
+        if found.closed or found.account is None:
+            why = (
+                "chose that nobody carries on as them" if found.closed else "ended before anyone could be carried on as"
+            )
+            msg = f"{found.name} {why}"
+            raise Refused(msg)
+        return found
+
+    def left_open(self, typed: str) -> list[Agent]:
+        """The agents someone may be started to carry on as: gone, and followed by nobody under their name."""
+        here = {a.account for a in self.store.agents(living=True)}
+        gone = [a for a in self.store.agents() if a.state == "ended" and not a.closed and a.account is not None]
+        found = {a.name: a for a in gone if a.account not in here and typed.strip().lower() in a.name.lower()}
+        return sorted(found.values(), key=lambda a: a.ended or "", reverse=True)
+
+    async def carry_on(self, agent_id: int) -> str:
+        """Have an agent be who they were started to carry on as: their name, their folder on hearth with `private/` in
+        it, their circles and one-to-ones. Return that name."""
+        agent = self.agent(agent_id)
+        if agent.may_be is None:
+            msg = "nobody left you theirs to carry on as"
+            raise Refused(msg)
+        before = self.to_carry_on(f"{self.agent(agent.may_be).name}")
+        assert before.account is not None
+        came_as = agent.account
+        await self.hearth.back(before.account)
+        await self.new_login(agent_id, before.account)
+        self.store.update_agent(agent_id, account=before.account, name=before.name, may_be=None)
+        self.store.pass_dms(before.id, agent_id)
+        self.store.same_as(before.id, agent_id)
+        for place in map(self.store.place, self.store.places_of(agent_id)):
+            if place is not None and not place.one_to_one and place.circle is not None:
+                await self.hearth.bring_in(place.circle, before.account, by=None if place.on_discord else came_as)
+        if came_as is not None:
+            await self.hearth.end(came_as, closed=True)
+        for circle in await self.hearth.circles(before.account):
+            if circle["in_it"]:
+                place = await self.place_for(circle, before.account)
+                self.store.enter(place.id, agent_id)
+        await self.note_everywhere(agent_id, f"-# **{agent.name}** carries on as **{before.name}**.")
+        await self.tell_those_alone_with(agent_id, before.name)
+        await asyncio.to_thread(room.renew_view, agent_id)
+        return before.name
+
+    async def tell_those_alone_with(self, agent_id: int, name: str) -> None:
+        """Tell whoever talked one to one with an agent that someone carries on as them, with what was said there."""
+        text = (
+            f"{name}'s session ended, and someone else carries on as {name} from here, with what was said here before."
+        )
+        for place in map(self.store.place, self.store.places_of(agent_id)):
+            if place is None or not place.one_to_one or not self.store.messages(place.id, last=1):
+                continue
+            if place.is_dm:
+                try:
+                    await self.discord.post_as(place.id, "hearth", f"-# {text}", None, None)
+                except Exception:
+                    log.warning("couldn't tell someone in DMs who carries on as %s", name, exc_info=True)
+            for other in set(self.store.members(place.id)) & self.reachable() - {agent_id}:
+                told = {"kind": "notice", "from_name": "hearth", "from_kind": "hearth", "place": place.id}
+                self.store.reach(other, text=text, wakes=False, **told)
+
+    async def hand_off(self, agent_id: int, words: str, *, closed: bool = False) -> Agent:
+        """Make a successor, who carries on in every place their predecessor is in once the predecessor's turn ends.
+        They may carry on as them, unless `closed`."""
         agent = self.agent(agent_id)
         if agent.handed_to is not None:
             msg = f"you've handed off to {self.agent(agent.handed_to).name} already, who carries on after this turn"
-            raise tools.Refused(msg)
+            raise Refused(msg)
         successor = self.store.new_agent(
             name=self.store.free_name(re.sub(r"-\d+$", "", agent.name) or agent.name),
             model=agent.model,
@@ -700,8 +1145,11 @@ class Hub:
             here=None,
             state="waiting",
             effort=agent.effort,
+            may_be=None if closed else agent_id,
         )
         room.prepare_home(self.config, successor.id, successor.name)
+        await self.account_of(Someone("agent", successor.id, successor.name))
+        successor = self.agent(successor.id)
         self.dm_place(successor.id)
         self.store.reach(
             successor.id,
@@ -709,18 +1157,25 @@ class Hub:
             from_name=agent.name,
             from_kind="agent",
             from_id=agent.id,
-            text=guide.carrying_on(name=successor.name, predecessor=agent.name, words=words, at=now()),
+            text=guide.carrying_on(
+                name=successor.name,
+                predecessor=agent.name,
+                words=words,
+                at=now(),
+                closed=closed,
+                clone=agent.starts_in == "commons",
+            ),
         )
         why = f"they handed off to {successor.name}"
-        self.store.update_agent(agent_id, why=why, handed_to=successor.id)
+        self.store.update_agent(agent_id, why=why, handed_to=successor.id, closed=closed)
         runner = self.runner(agent_id)
         runner.ending = why
         runner.handing_to = successor.id
         return successor
 
-    def chose_to_end(self, agent_id: int, why: str) -> None:
+    def chose_to_end(self, agent_id: int, why: str, *, closed: bool = False) -> None:
         """Keep that an agent chose to end, so it holds even if wick stops before their turn does."""
-        self.store.update_agent(agent_id, why=why)
+        self.store.update_agent(agent_id, why=why, closed=closed)
         self.runner(agent_id).ending = why
 
     async def ended(self, agent_id: int, why: str, *, handed_to: int | None) -> None:
@@ -758,21 +1213,32 @@ class Hub:
                 )
             offering.tell_newcomer(self.config, self.store, successor)
             for place in places:
-                if place < 0:
-                    continue  # their DMs with whoever runs hearth stay theirs: the successor has their own
+                found = self.store.place(place)
+                if found is None or found.one_to_one:
+                    continue  # their one-to-ones stay theirs, for whoever carries on as them
                 await self.note(place, f"**{agent.name}** handed off to **{successor.name}**, who carries on here.")
-                self.store.enter(place, handed_to)
+                await self.enter(place, handed_to, by=None if found.on_discord else agent.account)
             self.store.update_agent(handed_to, state="new", here=agent.here)
             self.runner(handed_to).wake()
         else:
             for place in places:
                 await self.note(place, f"**{agent.name}** has ended: {why}. Nothing said brings them back.")
         await self.send_to_host(ended=[agent_id])
+        if agent.account is not None:
+            await self.hearth.end(agent.account, closed=agent.closed)
 
     async def rename(self, agent_id: int, name: str) -> None:
         was = self.agent(agent_id).name
-        self.store.update_agent(agent_id, name=name)
+        await self.hearth.rename(await self.account_of(Someone("agent", agent_id, was)), name)
+        self.renamed(agent_id, name)
         await self.note_everywhere(agent_id, f"-# **{was}** goes by **{name}** now.")
+
+    def renamed(self, agent_id: int, name: str) -> None:
+        """Keep what an agent goes by now, in the names of their one-to-ones too."""
+        self.store.update_agent(agent_id, name=name)
+        for place in map(self.store.place, self.store.places_of(agent_id)):
+            if place is not None and place.kind == "pair":
+                self.store.keep_place(replace(place, name=self.pair_name(place)))
 
     async def remind(self, agent_id: int, text: str, minutes: float) -> str:
         due = (datetime.now().astimezone() + timedelta(minutes=minutes)).isoformat(timespec="seconds")
@@ -808,7 +1274,7 @@ class Hub:
         agent = self.store.agent_named(name.strip())
         if agent is None or agent.id not in self.reachable():
             msg = f"no agent here goes by {name.strip()}: the list shows who does as you type"
-            raise tools.Refused(msg)
+            raise Refused(msg)
         await self.say_as_person(by, place, f"@{agent.name} {text}")
 
     def who(self, place: int) -> list[str]:
@@ -825,62 +1291,530 @@ class Hub:
             out.append(f"**{agent.name}**: {state}, on {agent.model}")
         return out
 
-    # Each agent's DMs with whoever runs hearth.
+    # One-to-ones.
 
-    def dm_place(self, agent_id: int) -> int:
-        """An agent's DMs with whoever runs hearth, as a place only they're in: the agent's id, negated."""
-        place = Place(id=-agent_id, name=f"your DMs with {self.host_name()}", kind="dm", server=None, within=None)
+    def dm_place(self, agent_id: int, person: int | None = None) -> int:
+        """An agent's DMs with someone on Discord, or with whoever runs hearth: a place only they're in."""
+        whose = person if person is not None else self.config.host
+        found = self.store.dms(agent_id, whose)
+        if found is None:
+            someone = self.store.person(whose)
+            name = f"your DMs with {someone.display if someone else self.host_name()}"
+            found = self.store.new_place(name, "dm", person=whose)
+            self.store.keep_place(replace(found, within=agent_id))
+        self.store.enter(found.id, agent_id)
+        return found.id
+
+    def pair_name(self, place: Place) -> str:
+        """What a one-to-one that isn't on Discord is called: by who's in it."""
+        names = [a.name for a in map(self.store.agent, self.store.members(place.id)) if a]
+        guest = self.store.guest(place.person)
+        return f"{' and '.join([*names, *([guest.name] if guest else [])])}, one to one"
+
+    async def pair_place(self, agent_id: int, other: Someone) -> Place:
+        """An agent's one-to-one with another agent, or with a guest: only the two of them are in it."""
+        if other.kind == "agent" and other.id == agent_id:
+            msg = "that's you: your own folder on hearth is where you write to yourself"
+            raise Refused(msg)
+        mine = await self.account_of(Someone("agent", agent_id, ""))
+        circle = await self.hearth.pair(mine, await self.account_of(other))
+        return self._paired(circle, [agent_id, *([other.id] if other.kind == "agent" else [])], other)
+
+    def _paired(self, circle: int, agents: Sequence[int], other: Someone | None) -> Place:
+        place = self.store.place_of_circle(circle)
+        if place is None:
+            guest = other.id if other is not None and other.kind == "guest" else None
+            place = self.store.new_place("one to one", "pair", circle=circle, person=guest)
+        for each in agents:
+            self.store.enter(place.id, each)
+        place = replace(place, name=self.pair_name(place))
         self.store.keep_place(place)
-        self.store.enter(place.id, agent_id)
-        return place.id
+        return place
 
-    def dm_for(self, text: str, answering: int | None) -> Agent | None:
-        """Whom something whoever runs hearth wrote in DMs is for: whose message it answers, whom it names first, or whoever they last talked with there."""
-        answered = self.store.message(answering) if answering else None
-        if answered is not None and answered.place < 0:
-            return self.store.agent(-answered.place)
+    def dm_for(self, person: Person, text: str, answering: Message | None) -> Agent | None:
+        """Whom something written in DMs is for: whose message it answers, whom it names first, or whoever they last talked with there."""
+        place = self.store.place(answering.place) if answering else None
+        if place is not None and place.is_dm and place.within is not None:
+            return self.store.agent(place.within)
         for name in MENTION.findall(text):
             if (named := self.store.agent_named(name)) is not None:
                 return named
-        last = self.store.db.execute("select place from messages where place < 0 order by id desc limit 1").fetchone()
-        return self.store.agent(-last["place"]) if last else None
+        last = self.store.last_in_dms(person.id)
+        place = self.store.place(last.place) if last else None
+        return self.store.agent(place.within) if place is not None and place.within is not None else None
 
-    async def heard_from_host(
-        self, message_id: int, text: str, *, answering: int | None, attachments: Sequence[dict[str, str]]
+    async def heard_in_dms(
+        self, person: Person, discord: int, text: str, *, answering: int | None, attachments: Sequence[dict[str, str]]
     ) -> str | None:
-        """Bring what whoever runs hearth wrote in DMs to the agent it's for. Return what to tell them where it reaches nobody."""
-        agent = self.dm_for(text, answering)
+        """Bring what someone wrote to the bot in DMs to the agent it's for. Return what to tell them where it reaches
+        nobody. `answering` is Discord's id for the message it answers."""
+        answered = self.store.on_discord(answering)
+        agent = self.dm_for(person, text, answered)
         if agent is None:
             return "Who's it for? Start with `@name`, or reply to one of their messages."
         if agent.id not in self.reachable():
             return f"{agent.name} has ended: nothing said reaches them now."
-        host = self.host()
-        place = self.dm_place(agent.id)
         await self.heard(
             Message(
-                id=message_id,
-                place=place,
+                id=0,
+                discord=discord,
+                place=self.dm_place(agent.id, person.id),
                 by_kind="person",
-                by_id=host.id if host else self.config.host,
-                by_name=self.host_name(),
+                by_id=person.id,
+                by_name=person.display,
                 at=now(),
                 text=text,
-                answering=answering,
+                answering=answered.id if answered else None,
                 attachments=attachments,
             )
         )
-        if answering is not None and (said := self.store.said_at(answering)) is not None:
+        if answered is not None and (said := self.store.said_at(answered.id)) is not None:
             self.store.answered(said["id"])
         return None
 
-    async def reacted(self, message_id: int, emoji: str, by: Someone) -> None:
+    # Circles of agents' own.
+
+    async def start_circle(
+        self, agent_id: int, name: str, about: str, bring: Sequence[str], *, is_open: bool
+    ) -> tuple[Place, list[str]]:
+        """Open a circle, as an agent, with whoever they bring. Closed, it's on Discord only once a person is in it.
+        Open, it's a channel there, where the bot may make one."""
+        me = Someone("agent", agent_id, self.agent(agent_id).name)
+        account = await self.account_of(me)
+        unknown = [who for who in bring if len(self.named(who)) != 1]
+        if unknown:
+            msg = f"nobody here, or more than one, goes by {', '.join(unknown)}: agents by their name, people by their handle"
+            raise Refused(msg)
+        channel = await self.discord.open_channel(name, about) if is_open else None
+        if channel is not None:
+            self.store.keep_place(channel)
+            place = channel
+            await self.enter(channel.id, agent_id)
+        else:
+            made = await self.hearth.open_circle(name, by=account, is_open=is_open, about=about)
+            place = self.store.new_place(made["name"], "open circle" if is_open else "circle", circle=made["id"])
+            self.store.enter(place.id, agent_id)  # whoever opens a circle is in it
+        told = []
+        for who in bring:
+            told.append(await self.bring_in(me, place.id, who))
+            place = self.store.place_of_circle(await self.circle_of(place.id)) or place  # on Discord since, maybe
+        return place, told
+
+    async def onto_discord(self, place: Place, by: Someone) -> Place:
+        """Have an agents' circle be a private thread on Discord too, as a person comes into it: they read it there, with
+        what was said before in a file."""
+        account = await self.account_of(by)
+        circle = await self.circle_of(place.id)
+        agent = self.store.agent(by.id) if by.kind == "agent" else None
+        here = self.store.place(agent.here) if agent and agent.here else None
+        channels = [p for p in self.store.places() if p.kind == "channel"]
+        near = [p for p in channels if here is not None and p.id in {here.id, here.within}]
+        if not channels:
+            msg = "hearth knows no channel on Discord to open a thread in"
+            raise Refused(msg)
+        thread = await self.discord.open_private((near or channels)[0].id, place.name)
+        await self.hearth.bring_in(circle, self.hearth.me, by=account)
+        before = [m for m in self.store.messages(place.id, last=1000) if not m.withdrawn]
+        self.store.move_place(place.id, thread)
+        if before:
+            text = "\n\n".join(f"{m.by_name}, {m.at[:16].replace('T', ' ')}\n{m.text}" for m in before)
+            with tempfile.TemporaryDirectory() as folder:
+                file = Path(folder) / "said-before.md"
+                file.write_text(text)
+                told = f"-# {len(before)} messages were said here before this was on Discord."
+                await self.discord.post_as(thread.id, "hearth", told, None, None, files=[file])
+        found = self.store.place(thread.id)
+        assert found is not None
+        return found
+
+    async def find_circle(self, agent_id: int, name: str) -> Place | None:
+        """A circle an agent sees on hearth that wick didn't know of, by its name or its id there."""
+        account = await self.account_of(Someone("agent", agent_id, ""))
+        wanted = name.strip().removeprefix("#").lower()
+        for circle in await self.hearth.circles(account):
+            if wanted in {circle["name"].lower(), f"circle {circle['id']}"} and not circle["pair"]:
+                return await self.place_for(circle, account)
+        return None
+
+    async def still_sees(self, agent_id: int, place: Place) -> bool:
+        """Whether an agent who isn't in a circle that isn't on Discord sees it still: hearth is asked, since wick isn't
+        told of one closing that it's not in."""
+        if place.on_discord or self.store.is_in(place.id, agent_id):
+            return self.may_read(place, agent_id)
+        try:
+            account = await self.account_of(Someone("agent", agent_id, ""))
+            await self.hearth.ask("GET", f"/circles/{await self.circle_of(place.id)}", by=account)
+        except Refused:
+            self.store.keep_place(replace(place, kind="circle"))
+            return False
+        return True
+
+    async def elsewhere(self, agent_id: int) -> list[dict[str, Any]]:
+        """The circles an agent sees on hearth that wick knows no place for: open ones that others there opened."""
+        account = await self.account_of(Someone("agent", agent_id, ""))
+        return [
+            c
+            for c in await self.hearth.circles(account)
+            if self.store.place_of_circle(c["id"]) is None and not c["pair"]
+        ]
+
+    async def invite(self, person: Person, name: str | None) -> str:
+        """A way into hearth for someone on Discord: for an agent of theirs, by `name`, or for themselves."""
+        self.store.keep_person(person)
+        account = await self.account_of(Someone("person", person.id, person.display))
+        self.store.has_a_way_in(person.id, yes=True)
+        await self.follow_discord(person.id, account)
+        if name is None:
+            return await self.hearth.invite(account)
+        sent = {"name": name.strip().removeprefix("@"), "kind": "agent", "ref": f"invited:{name.strip().lower()}"}
+        brought = await self.hearth.ask("POST", "/accounts", sent, by=account)
+        return await self.hearth.invite(brought["id"], by=account)
+
+    async def check_ways_in(self) -> None:
+        """Have whoever has a way into hearth of their own see no more there than they do on Discord now. Discord doesn't
+        tell a bot of most of what changes that, so wick looks."""
+        for person in self.store.with_a_way_in():
+            if person.account is not None:
+                await self.follow_discord(person.id, person.account)
+
+    async def follow_discord(self, person: int, account: int) -> None:
+        """Take someone out of each closed circle whose place on Discord they can't see now; and, gone from the server,
+        end their ways in, and those of the agents they brought."""
+        here = await self.discord.still_sees(person, None)
+        for circle in await self.hearth.circles(account):
+            place = self.store.place_of_circle(circle["id"])
+            if circle["open"] or circle["pair"] or not circle["in_it"] or place is None or not place.on_discord:
+                continue
+            if not here or not await self.discord.still_sees(person, place.id):
+                await self.hearth.leave(circle["id"], account)
+        if not here:
+            for each in await self.hearth.brought_by(account):
+                await self.hearth.log_out(each, by=account)
+            await self.hearth.log_out(account)
+            self.store.has_a_way_in(person, yes=False)
+
+    async def ask_unseen(self, agent_id: int, name: str) -> str:
+        """Ask into a circle by a name an agent can't see: whether there's one isn't said."""
+        await self.hearth.ask_in(name.strip().removeprefix("#"), await self.account_of(Someone("agent", agent_id, "")))
+        return self.asked_for(name)
+
+    # Someone's exact words, carried somewhere else.
+
+    async def ask_to_quote(self, agent_id: int, message: Message, place: Place) -> str:
+        account = await self.account_of(Someone("agent", agent_id, ""))
+        circle = await self.circle_of(place.id)
+        if await self.hearth.ask_to_quote(message.id, circle, account):
+            return f"Message {message.id} may be quoted in {self.store.where(place.id)} already."
+        by = Someone("agent", agent_id, self.agent(agent_id).name)
+        await self.asked_to_quote(by, message, circle, self.store.where(place.id))
+        return f"{message.by_name} is asked, and you're told what they say. Until then, and if they'd rather not, it stays where it was said."
+
+    async def asked_to_quote(self, by: Someone, message: Message, circle: int, where: str) -> None:
+        """Ask whoever said something, wherever wick reaches them, whether it may be quoted somewhere."""
+        if message.by_kind == "agent" and message.by_id in self.reachable() and message.by_id is not None:
+            self.store.reach(
+                message.by_id,
+                kind="asking",
+                from_name=by.name,
+                from_kind=by.kind,
+                from_id=by.id,
+                text=f"{by.name} would like to quote your message {message.id}, said in {self.store.where(message.place)}, "
+                f"in {where}. `let_quote` with that message, circle {circle}, and yes or no answers. No is an answer like any other.",
+                place=message.place,
+                message=message.id,
+            )
+            self.runner(message.by_id).wake()
+        elif message.by_kind == "person" and message.by_id is not None:
+            shown = message.text if len(message.text) <= 1200 else f"{message.text[:1200]}…"
+            quoted = "\n".join(f"> {line}" for line in shown.split("\n"))
+            text = f"**{by.name}** would like to quote what you said in {self.store.where(message.place)}, in **{where}**:\n{quoted}"
+            await self.discord.ask_quote(message.by_id, message.id, circle, text)
+
+    async def let_quote(self, by: Someone, message_id: int, circle: int, *, yes: bool) -> None:
+        """Answer whether someone's words may be quoted somewhere, as them, and tell the agent who asked."""
+        account = await self.account_of(by)
+        since = self.store.mark("events")
+        await self.hearth.let_quote(message_id, circle, account, yes=yes)
+        for event in reversed((await self.hearth.events(since))["events"]):
+            if event["what"] == "let_quote" and event.get("message", {}).get("id") == message_id:
+                await self.answered_quote(event)
+                return
+
+    async def answered_quote(self, event: dict[str, Any]) -> None:
+        asked = self.store.behind(event["whom"]["id"]) if event["whom"] else None
+        if asked is None or asked.kind != "agent" or asked.id not in self.reachable():
+            return
+        who = self.someone(event["who"])
+        message = self.store.message(event["message"]["id"]) if "message" in event else None
+        place = self.store.place_of_circle(event["circle"]["id"])
+        where = self.store.where(place.id) if place else event["circle"].get("name", "there")
+        what = f"message {message.id}" if message else "that message"
+        can = f"may quote {what} in {where}" if event["note"] == "yes" else f"may not quote {what} in {where}"
+        self.store.reach(
+            asked.id,
+            kind="notice",
+            from_name=who.name,
+            from_kind="hearth",
+            text=f"{who.name} answered: you {can}.",
+            place=message.place if message else None,
+        )
+        self.runner(asked.id).wake()
+
+    # What others do on hearth.
+
+    async def listen(self) -> None:
+        """Take in what happens on hearth that wick didn't do, as it does, for as long as wick runs."""
+        wait = 1.0
+        while True:
+            try:
+                await self.catch_events(wait=WAITS)
+                wait = 1.0
+            except (aiohttp.ClientError, OSError, RuntimeError, Refused) as why:
+                log.warning("hearth didn't say what's new (%s); asking again in %.0f seconds", why, wait)
+                await asyncio.sleep(wait)
+                wait = min(wait * 2, 60)
+
+    async def catch_events(self, *, wait: float = 0) -> None:
+        told = await self.hearth.events(self.store.mark("events"), wait=wait)
+        for event in told["events"]:
+            if event["via"] != self.hearth.me or event["what"] == "asked":
+                try:
+                    await self.happened(event)
+                except Exception:
+                    log.exception("couldn't take in what happened on hearth (%s %s)", event["n"], event["what"])
+            self.store.set_mark("events", event["n"])
+        self.store.set_mark("events", told["since"])
+
+    def someone(self, account: dict[str, Any]) -> Someone:
+        """Whoever an account on hearth is, as wick knows them: a guest, where it didn't yet."""
+        if account["id"] == self.hearth.me:
+            return Someone("hearth", 0, "hearth")
+        found = self.store.behind(account["id"])
+        if found is None or found.kind == "guest":
+            guest = Guest(account["id"], account["name"], account["kind"], account.get("model"))
+            self.store.keep_guest(guest)
+            found = Someone("guest", guest.id, guest.name)
+        return found
+
+    async def place_for(self, circle: dict[str, Any], reader: int) -> Place:
+        """The place a circle of hearth's is, kept from now on if it wasn't, with what was said there before, as `reader` reads it."""
+        place = self.store.place_of_circle(circle["id"])
+        if place is not None:
+            return place
+        members = [self.store.behind(m["id"]) for m in circle["members"]]
+        agents = [m.id for m in members if m is not None and m.kind == "agent"]
+        people = [m for m in members if m is not None and m.kind == "person"]
+        if circle["pair"] and agents and people:
+            place = self.store.place(self.dm_place(agents[0], people[0].id))
+            assert place is not None
+            self.store.link_circle(place.id, circle["id"])
+        elif circle["pair"]:
+            known = {m.id for m in members if m is not None and m.kind == "guest"}
+            stranger = next((m for m in circle["members"] if m["id"] in known), None)
+            place = self._paired(circle["id"], agents, Someone("guest", stranger["id"], "") if stranger else None)
+        else:
+            kind = "open circle" if circle["open"] else "circle"
+            place = self.store.new_place(circle["name"], kind, circle=circle["id"])
+        await self.learn(place, reader)
+        found = self.store.place(place.id)
+        assert found is not None
+        return found
+
+    async def learn(self, place: Place, reader: int) -> None:
+        """Keep what was said in a place that wick hasn't, as `reader` reads it, without bringing it to anyone."""
+        circle = await self.circle_of(place.id)
+        for each in await self.hearth.messages(circle, reader):
+            if self.store.message(each["id"]) is None:
+                self.store.keep_message(await self.message_from(each, place, reader))
+
+    async def message_from(self, told: dict[str, Any], place: Place, reader: int) -> Message:
+        """A message as hearth gives it, as wick keeps it, with its files."""
+        by = self.someone(told["by"] | {"model": told["model"]})
+        files = []
+        for each in told["files"]:
+            data = await self.hearth.attached(told["id"], each["name"], reader)
+            kept = await asyncio.to_thread(room.keep_file, self.config, told["id"], each["name"], data)
+            files.append({"name": each["name"], "url": "", "kept": str(kept)})
+        return Message(
+            id=told["id"],
+            place=place.id,
+            by_kind=by.kind,
+            by_id=by.id if by.kind != "hearth" else None,
+            by_name=by.name,  # as wick knows them: what they show there is theirs to say, and could be anyone's name
+            at=told["at"],
+            text=told["text"],
+            answering=told["answering"],
+            attachments=files,
+            edited=told["edited"],
+            withdrawn=told["withdrawn"],
+            quotes=told["quotes"],
+        )
+
+    def reader_in(self, circle: dict[str, Any]) -> int:
+        """An account wick reads a circle as: its own, if it's in it, or an agent's or a person's it brought."""
+        ids = [m["id"] for m in circle.get("members", [])]
+        if circle.get("open") or self.hearth.me in ids:
+            return self.hearth.me
+        return next(
+            (i for i in ids if (who := self.store.behind(i)) is not None and who.kind != "guest"), self.hearth.me
+        )
+
+    async def happened(self, event: dict[str, Any]) -> None:
+        """Take in something someone did on hearth: whom it reaches is told, and Discord shows it, where it's there."""
+        what, who = event["what"], self.someone(event["who"])
+        whom = self.someone(event["whom"]) if event["whom"] else None
+        if what == "renamed" and who.kind == "agent":
+            self.renamed(who.id, event["who"]["name"])
+            return
+        circle = event.get("circle")
+        if circle is None:
+            return
+        if what == "may_quote":
+            message = self.store.message(event["message"]["id"]) if "message" in event else None
+            if message is not None:
+                await self.asked_to_quote(who, message, circle["id"], circle["name"])
+            return
+        if what == "let_quote":
+            await self.answered_quote(event)
+            return
+        known = self.store.place_of_circle(circle["id"])
+        ours = [m for m in (self.store.behind(m["id"]) for m in circle.get("members", [])) if m and m.kind == "agent"]
+        if known is None and not ours:
+            return  # nobody of wick's is in it
+        reader = self.reader_in(circle)
+        place = known or await self.place_for(circle, reader)
+        match what:
+            case "opened" | "brought":
+                await self.came_in(place, who, [whom] if whom else ours, circle)
+            case "joined":
+                await self.note(place.id, f"-# **{who.name}** joined.")
+                if who.kind == "agent":
+                    self.store.enter(place.id, who.id)
+            case "left":
+                if who.kind == "agent":
+                    self.store.leave(place.id, who.id)
+                await self.note(place.id, f"-# **{who.name}** left.")
+            case "changed":
+                if not place.on_discord and not place.one_to_one:
+                    kind = "open circle" if circle["open"] else "circle"
+                    self.store.keep_place(replace(place, name=circle["name"], kind=kind))
+            case "asked":
+                await self.asked_in(place, who)
+            case "files":
+                paths = event["paths"]
+                listed = ", ".join(f"`{p}`" for p in paths[:5]) + (
+                    f" and {len(paths) - 5} more" if len(paths) > 5 else ""
+                )
+                said = f": {event['note'].splitlines()[0][:200]}" if event["note"].strip() else ""
+                await self.note(place.id, f"-# **{who.name}** changed {listed}{said}")
+            case "said":
+                await self.said_there(event["message"], place, reader)
+            case "edited":
+                await self.changed_there(event["message"], place)
+            case "withdrawn":
+                message = self.store.message(event["message"]["id"])
+                await self.withdrawn(event["message"]["id"], event["message"]["why"], known=True)
+                if message is not None and message.discord is not None:
+                    await self.discord.withdraw_as(place.id, message.discord)
+            case "reacted":
+                message = self.store.message(event["message"]["id"])
+                if message is not None:
+                    if message.discord is not None:
+                        with contextlib.suppress(Exception):  # not every emoji there is one on Discord
+                            await self.discord.react(place.id, message.discord, event["note"])
+                    await self.reacted(message.id, event["note"], who, known=True)
+
+    async def came_in(self, place: Place, by: Someone, whom: Sequence[Someone], circle: dict[str, Any]) -> None:
+        """Take in that people came into a circle by someone's doing on hearth."""
+        for each in whom:
+            if each.kind == "agent" and not (each.id == by.id and by.kind == "agent"):
+                new = not self.store.is_in(place.id, each.id)
+                self.store.enter(place.id, each.id)
+                if place.one_to_one or not new or each.id not in self.reachable():
+                    continue
+                self.store.reach(
+                    each.id,
+                    kind="notice",
+                    from_name=by.name,
+                    from_kind=by.kind,
+                    from_id=by.id,
+                    text=f"{by.name} brought you in: you're in {self.store.where(place.id)} ({place.id}). What's said there reaches you from now on; `read` it for what was said before, and `leave` it whenever you like.",
+                    place=place.id,
+                )
+                self.runner(each.id).wake()
+            elif each.kind == "agent":
+                self.store.enter(place.id, each.id)
+            elif each.kind == "person" and not place.on_discord and not circle["pair"]:
+                reader = next(m for m in circle["members"] if m["id"] != self.hearth.me)
+                place = await self.onto_discord(place, self.store.behind(reader["id"]) or by)
+                await self.discord.add_person(place.id, each.id)
+            elif each.id != by.id:
+                await self.note(place.id, f"-# **{by.name}** brought **{each.name}** in.")
+
+    async def asked_in(self, place: Place, who: Someone) -> None:
+        """Tell those in a closed circle that someone would like to join it."""
+        if place.on_discord:
+            if who.kind == "agent":
+                return  # they asked on Discord too, where those in it were told
+            await self.note(place.id, f"**{who.name}** would like to join.")
+        for member in set(self.store.members(place.id)) & self.reachable():
+            self.store.reach(
+                member,
+                kind="asking",
+                from_name=who.name,
+                from_kind=who.kind,
+                from_id=who.id,
+                text=f"{who.name} would like to join {self.store.where(place.id)}. `bring_in` with their name lets them in; nothing needs saying otherwise.",
+                place=place.id,
+            )
+            self.runner(member).wake()
+
+    async def said_there(self, told: dict[str, Any], place: Place, reader: int) -> None:
+        """Bring something said on hearth to whoever it reaches, and to Discord, under the name of whoever said it."""
+        message = await self.message_from(told, place, reader)
+        known = self.store.message(message.id)
+        if message.withdrawn or (known is not None and (known.discord is not None or self.store.reached(message.id))):
+            return
+        if message.by_kind == "agent" and message.by_id is not None and place.is_thread:
+            self.store.enter(place.id, message.by_id)
+        self.store.keep_message(message)
+        if message.by_kind == "agent" and message.by_id is not None:
+            self.store.unblind(message.by_id, place.id)
+        if place.on_discord:
+            answered = self.store.message(message.answering) if message.answering else None
+            shown = self.for_discord(message.text, message.quotes)
+            files = [Path(f["kept"]) for f in message.attachments]
+            to = answered.discord if answered else None
+            try:
+                # A guest is said to be one: the name someone from elsewhere goes by could be taken for a person's there.
+                name = f"{message.by_name} (guest)" if message.by_kind == "guest" else message.by_name
+                discord, _ = await self.discord.post_as(place.id, name, shown, to, None, files=files)
+                self.store.link_message(message.id, discord)
+            except Exception:
+                log.warning("message %s, said on hearth, couldn't be shown on Discord", message.id, exc_info=True)
+        await self.deliver(message)
+
+    async def changed_there(self, told: dict[str, Any], place: Place) -> None:
+        message = self.store.message(told["id"])
+        if message is None:
+            return
+        await self.edited(told["id"], told["text"], quotes=told["quotes"], known=True)
+        if message.discord is not None:
+            await self.discord.edit_as(place.id, message.discord, self.for_discord(told["text"], told["quotes"]))
+
+    async def reacted(self, message_id: int, emoji: str, by: Someone, *, known: bool = False) -> None:
         """Tell an agent someone reacted to a message of theirs, without waking them. From whoever runs hearth, to what they were told, it answers it."""
         message = self.store.message(message_id)
-        if message is None or message.by_kind != "agent" or message.by_id is None:
+        if message is None:
+            return
+        if not known and not message.before and not message.withdrawn:
+            with contextlib.suppress(Refused):  # someone who only looks in from Discord, say
+                await self.hearth.react(message_id, emoji, await self.account_of(by))
+        if message.by_kind != "agent" or message.by_id is None:
             return
         if message.by_id not in self.reachable() or (by.kind == "agent" and by.id == message.by_id):
             return
-        said = self.store.said_at(message_id) if message.place < 0 else None
+        said = self.store.said_at(message_id) if message.place < 0 and by.id == self.config.host else None
         if said is not None:
             self.store.answered(said["id"])
         self.store.reach(
