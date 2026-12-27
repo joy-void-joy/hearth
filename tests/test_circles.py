@@ -210,13 +210,14 @@ async def test_words_go_elsewhere_once_whoever_said_them_agrees_and_leave_if_the
     await call(hub, ada, "send", place="#general", text=quote)
     carried = posted(hub)[-1][2]
     assert carried == "As Ben put it: \n> I half expected it.\n> — Ben"
-    rendered = render([i for i in hub.store.unread(kit) if i.kind == "message"], hub.store)
+    items = [i for i in hub.store.unread(kit) if i.kind == "message"]
+    rendered = render(items, hub.store, await hub.as_read_by(kit, [i.message or 0 for i in items]))
     assert f'<quote message="{private}" from="Ben"' in rendered and "I half expected it.</quote>" in rendered
     await hub.withdrawn(private)
     assert "taken back" in hub.discord.edits[-1][2] and "expected" not in hub.discord.edits[-1][2]  # type: ignore[attr-defined]
     read = await call(hub, kit, "read", place="#general")
     assert "expected" not in read and "gone=" in read
-    late = runner(hub, kit).take(hub.store.unread(kit))  # what reached them, and they hadn't read
+    late = await runner(hub, kit).take(hub.store.unread(kit))  # what reached them, and they hadn't read
     assert "expected" not in late.split("As Ben put it")[1] and "half" not in late.split("As Ben put it")[1]
 
 

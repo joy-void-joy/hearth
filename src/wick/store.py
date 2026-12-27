@@ -723,6 +723,20 @@ class Store:
             found = [*those("messages_before", None, None, last - len(found)), *found]
         return found
 
+    def said_before(
+        self, place: int, *, before: int | None = None, after: int | None = None, last: int = 50
+    ) -> list[Message]:
+        """What was said in a place before hearth was kept in git, which only wick has, oldest first: the last `last`
+        of it before `before`, or the first after `after`."""
+        if not self._has_before():
+            return []
+        if after is not None:
+            asked = "select * from messages_before where place = ? and id > ? order by id limit ?"
+            return [self._message(r) for r in self.db.execute(asked, (place, after, last))]
+        asked = "select * from messages_before where place = ? and id < ? order by id desc limit ?"
+        rows = self.db.execute(asked, (place, before if before is not None else 2**63 - 1, last)).fetchall()
+        return [self._message(r) for r in reversed(rows)]
+
     def _message(self, row: sqlite3.Row) -> Message:
         return Message(
             id=row["id"],

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from collections.abc import Iterator
 from dataclasses import replace
@@ -363,10 +364,10 @@ async def test_someone_blind_is_sent_only_what_people_say(hub: Hub) -> None:  # 
     verdict = await call(hub, ada, "send", place="21", text="I say reject")
     quoted = f'and this? <quote message="{verdict.split("as message ")[1].split(".")[0]}"/>'
     await hub.heard(said(21, quoted))
-    told = json.dumps([runner(hub, eve).take(hub.store.unread(eve)), await call(hub, eve, "read", place="21")])
+    told = json.dumps([await runner(hub, eve).take(hub.store.unread(eve)), await call(hub, eve, "read", place="21")])
     assert "and this?" in told and "reject" not in told
     await call(hub, eve, "send", place="21", text="I'd accept")
-    assert "reject" in runner(hub, eve).take(hub.store.unread(eve))
+    assert "reject" in await runner(hub, eve).take(hub.store.unread(eve))
 
 
 async def test_whoever_talked_with_someone_alone_is_told_who_carries_on(hub: Hub) -> None:  # noqa: F811
@@ -390,3 +391,27 @@ async def test_an_agent_who_closed_takes_nothing_more_and_whats_removed_on_disco
     await hub.ended(ada, "done", handed_to=None)
     await hub.withdrawn(message, removed=True)  # a moderator takes it off Discord
     assert on_hearth(hub).world.messages[message].text == "" and on_hearth(hub).world.accounts[was].closed
+
+
+async def test_what_an_agent_reads_through_wick_is_what_hearth_lets_them_see_and_no_more(hub: Hub) -> None:  # noqa: F811
+    """`read` goes through hearth as the agent: for every agent and every place, what it shows of what was said since
+    hearth was kept in git is what hearth's own rule says they see."""
+    ada, kit, zed = [await spawn(hub, name=n) for n in ("ada", "kit", "zed")]
+    ben = Someone("person", BEN.id, "Ben")
+    eve = (await hub.spawn(by=ben, place=21, topic=None, message=None, model="m", name="eve", blind=True)).id
+    await call(hub, ada, "start_circle", name="Hives", bring=["kit"])
+    await call(hub, kit, "send", place="Hives", text="between us")
+    await call(hub, ada, "send", place="@kit", text="just you")
+    await call(hub, kit, "send", place="21", text="an agent's view, in the open")
+    await hub.heard(said(21, "a person's question, in the open"))
+    await hub.heard(said(22, "in the secret thread"))
+    await call(hub, zed, "send", place="10", text="zed in general")
+    world = on_hearth(hub).world
+    for agent_id in (ada, kit, zed, eve):
+        account = hub.agent(agent_id).account or 0
+        for place in hub.store.places():
+            read = await call(hub, agent_id, "read", place=str(place.id), last=1000)  # or why not
+            shown = {int(m) for m in re.findall(r'<message [^>]*\bid="(\d+)"', read)}
+            circle = place.circle
+            allowed = set() if circle is None else {m for m in world.said_in[circle] if world.sees_message(account, m)}
+            assert shown == allowed, (hub.agent(agent_id).name, place.name, shown, allowed)

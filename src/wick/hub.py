@@ -50,7 +50,7 @@ import re
 import tempfile
 import time
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -1390,6 +1390,69 @@ class Hub:
             gone = await self.hearth.end(agent.account, closed=agent.closed)
             for told in gone.get("told_host", []):
                 await self.show_to_host(told)
+
+    async def read_as(
+        self, agent_id: int, place: Place, *, before: int | None = None, after: int | None = None, last: int = 50
+    ) -> tuple[list[Message], dict[str, int] | None]:
+        """What was said in a place, as hearth shows it to an agent, oldest first: the last `last` of it before
+        `before`, or the first after `after`. What was said before hearth was kept in git, which only wick has, comes
+        before the rest. Also whether they're blind there, and how much they don't see yet."""
+        account = await self.account_of(Someone("agent", agent_id, ""))
+        circle = await self.circle_of(place.id)
+        old = self.store.message(after if after is not None else before or 0)
+        from_before = old is not None and old.before
+
+        async def since_git(**query: int | None) -> list[Message]:
+            told = await self.hearth.ask(
+                "GET", f"/circles/{circle}/messages", by=account, query={**query, "last": query.get("last") or last}
+            )
+            return [await self.as_kept(each, place, account) for each in told]
+
+        if after is not None and from_before:
+            found = self.store.said_before(place.id, after=after, last=last)
+            found += await since_git(after=0, last=last - len(found)) if len(found) < last else []
+        elif after is not None:
+            found = await since_git(after=after)
+        elif before is not None and from_before:
+            found = self.store.said_before(place.id, before=before, last=last)
+        else:
+            found = await since_git(before=before)
+            if len(found) < last:
+                found = [*self.store.said_before(place.id, last=last - len(found)), *found]
+        blind = (await self.hearth.circle(circle, account))["blind"]
+        return found, blind
+
+    async def as_kept(self, told: dict[str, Any], place: Place, reader: int) -> Message:
+        """A message as hearth shows it to someone, with the files wick keeps of it."""
+        known = self.store.message(told["id"])
+        if known is None or (told["files"] and not known.attachments):
+            return await self.message_from(told, place, reader)
+        by = self.someone(told["by"] | {"model": told["model"]})
+        return replace(
+            known,
+            by_kind=by.kind,
+            by_id=by.id if by.kind != "hearth" else None,
+            text=told["text"],
+            quotes=told["quotes"],
+            edited=told["edited"],
+            withdrawn=told["withdrawn"],
+            attachments=known.attachments if told["files"] else (),
+        )
+
+    async def as_read_by(self, agent_id: int, messages: Iterable[int]) -> dict[int, dict[str, Any]]:
+        """Messages as hearth shows them to an agent, by their ids, quotes and all: but for those it doesn't show
+        them, or never had."""
+        account = self.agent(agent_id).account
+        found: dict[int, dict[str, Any]] = {}
+        for each in set(messages) if account is not None else ():
+            try:
+                found[each] = await self.hearth.message(each, account or 0)
+            except Refused:
+                continue
+            except aiohttp.ClientError, OSError, RuntimeError:
+                log.warning("couldn't ask hearth how message %s reads to agent %s", each, agent_id, exc_info=True)
+                break
+        return found
 
     async def heed(self, agent_id: int, **parts: Any) -> dict[str, Any]:
         """Change how what's told reaches an agent, on hearth, which keeps it: what waited and may come now, comes."""

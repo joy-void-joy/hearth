@@ -186,13 +186,15 @@ class Runner:
         """What's unread: what their `quiet` holds back, hearth keeps until they lift it."""
         return self.store.unread(self.id)
 
-    def take(self, items: list[Item]) -> str:
-        """Give them what reached them: marked read, with the files of each message put in their home."""
+    async def take(self, items: list[Item]) -> str:
+        """Give them what reached them: marked read, with the files of each message put in their home, and each as
+        hearth shows it to them, quotes and all."""
         self.store.mark_read(items)
         for item in items:
             if item.kind == "message" and item.message is not None and (message := self.store.message(item.message)):
                 room.give_files(self.hub.config, self.id, message.id, message.attachments)
-        return render(items, self.store)
+        read = await self.hub.as_read_by(self.id, [i.message for i in items if i.kind == "message" and i.message])
+        return render(items, self.store, read)
 
     def where_words_go(self) -> str:
         agent = self.store.agent(self.id)
@@ -522,7 +524,7 @@ class Runner:
         self.answered.clear()
         self.store.update_agent(self.id, state="running")
         try:
-            await self.ask(client, f"{self.take(items)}\n\n{self.where_words_go()}", asked)
+            await self.ask(client, f"{await self.take(items)}\n\n{self.where_words_go()}", asked)
             reader = self.reader
             assert reader is not None
             waiting = asyncio.ensure_future(self.answered.wait())
@@ -614,7 +616,7 @@ class Runner:
         items = self.deliverable()
         if not items:
             return {}
-        given = f"{self.take(items)}\n\n{self.where_words_go()}"
+        given = f"{await self.take(items)}\n\n{self.where_words_go()}"
         return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": given}}  # type: ignore[return-value]
 
     async def wait_inbox(self, who: dict[str, str], within: float | None) -> str:
@@ -623,7 +625,7 @@ class Runner:
         while True:
             items = self.deliverable()
             if any(i.wakes and (not who or i.from_key in who) for i in items):
-                return f"{self.take(items)}\n\n{self.where_words_go()}"
+                return f"{await self.take(items)}\n\n{self.where_words_go()}"
             self.stop_typing()  # they're waiting on someone else's words now
             self.arrived.clear()
             timeout = None if deadline is None else max(0.0, deadline - time.monotonic())

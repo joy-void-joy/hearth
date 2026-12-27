@@ -155,7 +155,15 @@ class Hearth:
             "within": circle.within if circle.within and self.world.sees(viewer, circle.within) else None,
             "members": [{"id": m, "name": accounts[m].name} for m in circle.members],
             "in_it": viewer in circle.members,
+            "blind": self.blind(circle, viewer),
         }
+
+    def blind(self, circle: Circle, viewer: int) -> dict[str, int] | None:
+        """Whether someone is blind in a circle, and how much is theirs to read there once they've spoken."""
+        since = self.world.blind_in(viewer, circle.id)
+        if since is None:
+            return None
+        return {"unseen": len(self.world.came_while_blind(viewer, circle.id, since, self.world.next_id))}
 
     def message(self, message: Message, viewer: int) -> dict[str, Any]:
         author = self.world.accounts[message.by]

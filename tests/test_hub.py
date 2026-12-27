@@ -940,9 +940,9 @@ async def test_whats_taken_back_before_its_read_reaches_nobody(hub: Hub) -> None
     message = said(21, "my address is 12 Elm St")
     id_ = await hub.heard(message)
     await hub.edited(id_, "my address is 14 Elm St")
-    runner(hub, kit).take(runner(hub, kit).deliverable())  # kit read it, ada hasn't
+    await runner(hub, kit).take(runner(hub, kit).deliverable())  # kit read it, ada hasn't
     await hub.withdrawn(id_)
-    given = runner(hub, ada).take(runner(hub, ada).deliverable())
+    given = await runner(hub, ada).take(runner(hub, ada).deliverable())
     assert "Elm" not in given and "before you read it" in given
     assert any("stays only in what you remember" in n for n in notices(hub, kit))
     kept = hub.store.db.execute("select text from inbox").fetchall()
@@ -1491,7 +1491,7 @@ async def test_files_people_attach_are_kept_given_to_whoever_reads_them_and_show
         {"name": "film.mp4", "url": "https://cdn.example/f", "type": "video/mp4"},
     ]
     heard = await hub.heard(dataclasses.replace(message, attachments=attached))
-    shown = runner(hub, ada).take(hub.store.unread(ada))
+    shown = await runner(hub, ada).take(hub.store.unread(ada))
     home = room.home_of(hub.config, ada) / "attachments" / str(heard)
     assert (home / "message.txt").read_text().startswith("Arthur's notes")
     assert (home / "board.png").is_file()

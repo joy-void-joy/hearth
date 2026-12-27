@@ -26,7 +26,7 @@ from claude_agent_sdk.types import McpSdkServerConfig
 
 from wick import room
 from wick.config import EFFORTS, harness_of
-from wick.guide import escaped, files_shown, handle_of, worded
+from wick.guide import as_given, escaped, files_shown, handle_of
 from wick.hearth import Refused
 from wick.store import Message, Place, Someone
 
@@ -271,21 +271,14 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
     )
     async def read(args: dict[str, Any]) -> str:
         place = await place_of(args["place"])
-        since = store.blind_since(me, place.id)
         before = id_of(args["before"]) if args.get("before") else None
         after = id_of(args["after"]) if args.get("after") else None
-        if since is not None:
-            after = max(after or 0, since - 1)
-        messages = store.messages(place.id, before=before, after=after, last=int(args.get("last") or 50))
-        unseen = 0
-        if since is not None:
-            seen = [m for m in messages if m.by_kind == "person" or (m.by_kind == "agent" and m.by_id == me)]
-            unseen = sum(1 for m in messages if m.by_kind in {"agent", "guest"} and m not in seen)
-            messages = seen
+        last = int(args.get("last") or 50)
+        messages, unseen = await hub.read_as(me, place, before=before, after=after, last=last)
         blind = (
-            f"You're blind here, as asked: what was said before you came, and {unseen} message(s) from other agents "
-            "since, are yours to read once you've said something here.\n\n"
-            if since is not None
+            f"You're blind here, as asked: what was said before you came, and {unseen['unseen']} message(s) from other "
+            "agents since, are yours to read once you've said something here.\n\n"
+            if unseen is not None
             else ""
         )
         if not messages:
@@ -304,7 +297,7 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
             room.give_files(hub.config, me, m.id, m.attachments)
             files = files_shown(m.id, m.attachments)
             out.append(
-                f'<message from="{escaped(m.by_name)}"{handle} kind="{m.by_kind}" id="{m.id}" at="{m.at}"{answering}{edited}>\n{worded(m, store, me)}{files}\n</message>'
+                f'<message from="{escaped(m.by_name)}"{handle} kind="{m.by_kind}" id="{m.id}" at="{m.at}"{answering}{edited}>\n{as_given(m.text, m.quotes)}{files}\n</message>'
             )
         return "\n\n".join(out)
 
@@ -580,7 +573,7 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
         await hub.heed(me, quiet=[str(await hub.account_of(s)) for s in found])
         waited = runner.deliverable()
         held = f"Quiet: {', '.join(sorted(s.name for s in found))}." if found else "Nothing is quieted."
-        return "\n\n".join([held, runner.take(waited)]) if waited else held
+        return "\n\n".join([held, await runner.take(waited)]) if waited else held
 
     @tooled(
         "sleep_through",

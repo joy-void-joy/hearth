@@ -8,11 +8,11 @@ tool does is in the tool.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from wick import room
-from wick.store import Item, Message, Person, Store
+from wick.store import Item, Person, Store
 
 GUIDE = """\
 # hearth
@@ -200,19 +200,25 @@ def handle_of(store: Store, kind: str, someone: int | None, name: str) -> str:
     return f' handle="{escaped(person.handle)}"' if person and person.handle.lower() != name.lower() else ""
 
 
-def worded(message: Message, store: Store, reader: int) -> str:
-    """What a message says, as it's shown between tags, its quotes filled in with the words they stand for: but for
-    words said where the reader can't read, which whoever said them didn't agree to have quoted there."""
+def as_given(text: str, quotes: Sequence[Mapping[str, Any]]) -> str:
+    """What a message says, as it's shown between tags, its quotes filled in as hearth gave them to whoever reads it:
+    the words they stand for, or that those are gone, or said where the reader can't read."""
     out, at = [], 0
-    blind = store.blind_since(reader, message.place) is not None
-    for each in message.quotes:
-        start = message.text.find(each["tag"], at)
+    for each in quotes:
+        start = text.find(each["tag"], at)
         if start < 0:
             continue
-        out.append(written(message.text[at:start]))
+        out.append(written(text[at:start]))
         at = start + len(each["tag"])
-        out.append(quote_shown(each, store, reader) if not blind else UNSEEN)
-    return "".join([*out, written(message.text[at:])])
+        if "words" in each:
+            told = f'message="{each["message"]}" from="{escaped(each["from"])}" at="{each["at"]}"'
+            told += f' source="{escaped(each["source"])}"' if each.get("source") else ""
+            out.append(f"<quote {told}>{written(each['words'])}</quote>")
+        elif "gone" in each:
+            out.append(f'<quote message="{each["message"]}" gone="those words were taken back or changed"/>')
+        else:
+            out.append(UNSEEN)
+    return "".join([*out, written(text[at:])])
 
 
 UNSEEN = '<quote unseen="said where you can\'t read"/>'
@@ -221,19 +227,6 @@ UNSEEN = '<quote unseen="said where you can\'t read"/>'
 def bare(text: str) -> str:
     """Words with the quotes in them naming a message, and none of its words."""
     return re.sub(r'<quote\s+message="(\d+)"[^<>]*/>', r'<quote message="\1"/>', text)
-
-
-def quote_shown(quote: dict[str, Any], store: Store, reader: int) -> str:
-    if "words" in quote:
-        place = store.place_of_circle(quote.get("circle") or 0)
-        blind = place is not None and store.blind_since(reader, place.id) is not None
-        if not blind and (quote["everyone"] or (place is not None and store.is_in(place.id, reader))):
-            told = f'message="{quote["message"]}" from="{escaped(quote["from"])}" at="{quote["at"]}"'
-            told += f' source="{escaped(quote["source"])}"' if quote.get("source") else ""
-            return f"<quote {told}>{written(quote['words'])}</quote>"
-    if "gone" in quote:
-        return f'<quote message="{quote["message"]}" gone="those words were taken back or changed"/>'
-    return UNSEEN
 
 
 def files_shown(message_id: int, attachments: Iterable[dict[str, str]]) -> str:
@@ -255,8 +248,10 @@ def files_shown(message_id: int, attachments: Iterable[dict[str, str]]) -> str:
     return "".join(out)
 
 
-def render(items: Iterable[Item], store: Store) -> str:
-    """What reached an agent, each item a tag saying whose it is, where and when."""
+def render(items: Iterable[Item], store: Store, read: Mapping[int, Mapping[str, Any]] | None = None) -> str:
+    """What reached an agent, each item a tag saying whose it is, where and when. `read` is each message as hearth
+    shows it to them, its quotes as they may read them: one it doesn't show them, or that changed since, is its
+    words alone."""
     out: list[str] = []
     for item in items:
         where = f' where="{escaped(store.where(item.place))}" place="{item.place}"' if item.place is not None else ""
@@ -266,9 +261,15 @@ def render(items: Iterable[Item], store: Store) -> str:
                 answering = f' answering="{message.answering}"' if message and message.answering else ""
                 files = files_shown(message.id, message.attachments) if message else ""
                 handle = handle_of(store, item.from_kind, item.from_id, item.from_name)
+                shown = (read or {}).get(item.message or 0)
+                words = (
+                    as_given(shown["text"], shown["quotes"])
+                    if shown is not None and bare(shown["text"]) == bare(item.text)
+                    else written(bare(item.text))
+                )
                 out.append(
                     f'<message from="{escaped(item.from_name)}"{handle} kind="{item.from_kind}"{where} id="{item.message}" at="{item.at}"{answering}>\n'
-                    f"{worded(message, store, item.agent) if message and message.text == item.text else written(bare(item.text))}{files}\n</message>"
+                    f"{words}{files}\n</message>"
                 )
             case "edited":
                 handle = handle_of(store, item.from_kind, item.from_id, item.from_name)
