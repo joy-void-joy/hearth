@@ -657,6 +657,57 @@ async def test_the_door_carries_git_as_them_and_no_login_of_anyone_elses(hub: Hu
     await door.close()
 
 
+async def test_what_an_agent_serves_reaches_those_they_show_it_to_through_their_own_door(
+    hub: Hub,  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aiohttp import web
+
+    ada, kit, zed = [await spawn(hub, place=21, name=n) for n in ("ada", "kit", "zed")]
+    await call(hub, ada, "start_circle", name="Bees", bring=["kit"])
+
+    async def served(request: web.Request) -> web.Response:
+        return web.json_response({"path": request.path_qs, "visitor": request.headers.get("X-Hearth-Visitor")})
+
+    room_of_ada = web.AppRunner(web.Application())
+    room_of_ada.app.router.add_route("*", "/{tail:.*}", served)
+    await room_of_ada.setup()
+    site = web.TCPSite(room_of_ada, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+    monkeypatch.setattr("wick.room.web_port", lambda agent_id: port if agent_id == ada else None)
+
+    async def ask(visitor: int, url: str, **headers: str) -> tuple[int, Any]:
+        door = Door(
+            hub.hearth.socket,
+            tmp_path / f"pipes-{visitor}",
+            lambda: hub.login_of(visitor),
+            lambda request, name, path: hub.visit(visitor, request, name, path),
+        )
+        await door.open()
+        connector = aiohttp.UnixConnector(str(tmp_path / f"pipes-{visitor}" / "hearth.sock"))
+        try:
+            async with aiohttp.ClientSession(connector=connector) as inside, inside.get(url, headers=headers) as answer:
+                body = await answer.json() if answer.content_type == "application/json" else await answer.text()
+                return answer.status, body
+        finally:
+            await door.close()
+
+    status, said = await ask(kit, "http://hearth/hives?n=1", Host="ada.localhost:5810")
+    assert status == 403 and "isn't shown to you" in said
+    assert "Whoever sees what's made in Bees" in await call(hub, ada, "show_served", place="Bees")
+    status, said = await ask(kit, "http://hearth/hives?n=1", Host="ada.localhost:5810", **{"X-Hearth-Visitor": "ada"})
+    assert (status, said) == (200, {"path": "/hives?n=1", "visitor": "kit"})
+    assert (await ask(kit, "http://hearth/served/ada/mcp"))[1] == {"path": "/mcp", "visitor": "kit"}
+    assert (await ask(zed, "http://hearth/", Host="ada.localhost"))[0] == 403  # not in Bees
+    status, said = await ask(kit, "http://hearth/me")
+    assert status == 200 and said["name"] == "kit"  # the rest is hearth, as ever
+    assert "isn't shown" in await call(hub, ada, "show_served", place="Bees", shown=False)
+    assert (await ask(kit, "http://hearth/", Host="ada.localhost"))[0] == 403
+    await room_of_ada.cleanup()
+
+
 @in_podman
 async def test_a_room_made_before_is_made_again_with_what_was_in_it_and_reaches_hearth(
     hub: Hub,  # noqa: F811

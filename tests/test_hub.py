@@ -913,10 +913,11 @@ async def test_what_an_agent_serves_is_seen_at_their_name_on_localhost(
             assert empty.status == 502 and "Nothing serves in ada's room" in await empty.text()
 
 
-def test_the_guide_says_where_what_they_serve_is_seen_only_when_it_is() -> None:
+def test_the_guide_says_where_what_they_serve_is_seen_and_by_whom() -> None:
     told = guide(host=LOU, warn_at=1, last_warning_at=1, web="http://<your name>.localhost")
-    assert "Lou sees in their browser at `http://<your name>.localhost`" in told
-    assert "port 8000" not in guide(host=LOU, warn_at=1, last_warning_at=1)
+    assert "Lou sees it in their browser at `http://<your name>.localhost`, and nobody else does until" in told
+    alone = guide(host=LOU, warn_at=1, last_warning_at=1)
+    assert "Lou can reach it on their machine, and nobody else does until you `show_served` it" in alone
 
 
 # Taking words back.

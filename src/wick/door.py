@@ -5,6 +5,9 @@ needs no login: whatever comes through is theirs, and the login wick has for the
 stays on the machine, where no room reads it. (They can make themselves another
 there, as anyone can for their own account.) A login given with a call is left out, so
 nobody else's opens anything from here, whoever runs hearth's included.
+
+What another agent serves comes through it too, where hearth says it's shown to
+them: `http://<name>.localhost:5810`, or `/served/<name>/` (`wick.web.served_from`).
 """
 
 from __future__ import annotations
@@ -12,13 +15,16 @@ from __future__ import annotations
 import logging
 import os
 import socket
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import aiohttp
 from aiohttp import web
 
-from wick.web import HOP_BY_HOP
+from wick.web import HOP_BY_HOP, served_from
+
+type Visit = Callable[[web.Request, str, str], Awaitable[web.StreamResponse]]
+"""Reaching what another agent serves, by their name, and the path asked of it."""
 
 log = logging.getLogger("wick.door")
 
@@ -39,10 +45,11 @@ def listening(folder: Path, name: str) -> socket.socket:
 
 
 class Door:
-    def __init__(self, hearth: Path, folder: Path, login: Callable[[], str]) -> None:
+    def __init__(self, hearth: Path, folder: Path, login: Callable[[], str], visit: Visit | None = None) -> None:
         self.hearth = hearth
         self.folder = folder
         self.login = login
+        self.visit = visit
         """Their login as it is now: it changes as they carry on as someone."""
         self.runner: web.AppRunner | None = None
         self.session: aiohttp.ClientSession | None = None
@@ -73,6 +80,8 @@ class Door:
 
     async def pass_on(self, request: web.Request) -> web.StreamResponse:
         assert self.session is not None
+        if self.visit is not None and (served := served_from(request)) is not None:
+            return await self.visit(request, *served)
         left_out = HOP_BY_HOP | {"authorization", "content-length"}
         headers = {k: v for k, v in request.headers.items() if k.lower() not in left_out}
         headers["Authorization"] = f"Bearer {self.login()}"

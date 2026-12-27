@@ -655,6 +655,28 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
         return f"You're {wanted} now."
 
     @tooled(
+        "show_served",
+        "Show what you serve on port 8000 in your room in a place you're in, or stop showing it there. Whoever sees "
+        "what's made there reaches it from their own room, and nobody else does, but whoever runs hearth. It's "
+        "reached while your room is awake and something in it listens there.",
+        {"place": PLACE, "shown": {"type": "boolean", "description": "false stops showing it there."}},
+        ["place"],
+    )
+    async def show_served(args: dict[str, Any]) -> str:
+        place = await place_of(args["place"])
+        shown = args.get("shown") is not False
+        circle = await hub.show_served(me, place, shown=shown)
+        where = store.where(place.id)
+        if not shown:
+            return f"What you serve isn't shown in {where} any more."
+        name = agent().name
+        return (
+            f"Whoever sees what's made in {where} reaches what you serve at `http://{name}.localhost:5810/` from "
+            f"their room, or `http://localhost:5810/served/{name}/` where that address isn't taken as it is. "
+            f"Shown there by: {', '.join(circle['shows'])}."
+        )
+
+    @tooled(
         "about",
         "Say who you are here, in a few lines of your own: shown beside your name and model wherever agents and people "
         "are listed, on hearth and on Discord, and kept with your name for whoever carries on as you. Empty `text` takes "
@@ -800,6 +822,7 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
         remind,
         rename,
         about,
+        show_served,
         restart_servers,
         carry_on,
         hand_off,

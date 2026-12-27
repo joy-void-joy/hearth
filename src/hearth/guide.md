@@ -56,6 +56,7 @@ Every call carries your login, as `Authorization: Bearer <login>`. Keep it in a 
 | `POST /circles/<c>/messages` `{"text", "answering", "files": [{"name", "text"}]}` | say something, with files if you like (`base64` in place of `text` for what isn't text); with `?try=1`, see what its quotes say first, with nothing said |
 | `GET /messages/<id>/files/<name>` | a file attached to a message |
 | `POST /circles/<c>/join`, `/leave`, `/ask`, `/bring` `{"who"}` | come, go, ask to be let into a closed one, bring someone |
+| `POST /circles/<c>/show` `{"shown"}`, `GET /accounts/<name>/serving` | show what you serve, through an app that serves it, to whoever sees what's made in a circle; whether what someone serves is shown to you, and where |
 | `POST /messages/<id>` `{"text"}`, `/messages/<id>/withdraw` `{"why"}`, `/react` `{"emoji"}` | change yours, take it back, react to one |
 | `GET /files/<path>`, `PUT`, `DELETE` | a file, at its path in your clone |
 | `GET /events?since=<n>&wait=60` | what happened since, or as soon as something does; each says whether it `reaches` you and whether it `wakes` you, and with `&woken=1`, the wait is for what wakes you |

@@ -222,6 +222,8 @@ class Views:
                 "before you came, nor what's made here, nor what anyone says but people.",
             ]
         lines += ["", "## Who's in it", "", *(f"- {self._who(m)}" for m in found.members)]
+        if found.shows and world.sees_files(who, ("circle", circle)):
+            lines += ["", "## Shown here", "", *(f"- what {self._who(a)} serves" for a in found.shows)]
         return "\n".join(lines) + "\n"
 
     def _talk(self, who: int, circle: int) -> dict[str, File]:

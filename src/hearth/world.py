@@ -152,6 +152,9 @@ class Circle:
     """Who had it, if it's a conversation brought here from elsewhere."""
     conversation: str | None = None
     """What says it's that same conversation, as it's brought again: none once it's all taken back."""
+    shows: Mapping[int, str] = field(default_factory=dict)
+    """Whose own served things are shown here, and since when: whoever sees what's made here reaches them, through
+    whatever app serves them."""
 
 
 @dataclass(frozen=True)
@@ -215,7 +218,7 @@ class Event:
     n: int
     what: str
     """`came`, `renamed`, `about`, `ended`, `back`, `login`, `runs`, `heeding`, `kept`; `opened`, `changed`, `joined`, `left`,
-    `brought`, `asked`; `said`, `edited`, `withdrawn`, `reacted`, `answered`, `may_quote`, `let_quote`; `conversation`,
+    `brought`, `asked`, `shows`; `said`, `edited`, `withdrawn`, `reacted`, `answered`, `may_quote`, `let_quote`; `conversation`,
     `taken_back`; `files`, `forgot`."""
     who: int
     via: int
@@ -238,7 +241,7 @@ class Event:
         return ("circle", self.circle) if self.circle is not None else ("account", self.whom or self.who)
 
 
-NOTED = {"files", "reacted", "may_quote", "let_quote", "conversation"}
+NOTED = {"files", "reacted", "may_quote", "let_quote", "conversation", "shows"}
 OWN = {"login", "files", "heeding", "kept"}
 """What's about an account that's told to that account alone."""
 """The events that say something more."""
@@ -348,7 +351,9 @@ class World:
             if rest == "account.json":
                 self._keep(Account(**{**data, "was": tuple(data["was"])}))
             elif rest == "circle.json":
-                by_id = {each: {int(k): v for k, v in data[each].items()} for each in ("members", "blind")}
+                by_id = {
+                    each: {int(k): v for k, v in data.get(each, {}).items()} for each in ("members", "blind", "shows")
+                }
                 self._keep(Circle(**{**data, **by_id}))
             elif rest == "heeding.json":
                 quiet = {int(k): v for k, v in data["quiet"].items()}
@@ -669,6 +674,15 @@ class World:
         if since is None or found.by == who:
             return True
         return found.id > since and self.accounts[found.by].kind == "person"
+
+    def shown_to(self, who: int, owner: int) -> list[int]:
+        """The circles where what someone serves is shown to `who`: those of them that `who` sees what's made in. To the
+        one who serves it, every circle they show it in."""
+        return [
+            c.id
+            for c in self.circles.values()
+            if owner in c.shows and (who == owner or self.sees_files(who, ("circle", c.id)))
+        ]
 
     def sees_files(self, who: int, scope: Scope) -> bool:
         """Whether someone sees, and may change, what's in a folder: theirs, or a circle's they see."""
@@ -1107,6 +1121,25 @@ class World:
             if blind:
                 new = replace(new, blind={**found.blind, who: max(self.said_in[circle], default=0)})
             self._write("brought", who=by, via=via, circle=circle, whom=who, records=[new])
+            return new
+
+    def show(self, who: int, via: int, circle: int, *, shown: bool) -> Circle:
+        """Show what someone serves in a circle they're in, or stop: whoever sees what's made there reaches it, and
+        nobody else. Showing it is theirs alone, as making it was."""
+        with self.lock:
+            found = self.circles.get(circle)
+            if found is None or not self.sees(who, circle):
+                msg = "there's no such circle you can see"
+                raise Refused(msg, 404)
+            if who not in found.members or self.blind_in(who, circle) is not None:
+                why = "join it first" if who not in found.members else "say something there first"
+                msg = f"you show what you serve where you're in, and see what's made: {why}"
+                raise Refused(msg)
+            if (who in found.shows) == shown:
+                return found
+            shows = {**found.shows, who: now()} if shown else {k: v for k, v in found.shows.items() if k != who}
+            new = replace(found, shows=shows)
+            self._write("shows", who=who, via=via, circle=circle, note="yes" if shown else "no", records=[new])
             return new
 
     def ask(self, who: int, via: int, given: int | str) -> None:

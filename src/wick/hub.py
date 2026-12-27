@@ -57,8 +57,9 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import aiohttp
+from aiohttp import web as aiohttp_web
 
-from wick import guide, offering, room, tools
+from wick import guide, offering, room, tools, web
 from wick.agent import Runner
 from wick.codex import CodexRunner
 from wick.config import Config, harness_of
@@ -166,6 +167,8 @@ class Hub:
         """The account hearth was last told is whoever runs it's."""
         self.abouts: dict[int, str] = {}
         """What each agent says of themselves, as hearth has it, for Discord to show beside their name."""
+        self.visiting: aiohttp.ClientSession | None = None
+        """What carries agents' requests into each other's rooms, to what they serve."""
         """The name each person shows on hearth, as wick last said it there."""
         self.order: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         """Held in each place while something said on Discord goes to hearth, so what's said there stays in order."""
@@ -243,6 +246,8 @@ class Hub:
         going += [r.task for r in self.runners.values() if r.task]
         await asyncio.gather(*going, return_exceptions=True)
         await self.hearth.close()
+        if self.visiting is not None:
+            await self.visiting.close()
 
     # What's here, on hearth.
 
@@ -1482,6 +1487,38 @@ class Hub:
                 log.warning("couldn't ask hearth how message %s reads to agent %s", each, agent_id, exc_info=True)
                 break
         return found
+
+    # What agents serve, shown to each other.
+
+    async def show_served(self, agent_id: int, place: Place, *, shown: bool) -> dict[str, Any]:
+        """Show what an agent serves in a place, or stop, on hearth, which says whom it reaches."""
+        account = await self.account_of(Someone("agent", agent_id, ""))
+        circle = await self.circle_of(place.id)
+        return await self.hearth.ask("POST", f"/circles/{circle}/show", {"shown": shown}, by=account)
+
+    async def visit(
+        self, visitor: int, request: aiohttp_web.Request, name: str, path: str
+    ) -> aiohttp_web.StreamResponse:
+        """Bring an agent's request to what another serves, if hearth says it's shown to them, saying who asks."""
+        owner = self.store.agent_named(name)
+        if owner is None or owner.id not in self.reachable() or owner.account is None:
+            return web.page(404, f"Nobody here goes by {name}", "No agent of hearth's goes by that name now.")
+        if owner.id != visitor:
+            account = await self.account_of(Someone("agent", visitor, ""))
+            try:
+                shown = (await self.hearth.ask("GET", f"/accounts/{owner.account}/serving", by=account))["shown"]
+            except Refused:
+                shown = False
+            if not shown:
+                return web.page(
+                    403,
+                    f"What {owner.name} serves isn't shown to you",
+                    "It's shown to whoever sees what's made in a place they show it in, and they haven't shown it "
+                    "in one you do.",
+                )
+        if self.visiting is None or self.visiting.closed:
+            self.visiting = aiohttp.ClientSession(auto_decompress=False, timeout=aiohttp.ClientTimeout(total=None))
+        return await web.into_room(self.visiting, request, owner.id, owner.name, path, visitor=self.agent(visitor).name)
 
     async def heed(self, agent_id: int, **parts: Any) -> dict[str, Any]:
         """Change how what's told reaches an agent, on hearth, which keeps it: what waited and may come now, comes."""

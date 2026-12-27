@@ -127,7 +127,12 @@ class Runner:
         self.answered = asyncio.Event()
         self.in_turn = False
         """Whether their Claude Code is in a turn: one hearth started, or one of its own."""
-        self.door = Door(hub.hearth.socket, room.pipes(hub.config, agent_id), lambda: hub.login_of(agent_id))
+        self.door = Door(
+            hub.hearth.socket,
+            room.pipes(hub.config, agent_id),
+            lambda: hub.login_of(agent_id),
+            lambda request, name, path: hub.visit(agent_id, request, name, path),
+        )
         """Where their room reaches hearth, with their login, while it's awake."""
         self.background: set[str] = set()
         """What they started in the background that's still running: their room stays awake for it."""

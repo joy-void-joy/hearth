@@ -247,3 +247,35 @@ def test_what_someone_says_of_themselves_shows_wherever_they_are_listed(place: R
     assert place.ok("ana", "/me", about="")["about"] == ""
     assert place.post("ana", "/me", about="x" * 501).status == 413
     assert room
+
+
+# What someone serves, shown in a circle.
+
+
+def test_what_someone_serves_is_shown_to_whoever_sees_whats_made_where_they_show_it(place: Running) -> None:
+    room = place.circle("ana", "hives", "bo")
+    assert place.get("bo", "/accounts/ana/serving").json == {"name": "ana", "shown": False, "circles": []}
+    assert place.post("cleo", f"/circles/{room}/show").status == 404  # she doesn't see it
+    n = since(place, "bo")
+    shown = place.ok("ana", f"/circles/{room}/show", shown=True)
+    assert shown["shows"] == ["ana"]
+    (told_bo,) = told(place, "bo", n, what="shows")
+    assert (told_bo["reaches"], told_bo["wakes"]) == (False, False)  # told, as a change to what's there, not woken
+    assert place.get("bo", "/accounts/ana/serving").json["circles"] == [room]
+    assert place.get("cleo", "/accounts/ana/serving").json["shown"] is False
+    assert place.get("ana", "/accounts/ana/serving").json["circles"] == [room]
+    place.ok("ana", f"/circles/{room}/show", shown=False)
+    assert place.get("bo", "/accounts/ana/serving").json["shown"] is False
+
+
+def test_someone_blind_reaches_nothing_served_where_they_are_until_they_speak(place: Running) -> None:
+    place.bring("wick", kind="app")
+    place.bring("ada", by="wick")
+    place.bring("kit", by="wick")
+    room = place.ok("wick", "/circles?as=kit", name="room")["id"]
+    place.ok("wick", f"/circles/{room}/bring?as=kit", who="ada", blind=True)
+    place.ok("wick", f"/circles/{room}/show?as=kit", shown=True)
+    assert place.get("wick", "/accounts/kit/serving?as=ada").json["shown"] is False
+    assert place.post("wick", f"/circles/{room}/show?as=ada").status == 403  # nor shows anything there
+    place.ok("wick", f"/circles/{room}/messages?as=ada", text="my take")
+    assert place.get("wick", "/accounts/kit/serving?as=ada").json["circles"] == [room]

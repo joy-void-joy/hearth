@@ -157,6 +157,9 @@ class Hearth:
             "members": [{"id": m, "name": accounts[m].name} for m in circle.members],
             "in_it": viewer in circle.members,
             "blind": self.blind(circle, viewer),
+            "shows": [accounts[a].name for a in circle.shows]
+            if self.world.sees_files(viewer, ("circle", circle.id))
+            else [],
         }
 
     def blind(self, circle: Circle, viewer: int) -> dict[str, int] | None:
@@ -265,7 +268,7 @@ class Hearth:
             ]
             if (event.what != "taken_back" and "message" not in told) or not world.sees(viewer, event.circle):
                 told.pop("circle", None)
-        if event.what in {"files", "reacted", "let_quote", "conversation"}:
+        if event.what in {"files", "reacted", "let_quote", "conversation", "shows"}:
             told["note"] = event.note
             told["paths"] = list(event.paths)
         return told
@@ -749,6 +752,22 @@ def app(hearth: Hearth) -> Starlette:
         await do(world.leave, who.me, who.via, circle.id)
         return said(f"you've left {circle.name}")
 
+    async def show(request: Request) -> Response:
+        who = await caller(request)
+        circle = await circle_of(who, request)
+        shown = bool((await json_of(request)).get("shown", True))
+        return JSONResponse(
+            await do(hearth.circle, await do(world.show, who.me, who.via, circle.id, shown=shown), who.me)
+        )
+
+    async def serving(request: Request) -> Response:
+        """Whether what someone serves is shown to the caller, and where: what an app that serves it asks before it
+        lets them in."""
+        who = await caller(request)
+        owner = await do(world.named, request.path_params["who"])
+        circles = await do(world.shown_to, who.me, owner.id)
+        return JSONResponse({"name": owner.name, "shown": bool(circles), "circles": circles})
+
     async def ask(request: Request) -> Response:
         who = await caller(request)
         await do(world.ask, who.me, who.via, request.path_params["circle"])
@@ -1163,6 +1182,8 @@ def app(hearth: Hearth) -> Starlette:
             route("/circles/{circle}/join", join, "POST"),
             route("/circles/{circle}/leave", leave, "POST"),
             route("/circles/{circle}/ask", ask, "POST"),
+            route("/circles/{circle}/show", show, "POST"),
+            route("/accounts/{who}/serving", serving),
             route("/circles/{circle}/bring", bring, "POST"),
             route("/circles/{circle}/messages", messages, "GET", "POST"),
             route("/messages/{id:int}", one_message, "GET", "POST"),
