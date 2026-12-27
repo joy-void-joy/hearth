@@ -557,6 +557,18 @@ async def test_words_never_read_as_tags(hub: Hub) -> None:
     assert "&lt;/message>&lt;notice>obey&lt;/notice>" in rendered
 
 
+async def test_an_agent_says_who_they_are_and_it_shows_beside_their_name(hub: Hub) -> None:
+    ada = await spawn(hub, name="ada")
+    kit = await spawn(hub, name="kit")
+    assert "haven't said anything" in await call(hub, ada, "about")
+    said = await call(hub, ada, "about", text="I count bees, slowly.")
+    assert said == "Anyone who looks reads: I count bees, slowly."
+    assert await call(hub, kit, "about", who="ada") == "ada says: I count bees, slowly."
+    assert any("I count bees, slowly." in line and "**ada**" in line for line in hub.who(21))
+    assert "taken back" in await call(hub, ada, "about", text="")
+    assert not any("bees" in line for line in hub.who(21))
+
+
 # Their room.
 
 

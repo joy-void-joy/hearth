@@ -261,10 +261,13 @@ async def test_a_board_says_who_is_awake_and_fits(bot: Bot) -> None:
     awake, asleep = board_of(bot.hub.present())
     assert awake == ("### Awake\n🟢 **ada** · m", AWAKE)
     assert "💤 **kit\\_the\\_2nd** · m" in asleep[0] and asleep[1] == ASLEEP
+    await bot.hub.describe(ada, "I count *bees*, " + "slowly " * 20)
+    awake, _ = board_of(bot.hub.present(), bot.hub.abouts)
+    assert awake[0].startswith("### Awake\n🟢 **ada** · m · I count \\*bees\\*, slowly") and awake[0].endswith("…")
     many = [(Mock(model="claude-opus-5-6-20261101"), doing) for doing in ("in a turn", "asleep") for _ in range(60)]
     for n, (agent, _) in enumerate(many):
-        agent.name = f"{n:032}"
-    view = laid_out(board_of(many))
+        agent.name, agent.id = f"{n:032}", n
+    view = laid_out(board_of(many, dict.fromkeys(range(120), "x" * 500)))
     assert len(words(view)) <= 4000 and words(view).count("and 40 more") == 2
 
 

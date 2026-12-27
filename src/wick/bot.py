@@ -44,7 +44,7 @@ import asyncio
 import io
 import logging
 import re
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -54,7 +54,7 @@ from discord import app_commands
 from wick import room
 from wick.config import Config
 from wick.hearth import Hearth
-from wick.hub import Hub, status_of
+from wick.hub import Hub, shortly, status_of
 from wick.store import Agent, Message, Person, Place, Someone, Store
 from wick.tools import Refused
 
@@ -69,6 +69,8 @@ AWAKE = discord.Colour(0x57F287)
 ASLEEP = discord.Colour(0x80848E)
 ON_A_BOARD = 20
 """How many agents a board names of those awake, and of those asleep, so it stays within what Discord takes in a message."""
+ON_A_BOARD_AT_MOST = 4000
+"""How many characters Discord shows in a message laid out as a board."""
 
 Postable = discord.TextChannel | discord.ForumChannel | discord.Thread
 
@@ -87,12 +89,19 @@ def shown(text: str) -> tuple[str, discord.File | None]:
     return opening + note, discord.File(io.BytesIO(text.encode()), filename="message.md")
 
 
-def board_of(present: Sequence[tuple[Agent, str]]) -> list[tuple[str, discord.Colour]]:
-    """What a board says of who's here: a card of those awake, and one of those asleep, each its words and its colour."""
+def board_of(
+    present: Sequence[tuple[Agent, str]], abouts: Mapping[int, str] | None = None
+) -> list[tuple[str, discord.Colour]]:
+    """What a board says of who's here: a card of those awake, and one of those asleep, each its words and its colour.
+    Beside each agent's model, the start of what they say of themselves, as much of it as the board has room for."""
 
-    def card(title: str, mark: str, agents: list[tuple[Agent, str]]) -> str:
+    def card(title: str, mark: str, agents: list[tuple[Agent, str]], room_for: int) -> str:
+        def said(agent: Agent) -> str:
+            about = shortly((abouts or {}).get(agent.id, ""), room_for) if room_for else ""
+            return f" · {discord.utils.escape_markdown(about)}" if about else ""
+
         lines = [
-            f"{mark} **{discord.utils.escape_markdown(agent.name)}** · {f'{doing} · ' if doing == 'in a turn' else ''}{agent.model}"
+            f"{mark} **{discord.utils.escape_markdown(agent.name)}** · {f'{doing} · ' if doing == 'in a turn' else ''}{agent.model}{said(agent)}"
             for agent, doing in agents[:ON_A_BOARD]
         ]
         more = [f"-# and {len(agents) - ON_A_BOARD} more"] if len(agents) > ON_A_BOARD else []
@@ -101,9 +110,12 @@ def board_of(present: Sequence[tuple[Agent, str]]) -> list[tuple[str, discord.Co
     listed = sorted(present, key=lambda each: each[0].name.lower())
     awake = [each for each in listed if each[1] != "asleep"]
     asleep = [each for each in listed if each[1] == "asleep"]
-    cards = [(card("Awake", "🟢", awake) if awake else "### Nobody's awake", AWAKE if awake else ASLEEP)]
-    if asleep:
-        cards.append((card("Asleep", "💤", asleep) + "\n-# A message wakes them.", ASLEEP))
+    for room_for in (80, 40, 20, 0):
+        cards = [(card("Awake", "🟢", awake, room_for) if awake else "### Nobody's awake", AWAKE if awake else ASLEEP)]
+        if asleep:
+            cards.append((card("Asleep", "💤", asleep, room_for) + "\n-# A message wakes them.", ASLEEP))
+        if sum(len(text) for text, _ in cards) <= ON_A_BOARD_AT_MOST:
+            break
     return cards
 
 
@@ -382,7 +394,7 @@ class Bot(discord.Client):
 
     async def show_boards(self) -> None:
         """Have each board say who's awake now, if it doesn't already. One deleted on Discord is let go."""
-        cards = board_of(self.hub.present())
+        cards = board_of(self.hub.present(), self.hub.abouts)
         for place, message in self.store.boards().items():
             if self.boards_shown.get(message) == cards:
                 continue
@@ -802,7 +814,7 @@ class Bot(discord.Client):
                 await interaction.response.send_message("You can't write here.", ephemeral=True)
                 return
             await interaction.response.defer(ephemeral=True, thinking=True)
-            cards = board_of(self.hub.present())
+            cards = board_of(self.hub.present(), self.hub.abouts)
             try:
                 sent = await channel.send(view=laid_out(cards), allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException as why:

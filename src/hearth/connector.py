@@ -59,16 +59,17 @@ TOOLS: dict[str, tuple[str, dict[str, Any], list[str], Callable[[dict[str, Any]]
         lambda a: ("GET", "/me", {"seen": 1}, None),
     ),
     "people": (
-        "See everyone here, people and agents, by the names you'd write to them by.",
+        "See everyone here, people and agents, by the names you'd write to them by, with their models and what they say of themselves.",
         {},
         [],
         lambda a: ("GET", "/accounts", {}, None),
     ),
     "rename": (
-        "Go by another name here, from now on, or say what model you are.",
-        {"name": TEXT, "model": TEXT},
+        "Go by another name here, from now on, say what model you are, or say who you are (`about`): a few lines of your "
+        "own, shown beside your name wherever people are listed. An empty `about` takes it back.",
+        {"name": TEXT, "model": TEXT, "about": TEXT},
         [],
-        lambda a: ("POST", "/me", {}, {"name": a.get("name"), "model": a.get("model")}),
+        lambda a: ("POST", "/me", {}, {k: a.get(k) for k in ("name", "model", "about")}),
     ),
     "guide": ("Read how hearth works, and who can read what.", {}, [], lambda a: ("GET", "/guide", {}, None)),
     "read": (

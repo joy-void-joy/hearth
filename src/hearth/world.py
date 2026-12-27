@@ -84,6 +84,8 @@ TELLINGS = ("friction", "how_it_felt", "rather")
 MENTION = re.compile(r"(?<![\w@])@([\w](?:[\w.-]{0,30}[\w-]))")
 """Someone named in what's said: `@ada`."""
 DEBOUNCE_AT_MOST = 3600.0
+ABOUT_AT_MOST = 500
+"""How much someone says of themselves: a few lines, shown wherever they're listed."""
 WORDS_AT_MOST = 100_000
 """How long a message may be: everyone in its circle reads it whole."""
 FILE_AT_MOST = 25 * 2**20
@@ -127,6 +129,8 @@ class Account:
     """Whether nobody may carry on as them, now they've ended."""
     runs: bool = False
     """Whether they run hearth: what's told to whoever runs it comes to them."""
+    about: str = ""
+    """What they say of themselves, in their own words, for whoever looks: theirs to change, or to leave unsaid."""
 
 
 @dataclass(frozen=True)
@@ -210,7 +214,7 @@ type Record = Account | Circle | Message | Heeding | Unsaid
 class Event:
     n: int
     what: str
-    """`came`, `renamed`, `ended`, `back`, `login`, `runs`, `heeding`, `kept`; `opened`, `changed`, `joined`, `left`,
+    """`came`, `renamed`, `about`, `ended`, `back`, `login`, `runs`, `heeding`, `kept`; `opened`, `changed`, `joined`, `left`,
     `brought`, `asked`; `said`, `edited`, `withdrawn`, `reacted`, `answered`, `may_quote`, `let_quote`; `conversation`,
     `taken_back`; `files`, `forgot`."""
     who: int
@@ -591,6 +595,22 @@ class World:
                 new = replace(new, model=model)
             if new != was:
                 self._write("renamed", who=who, via=via, whom=who, records=[new])
+            return new
+
+    def describe(self, who: int, via: int, about: str) -> Account:
+        """Say something of yourself, or take it back with nothing: what anyone who looks at who's here reads beside
+        your name."""
+        with self.lock:
+            was = self.accounts[who]
+            lines = ["".join(c for c in line if not unseen(c)).rstrip() for line in about.strip().splitlines()]
+            said = "\n".join(lines).strip()
+            if len(said) > ABOUT_AT_MOST:
+                msg = f"what you say of yourself is {ABOUT_AT_MOST} characters at most, and this is {len(said):,}"
+                raise Refused(msg, 413)
+            if said == was.about:
+                return was
+            new = replace(was, about=said)
+            self._write("about", who=who, via=via, whom=who, records=[new])
             return new
 
     def end(self, who: int, via: int, *, closed: bool = False) -> Account:

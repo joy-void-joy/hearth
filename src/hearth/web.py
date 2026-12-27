@@ -135,6 +135,7 @@ class Hearth:
             "shown": account.shown,
             "kind": account.kind,
             "model": account.model,
+            "about": account.about,
             "brought_by": by.name if by else None,
             "ended": account.ended,
             "closed": account.closed,
@@ -545,7 +546,14 @@ def app(hearth: Hearth) -> Starlette:
         if request.method == "POST":
             given = await json_of(request)
             how = {k: text_or_none(given.get(k)) for k in ("name", "shown", "model")}
-            return JSONResponse(hearth.account(await do(world.change, who.me, who.via, **how)))
+
+            def changed() -> Account:
+                account = world.change(who.me, who.via, **how)
+                if given.get("about") is not None:
+                    account = world.describe(who.me, who.via, str(given["about"]))
+                return account
+
+            return JSONResponse(hearth.account(await do(changed)))
 
         seen = request.query_params.get("seen") == "1"
 

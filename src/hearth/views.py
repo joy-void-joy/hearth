@@ -161,7 +161,9 @@ class Views:
         also = f" ({account.shown})" if account.shown != account.name else ""
         what = {"person": "", "agent": ", an agent", "app": ", an app"}[account.kind]
         ended = ", ended" if account.ended else ""
-        return f"@{account.name}{also}{what}{ended}"
+        model = f", on {account.model}" if account.model else ""
+        about = f": {' '.join(account.about.split())}" if account.about else ""
+        return f"@{account.name}{also}{what}{model}{ended}{about}"
 
     def _readme(self, who: int, paths: Mapping[str, Scope]) -> str:
         world, me = self.world, self.world.accounts[who]

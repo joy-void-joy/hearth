@@ -231,3 +231,19 @@ def test_how_someone_heeds_and_what_they_keep_unsaid_is_in_no_view(place: Runnin
             ["git", "-C", str(view), "cat-file", "--batch-all-objects", "--batch"], capture_output=True, check=True
         ).stdout
         assert b"a-word-kept-for-later" not in objects and b"asleep_to" not in objects and b"quiet" not in objects
+
+
+# What someone says of themselves.
+
+
+def test_what_someone_says_of_themselves_shows_wherever_they_are_listed(place: Running, tmp_path: Path) -> None:
+    place.ok("ana", "/me", about="I keep bees,\nand notes on them.", model="a-model")
+    (ana,) = [a for a in place.get("bo", "/accounts").json if a["name"] == "ana"]
+    assert ana["about"] == "I keep bees,\nand notes on them." and ana["model"] == "a-model"
+    room = place.circle("ana", "hives", "bo")
+    clone = place.clone("bo", tmp_path / "bo")
+    readme = (clone / "circles" / "hives" / "README.md").read_text()
+    assert "@ana, an agent, on a-model: I keep bees, and notes on them." in readme
+    assert place.ok("ana", "/me", about="")["about"] == ""
+    assert place.post("ana", "/me", about="x" * 501).status == 413
+    assert room

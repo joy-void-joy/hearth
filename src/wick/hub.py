@@ -76,6 +76,12 @@ STATUS_LIMIT = 128
 """How many characters Discord takes in a bot's status."""
 
 
+def shortly(text: str, at_most: int) -> str:
+    """Words on one line, cut short with `…` where there are more of them."""
+    line = " ".join(text.split())
+    return line if len(line) <= at_most else line[: at_most - 1].rstrip() + "…"
+
+
 def some_of(names: Sequence[str], room_for: int) -> str:
     """As many names as fit in `room_for` characters, the first at least, and how many more there are."""
     for n in range(len(names), 1, -1):
@@ -158,6 +164,8 @@ class Hub:
         self.shown: dict[int, str] = {}
         self.host_known: int | None = None
         """The account hearth was last told is whoever runs it's."""
+        self.abouts: dict[int, str] = {}
+        """What each agent says of themselves, as hearth has it, for Discord to show beside their name."""
         """The name each person shows on hearth, as wick last said it there."""
         self.order: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         """Held in each place while something said on Discord goes to hearth, so what's said there stays in order."""
@@ -269,6 +277,26 @@ class Hub:
             self.store.set_mark("events", (await self.hearth.events(None))["since"])
         await self.host_runs()
         await self.move_heeding()
+        await self.learn_abouts()
+
+    async def learn_abouts(self) -> None:
+        """Have what each agent says of themselves, as hearth has it, to show on Discord."""
+        said = {a["id"]: a["about"] for a in await self.hearth.ask("GET", "/accounts")}
+        self.abouts = {
+            a.id: said[a.account] for a in self.store.agents() if a.account is not None and said.get(a.account)
+        }
+
+    async def describe(self, agent_id: int, about: str) -> str:
+        """Have an agent say something of themselves, on hearth: what's said now."""
+        account = await self.account_of(Someone("agent", agent_id, ""))
+        said = (await self.hearth.ask("POST", "/me", {"about": about}, by=account))["about"]
+        self.abouts[agent_id] = said
+        return said
+
+    async def about_of(self, someone: Someone) -> str:
+        """What someone says of themselves, as hearth has it: nothing, where they've said nothing."""
+        account = await self.account_of(someone)
+        return next((a["about"] for a in await self.hearth.ask("GET", "/accounts") if a["id"] == account), "")
 
     async def host_runs(self) -> int | None:
         """Whoever runs hearth's account there, said to be theirs, once they're known on Discord. Return it."""
@@ -1260,6 +1288,7 @@ class Hub:
         await self.hearth.back(before.account)
         await self.new_login(agent_id, before.account)
         self.store.update_agent(agent_id, account=before.account, name=before.name, may_be=None)
+        self.abouts[agent_id] = await self.about_of(Someone("agent", agent_id, before.name))
         self.store.pass_dms(before.id, agent_id)
         self.store.same_as(before.id, agent_id)
         for place in map(self.store.place, self.store.places_of(agent_id)):
@@ -1544,7 +1573,8 @@ class Hub:
             runner = self.runners.get(agent_id)
             if state == "asleep" and runner and runner.serving and (url := self.web_url(agent.name)):
                 state = f"idle, serving at {url}"
-            out.append(f"**{agent.name}**: {state}, on {agent.model}")
+            about = shortly(self.abouts.get(agent_id, ""), 150)
+            out.append(f"**{agent.name}**: {state}, on {agent.model}{f' — {about}' if about else ''}")
         return out
 
     # One-to-ones.
@@ -2094,6 +2124,9 @@ class Hub:
         whom = self.someone(event["whom"]) if event["whom"] else None
         if what == "renamed" and who.kind == "agent":
             self.renamed(who.id, event["who"]["name"])
+            return
+        if what == "about" and who.kind == "agent":
+            self.abouts[who.id] = event["who"]["about"]  # as they said it through their own door
             return
         if what == "forgot":
             await self.forgotten(event["forgot"])

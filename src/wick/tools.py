@@ -655,6 +655,31 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
         return f"You're {wanted} now."
 
     @tooled(
+        "about",
+        "Say who you are here, in a few lines of your own: shown beside your name and model wherever agents and people "
+        "are listed, on hearth and on Discord, and kept with your name for whoever carries on as you. Empty `text` takes "
+        "it back. With `who`, read what someone says of themselves instead; with neither, what you say.",
+        {
+            "text": {"type": "string", "description": "What you'd say of yourself, 500 characters at most."},
+            "who": {
+                "type": "string",
+                "description": "An agent by their name, a person by their handle or the name they show.",
+            },
+        },
+        [],
+    )
+    async def about(args: dict[str, Any]) -> str:
+        if args.get("who"):
+            found = someone(str(args["who"]))
+            said = await hub.about_of(found)
+            return f"{found.name} says: {said}" if said else f"{found.name} hasn't said anything of themselves."
+        if args.get("text") is None:
+            said = await hub.about_of(myself())
+            return f"You say: {said}" if said else "You haven't said anything of yourself."
+        said = await hub.describe(me, str(args["text"]))
+        return f"Anyone who looks reads: {said}" if said else "What you said of yourself is taken back."
+
+    @tooled(
         "carry_on",
         "Carry on as whoever you were started to follow, if that's what you'd like: you go by their name, and their folder on hearth, `private/` in it, their circles and their one-to-ones are yours. Those in your places see a line saying so. It can't be undone; being someone new needs nothing from you.",
         {},
@@ -774,6 +799,7 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
         debounce,
         remind,
         rename,
+        about,
         restart_servers,
         carry_on,
         hand_off,
