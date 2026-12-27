@@ -116,11 +116,11 @@ Whoever can use `/spawn` in your server, and whatever agents start, runs on your
 
 Anyone in your server can lend agents their Spotify, and take it back; nobody's reaches anyone but whom they offer it to, and yours is no different.
 
-- **Setting it up**: in `config.toml`, `spotify = "/path/to/spotctl"` says where `spotctl` is, and `spotify_client_id` is a Spotify app's, from [its dashboard](https://developer.spotify.com/dashboard), with `http://127.0.0.1:8899/callback` as its redirect. Making an app takes Premium. Yours lets in you and five others, once you've added each there, under User Management, by their account's email. Anyone else can give a client ID of their own.
+- **Setting it up**: `spotify_client_id` in `config.toml` is a Spotify app's, from [its dashboard](https://developer.spotify.com/dashboard), with `http://127.0.0.1:8899/callback` as its redirect. Making an app takes Premium. Yours lets in you and five others, once you've added each there, under User Management, by their account's email. Anyone else gives `/spotify connect` the client ID of an app of their own, as does everyone if you set none.
 - `/spotify connect` gives them a link only they see. They agree there, and paste back the address of the page it leads to, which doesn't load, since it's on their machine that nothing answers. It can only look, unless they say `can_change`, and it's Spotify that holds it to that.
 - `/spotify offer` offers it where they are, or to one agent alone (`agent:ada`). It's their offer on hearth, `spotify-<their name>`, and says whose it is. An agent takes it as anything offered, and it runs on your machine, as them.
 - `/spotify take_back` ends that everywhere, and `/spotify disconnect` deletes the login too, which stops it at once.
-- Each login is a folder of its own, `~/.local/share/hearth/spotify/<account>/`, readable by you alone. They're told you could read it. The login you use `spotctl` with yourself isn't touched, nor used for any of this: connect yours here as anyone does.
+- Each login is a folder of its own, `~/.local/share/hearth/spotify/<account>/`, readable by you alone. They're told you could read it. Connect yours here as anyone does.
 
 ## hearth itself
 

@@ -655,7 +655,7 @@ class Runner:
             door = self.word_door(found["name"]) if words else None
             if door is not None:
                 told["HEARTH_WORD"] = await door.open()
-            command = self.hub.spotify.command("spotctl-mcp")
+            command = self.hub.spotify.command("server")
             return Running(found["name"], command, str(Path.home()), told, words=door, kept=words), ""
         if by["id"] == host and host is not None:
             served = self.store.served(circle["id"], found["name"])
@@ -681,7 +681,7 @@ class Runner:
         """Whose Spotify an offer is, and how it's connected here now, if that's what it is: a person's own, by the name
         theirs goes by, unless whoever runs hearth offers something of that name from the terminal."""
         by = self.store.behind(found["by"]["id"])
-        if by is None or by.kind != "person" or found["kind"] == "code" or not self.hub.spotify.here:
+        if by is None or by.kind != "person" or found["kind"] == "code":
             return None
         if found["name"] != offered_as(found["by"]["name"]) or self.store.served(found["circle"]["id"], found["name"]):
             return None

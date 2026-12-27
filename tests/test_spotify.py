@@ -1,5 +1,5 @@
-"""Spotify, as each person lends their own: whose login runs what, and what they're told. With a made-up `spotctl`, and
-no Spotify."""
+"""Spotify, as each person lends their own: whose login runs what, and what they're told. With a made-up `wick.spotctl`,
+and no Spotify."""
 
 from __future__ import annotations
 
@@ -25,8 +25,8 @@ SPOTCTL = '''
 import json, os, sys
 from pathlib import Path
 
-at = Path(os.environ["SPOTCTL_DIR"])
-if sys.argv[1] == "spotctl-mcp":
+at = Path(os.environ["SPOTIFY_FOLDER"])
+if sys.argv[1] == "server":
     from mcp.server import MCPServer
     server = MCPServer("spotify")
 
@@ -35,11 +35,11 @@ if sys.argv[1] == "spotctl-mcp":
         """Whose this is."""
         kept = at / "session.json"
         if not kept.exists():
-            return os.environ["SPOTCTL_WHOSE"] + "'s Spotify isn't connected any more."
-        return f"{json.loads(kept.read_text())['name']} {os.environ['SPOTCTL_WHOSE']} {'DISCORD_TOKEN' in os.environ}"
+            return os.environ["SPOTIFY_WHOSE"] + "'s Spotify isn't connected any more."
+        return f"{json.loads(kept.read_text())['name']} {os.environ['SPOTIFY_WHOSE']} {'DISCORD_TOKEN' in os.environ}"
 
     server.run()
-elif "--begin" in sys.argv:
+elif sys.argv[2] == "begin":
     look = "look" if "--read-only" in sys.argv else "change"
     state = sys.argv[sys.argv.index("--client-id") + 1] + at.name
     print(json.dumps({"client_id": "c", "verifier": "v" + at.name, "state": state, "url": f"https://spotify.example/{look}/{state}"}))
@@ -56,7 +56,6 @@ else:
 @pytest.fixture(autouse=True)
 def made_up_spotctl(hub: Hub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
     (tmp_path / "spotctl.py").write_text(SPOTCTL)
-    object.__setattr__(hub.config, "spotify", "somewhere")
     object.__setattr__(hub.config, "spotify_client_id", "app")
     monkeypatch.setattr(
         "wick.spotify.Spotify.command", lambda self, program: [sys.executable, str(tmp_path / "spotctl.py"), program]
@@ -134,9 +133,10 @@ async def test_only_whoever_began_a_login_ends_it_and_only_in_time(hub: Hub, mon
     for wrong in ("no spaces please", "--read-only", "a" * 65):
         with pytest.raises(Refused, match="client ID"):
             await hub.spotify_begin(BEN, can_change=False, client_id=wrong)
-    object.__setattr__(hub.config, "spotify", "")
-    with pytest.raises(Refused, match="isn't set up here"):
+    object.__setattr__(hub.config, "spotify_client_id", "")
+    with pytest.raises(Refused, match="takes one of yours"):
         await hub.spotify_begin(BEN, can_change=False, client_id=None)
+    assert "/look/mine" in await hub.spotify_begin(BEN, can_change=False, client_id="mine")
 
 
 async def test_disconnecting_stops_it_at_once_everywhere(ada: Agent) -> None:  # noqa: F811

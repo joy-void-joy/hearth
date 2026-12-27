@@ -1,9 +1,8 @@
 """Spotify, as each person lends their own: connected from Discord, offered where they choose, and theirs to take back.
 
-`spotctl`, a program of whoever runs hearth's, does all that's Spotify's: it logs someone in, in two steps, so it can
-happen in their browser and not on this machine, and it's the MCP server agents get. Each login has a folder of its own
-(`folder_of`), and nothing reads another's: whoever runs hearth connects theirs here as anyone does, and the login they
-use `spotctl` with themselves is never touched.
+`wick.spotctl` does all that's Spotify's: it logs someone in, in two steps, so it can happen in their browser and not on
+this machine, and it's the MCP server agents get. Each login has a folder of its own (`folder_of`), and nothing reads
+another's: whoever runs hearth connects theirs here as anyone does.
 
 An offer of it is the person's own, on hearth (`spotify-<their name>`), and wick runs what it names with their login,
 outside every room, for each who takes it. A login that only looks asks Spotify for no more than that, so it's Spotify
@@ -19,6 +18,7 @@ import logging
 import os
 import re
 import shutil
+import sys
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -34,6 +34,8 @@ log = logging.getLogger("wick.spotify")
 BEGUN_FOR = 600.0
 """How long a login begun may take to end, in seconds: Spotify's own code lasts about as long."""
 ANSWERS_WITHIN = 60.0
+REDIRECT = "http://127.0.0.1:8899/callback"
+"""Where Spotify leads whoever agrees, as an app has to name it beforehand: nothing answers there."""
 
 
 @dataclass(frozen=True)
@@ -55,10 +57,6 @@ class Spotify:
         self.begun: dict[int, tuple[float, dict[str, str]]] = {}
         """The login each account has begun: what proves it's the same one that ends it, never written down."""
 
-    @property
-    def here(self) -> bool:
-        return bool(self.config.spotify)
-
     def folder_of(self, account: int) -> Path:
         return self.config.data / "spotify" / str(account)
 
@@ -73,18 +71,19 @@ class Spotify:
             return None
 
     def env(self, account: int, whose: str) -> dict[str, str]:
-        return {"SPOTCTL_DIR": str(self.folder_of(account)), "SPOTCTL_WHOSE": whose}
+        return {"SPOTIFY_FOLDER": str(self.folder_of(account)), "SPOTIFY_WHOSE": whose}
 
     def command(self, program: str) -> list[str]:
-        return ["uv", "run", "--quiet", "--directory", str(Path(self.config.spotify).expanduser()), program]
+        """What runs `login` or `server`, of `wick.spotctl`."""
+        return [sys.executable, "-m", f"wick.spotctl.{program}"]
 
     async def run(self, account: int, args: Sequence[str], given: Mapping[str, str] | None = None) -> dict[str, Any]:
-        """Run `spotctl` with an account's folder, and return what it says, or refuse with why it couldn't."""
+        """Log in or out with an account's folder, and return what that says, or refuse with why it couldn't."""
         folder = self.folder_of(account)
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-        env = {k: v for k, v in os.environ.items() if k not in KEPT_FROM_IT} | {"SPOTCTL_DIR": str(folder)}
+        env = {k: v for k, v in os.environ.items() if k not in KEPT_FROM_IT} | {"SPOTIFY_FOLDER": str(folder)}
         running = await asyncio.create_subprocess_exec(
-            *self.command("spotctl"),
+            *self.command("login"),
             *args,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
@@ -104,25 +103,23 @@ class Spotify:
             why = wrong.decode(errors="replace").strip().splitlines()
             told = next((line.removeprefix("spotctl: ") for line in reversed(why) if line.startswith("spotctl: ")), "")
             if not told:
-                log.warning("spotctl failed: %s", wrong.decode(errors="replace")[-1000:])
-            raise Refused((told or "spotctl failed, which its log here says more of").rstrip("."))
+                log.warning("a Spotify login failed: %s", wrong.decode(errors="replace")[-1000:])
+            raise Refused((told or "that failed, and wick's log says more of why").rstrip("."))
         return json.loads(said)
 
     async def begin(self, account: int, *, can_change: bool, client_id: str | None) -> str:
         """Begin a login for someone, and return where they agree to it. It replaces one they'd begun."""
-        if not self.here:
-            msg = "Spotify isn't set up here: `spotify` in wick's config.toml says where `spotctl` is"
-            raise Refused(msg)
         client = (client_id or self.config.spotify_client_id).strip()
         if not client:
-            msg = "there's no Spotify app here to log in with: give the client ID of one of your own"
+            msg = (
+                "hearth has no Spotify app of its own to log in through, so it takes one of yours: make it at "
+                f"<https://developer.spotify.com/dashboard>, with `{REDIRECT}` as its redirect, and give its client ID"
+            )
             raise Refused(msg)
         if not re.fullmatch(r"[A-Za-z0-9]{1,64}", client):
             msg = "that isn't a Spotify app's client ID: it's 32 letters and digits, from the app's page in Spotify's dashboard"
             raise Refused(msg)
-        attempt = await self.run(
-            account, ["login", "--json", "--begin", "--client-id", client, *([] if can_change else ["--read-only"])]
-        )
+        attempt = await self.run(account, ["begin", "--client-id", client, *([] if can_change else ["--read-only"])])
         self.begun[account] = (time.monotonic(), attempt)
         return attempt["url"]
 
@@ -133,7 +130,7 @@ class Spotify:
             self.begun.pop(account, None)
             msg = "you've no login under way, or it's past its ten minutes: `/spotify connect` begins one"
             raise Refused(msg)
-        me = await self.run(account, ["login", "--json", "--finish"], attempt | {"address": address[:4000]})
+        me = await self.run(account, ["finish"], attempt | {"address": address[:4000]})
         self.begun.pop(account, None)
         now = Connected(str(me.get("display_name") or me.get("id") or "someone"), bool(me["can_change"]))
         kept = self.folder_of(account) / "whose.json"
