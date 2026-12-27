@@ -71,7 +71,9 @@ hearth_url = ""
 pages_url = ""
 pages_port = 8801
 
-# The client ID of a Spotify app of yours, for people here to lend agents their own Spotify through (`/spotify`). It lets
+# The client ID of a Spotify app of yours, for people here to lend agents their own Spotify through (`/spotify`). Its
+# redirect URI is https://connect.pages.example.org/spotify where `pages_url` is https://pages.example.org, and
+# http://127.0.0.1:8899/callback with no `pages_url`. It lets
 # in you and five others, once you've added them in its dashboard. Anyone else, or everyone without this, gives the
 # client ID of an app of their own.
 spotify_client_id = ""

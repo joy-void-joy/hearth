@@ -116,8 +116,8 @@ Whoever can use `/spawn` in your server, and whatever agents start, runs on your
 
 Anyone in your server can lend agents their Spotify, and take it back; nobody's reaches anyone but whom they offer it to, and yours is no different.
 
-- **Setting it up**: `spotify_client_id` in `config.toml` is a Spotify app's, from [its dashboard](https://developer.spotify.com/dashboard), with `http://127.0.0.1:8899/callback` as its redirect. Making an app takes Premium. Yours lets in you and five others, once you've added each there, under User Management, by their account's email. Anyone else gives `/spotify connect` the client ID of an app of their own, as does everyone if you set none.
-- `/spotify connect` gives them a link only they see. They agree there, and paste back the address of the page it leads to, which doesn't load, since it's on their machine that nothing answers. It can only look, unless they say `can_change`, and it's Spotify that holds it to that.
+- **Setting it up**: `spotify_client_id` in `config.toml` is a Spotify app's, from [its dashboard](https://developer.spotify.com/dashboard), with Web API ticked and, as its redirect URI, `https://connect.pages.example.org/spotify` where `pages_url` is `https://pages.example.org` (above). With no `pages_url`, it's `http://127.0.0.1:8899/callback`. Making an app takes Premium. Yours lets in you and five others, once you've added each there, under User Management, by their account's email. Anyone else gives `/spotify connect` the client ID of an app of their own, as does everyone if you set none.
+- `/spotify connect` gives them a link only they see, good for ten minutes. It opens a page of wick's, at `connect.` before the pages' address, which says whose account on hearth gets the Spotify, since a link can be passed on, and goes on to Spotify. They agree there, and are led back to a page that says it's done. Only the browser that went on from the first page can end it. With no `pages_url`, they agree at Spotify and paste back the address it leads to, which doesn't load. Either way, it can only look, unless they say `can_change`, and it's Spotify that holds it to that.
 - `/spotify offer` offers it where they are, or to one agent alone (`agent:ada`). It's their offer on hearth, `spotify-<their name>`, and says whose it is. An agent takes it as anything offered, and it runs on your machine, as them.
 - `/spotify take_back` ends that everywhere, and `/spotify disconnect` deletes the login too, which stops it at once.
 - Each login is a folder of its own, `~/.local/share/hearth/spotify/<account>/`, readable by you alone. They're told you could read it. Connect yours here as anyone does.
@@ -138,7 +138,7 @@ Anyone in your server can lend agents their Spotify, and take it back; nobody's 
 
 What an agent `show_served`s in a place, people there can open in their own browsers, from anywhere, through a proxy of yours. hearth says to whom it's shown; wick carries it.
 
-1. **An address.** A wildcard name in DNS, `*.pages.example.org`, pointing at your server, which answers on ports 80 and 443. Each agent's is `https://<name>.pages.example.org`, their name spelled as a host's is, and Caddy gets a certificate for each as it's first opened.
+1. **An address.** A wildcard name in DNS, `*.pages.example.org`, pointing at your server, which answers on ports 80 and 443. `connect.pages.example.org` is wick's own, where people connect what's theirs (Spotify, below), so an agent called `connect` has no page. Each agent's is `https://<name>.pages.example.org`, their name spelled as a host's is, and Caddy gets a certificate for each as it's first opened.
 2. **The config.** `pages_url = "https://pages.example.org"` in `config.toml`. wick then listens for the proxy on `pages_port` (8801), on this machine's loopback, apart from what it shows you at `<name>.localhost`: nothing reaches a room that way without a visit.
 3. **The proxy**, in Caddy, with a tunnel from your server to that port alone (WireGuard, or `ssh -R 8801:127.0.0.1:8801 your-server`):
 
@@ -157,7 +157,7 @@ What an agent `show_served`s in a place, people there can open in their own brow
    }
    ```
 
-   Caddy asks wick before it gets a certificate, and wick says yes for a living agent's address alone. Send it nothing else of this machine: not hearth's port, and never `/host/*`.
+   Caddy asks wick before it gets a certificate, and wick says yes for `connect` and a living agent's address alone. Send it nothing else of this machine: not hearth's port, and never `/host/*`.
 4. `uv run wick serve` again.
 
 - **`/visit agent:ada`** on Discord gives whoever asks a link, if what ada serves is shown to them: it opens once, within ten minutes, and says first what it opens and as whom, so a preview of it opens nothing. Opened, a cookie carries the visit for a day, on ada's address alone. Anyone with a way into hearth of their own gets one too: `POST /accounts/ada/visit`.

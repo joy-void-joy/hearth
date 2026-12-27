@@ -129,8 +129,11 @@ def track(name: str = "Song", uri: str = "spotify:track:t1") -> dict[str, Any]:
 # Logging in
 
 
+REDIRECT = "https://connect.example.org/spotify"
+
+
 def begun(*options: str, capsys: Any) -> dict[str, str]:
-    assert login.main(["begin", "--client-id", "cid", *options]) == 0
+    assert login.main(["begin", "--client-id", "cid", "--redirect", REDIRECT, *options]) == 0
     return json.loads(capsys.readouterr().out)
 
 
@@ -146,7 +149,7 @@ def test_a_login_ends_with_the_address_a_browser_elsewhere_landed_on(
     asked = parse_qs(urlsplit(attempt["url"]).query)
     assert asked["code_challenge_method"] == ["S256"] and asked["client_id"] == ["cid"]
     assert "user-read-playback-state" in asked["scope"][0] and "modify" not in asked["scope"][0]
-    landed = f"{client.REDIRECT_URI}?code=real&state={asked['state'][0]}"
+    landed = f"{REDIRECT}?code=real&state={asked['state'][0]}"
     for wrong, why in {
         "https://open.spotify.com/": "isn't the address",
         landed.replace(asked["state"][0], "other"): "from another login",
@@ -162,7 +165,7 @@ def test_a_login_ends_with_the_address_a_browser_elsewhere_landed_on(
     form = spotify.called("POST", "/api/token")[0].form
     digest = hashlib.sha256(form["code_verifier"][0].encode()).digest()
     assert base64.urlsafe_b64encode(digest).rstrip(b"=").decode() == asked["code_challenge"][0]
-    assert "client_secret" not in form and form["redirect_uri"] == asked["redirect_uri"]
+    assert "client_secret" not in form and form["redirect_uri"] == asked["redirect_uri"] == [REDIRECT]
     assert stat.S_IMODE(client.session_path().stat().st_mode) == 0o600
 
 
@@ -174,7 +177,7 @@ def test_a_login_spotify_wont_let_this_app_use_is_not_kept(
     spotify.reply("POST", "/api/token", body=TOKENS)
     spotify.reply("GET", "/v1/me", 403, {"error": {"message": "User not registered in the Developer Dashboard"}})
     state = parse_qs(urlsplit(attempt["url"]).query)["state"][0]
-    assert finished(attempt, f"{client.REDIRECT_URI}?code=c&state={state}", monkeypatch) == 1
+    assert finished(attempt, f"{REDIRECT}?code=c&state={state}", monkeypatch) == 1
     assert "User Management" in capsys.readouterr().err
     assert client.load_session() is None
 

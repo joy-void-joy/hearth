@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import sys
 import time
@@ -28,14 +30,19 @@ from typing import Any
 from wick.config import Config
 from wick.hearth import Refused
 from wick.offering import KEPT_FROM_IT
+from wick.store import Person
 
 log = logging.getLogger("wick.spotify")
 
 BEGUN_FOR = 600.0
 """How long a login begun may take to end, in seconds: Spotify's own code lasts about as long."""
 ANSWERS_WITHIN = 60.0
-REDIRECT = "http://127.0.0.1:8899/callback"
-"""Where Spotify leads whoever agrees, as an app has to name it beforehand: nothing answers there."""
+NOWHERE = "http://127.0.0.1:8899/callback"
+"""Where Spotify leads whoever agrees, where hearth has no address of its own for their browser: nothing answers there,
+and they give back the address it led to."""
+CONNECT = "connect"
+"""The part before the pages' domain where people connect what's theirs (`wick.web.Visitors.connect`): always wick's own,
+whatever any agent goes by."""
 
 
 @dataclass(frozen=True)
@@ -46,6 +53,24 @@ class Connected:
     can_change: bool
 
 
+@dataclass(frozen=True)
+class Begun:
+    """A login someone began, held here alone, and never written down."""
+
+    at: float
+    person: Person
+    account: int
+    ticket: str
+    """What the link they were given opens: it says whose this is, and that they're the one who went on from there."""
+    can_change: bool
+    attempt: Mapping[str, str]
+    """What proves it's the same login that ends."""
+
+    @property
+    def lapsed(self) -> bool:
+        return time.monotonic() - self.at > BEGUN_FOR
+
+
 def offered_as(name: str) -> str:
     """What someone's is offered as: within what a server may be called."""
     return f"spotify-{re.sub(r'[^A-Za-z0-9_-]+', '-', name).strip('-') or 'someone'}"[:32].rstrip("-")
@@ -54,8 +79,25 @@ def offered_as(name: str) -> str:
 class Spotify:
     def __init__(self, config: Config) -> None:
         self.config = config
-        self.begun: dict[int, tuple[float, dict[str, str]]] = {}
-        """The login each account has begun: what proves it's the same one that ends it, never written down."""
+        self.begun: dict[int, Begun] = {}
+        """The login each account has begun, and not ended yet."""
+
+    @property
+    def redirect(self) -> str:
+        """Where Spotify leads whoever agrees, as an app has to name it beforehand: a page of wick's, where people's
+        browsers reach it, and otherwise nowhere."""
+        scheme, _, domain = self.config.pages_url.partition("://")
+        return f"{scheme}://{CONNECT}.{domain}/spotify" if domain else NOWHERE
+
+    @property
+    def lands(self) -> bool:
+        """Whether that's a page, which ends the login itself."""
+        return self.redirect != NOWHERE
+
+    def begun_by(self, ticket: str) -> Begun | None:
+        """The login a link opens, while it may still end."""
+        found = next((b for b in self.begun.values() if hmac.compare_digest(b.ticket.encode(), ticket.encode())), None)
+        return found if found is not None and not found.lapsed else None
 
     def folder_of(self, account: int) -> Path:
         return self.config.data / "spotify" / str(account)
@@ -107,30 +149,33 @@ class Spotify:
             raise Refused((told or "that failed, and wick's log says more of why").rstrip("."))
         return json.loads(said)
 
-    async def begin(self, account: int, *, can_change: bool, client_id: str | None) -> str:
-        """Begin a login for someone, and return where they agree to it. It replaces one they'd begun."""
+    async def begin(self, person: Person, account: int, *, can_change: bool, client_id: str | None) -> str:
+        """Begin a login for someone, and return what they open: the page here that says whose it is and goes on to
+        Spotify, or, where there's none, Spotify's own. It replaces one they'd begun."""
         client = (client_id or self.config.spotify_client_id).strip()
         if not client:
             msg = (
                 "hearth has no Spotify app of its own to log in through, so it takes one of yours: make it at "
-                f"<https://developer.spotify.com/dashboard>, with `{REDIRECT}` as its redirect, and give its client ID"
+                f"<https://developer.spotify.com/dashboard>, with `{self.redirect}` as its redirect, and give its client ID"
             )
             raise Refused(msg)
         if not re.fullmatch(r"[A-Za-z0-9]{1,64}", client):
             msg = "that isn't a Spotify app's client ID: it's 32 letters and digits, from the app's page in Spotify's dashboard"
             raise Refused(msg)
-        attempt = await self.run(account, ["begin", "--client-id", client, *([] if can_change else ["--read-only"])])
-        self.begun[account] = (time.monotonic(), attempt)
-        return attempt["url"]
+        asked = ["begin", "--client-id", client, "--redirect", self.redirect, *([] if can_change else ["--read-only"])]
+        attempt = await self.run(account, asked)
+        ticket = secrets.token_urlsafe(24)
+        self.begun[account] = Begun(time.monotonic(), person, account, ticket, can_change, attempt)
+        return f"{self.redirect}?ticket={ticket}" if self.lands else attempt["url"]
 
     async def finish(self, account: int, address: str) -> Connected:
         """End the login someone began, with the address they landed on."""
-        at, attempt = self.begun.get(account, (0.0, {}))
-        if not attempt or time.monotonic() - at > BEGUN_FOR:
+        begun = self.begun.get(account)
+        if begun is None or begun.lapsed:
             self.begun.pop(account, None)
             msg = "you've no login under way, or it's past its ten minutes: `/spotify connect` begins one"
             raise Refused(msg)
-        me = await self.run(account, ["finish"], attempt | {"address": address[:4000]})
+        me = await self.run(account, ["finish"], {**begun.attempt, "address": address[:4000]})
         self.begun.pop(account, None)
         now = Connected(str(me.get("display_name") or me.get("id") or "someone"), bool(me["can_change"]))
         kept = self.folder_of(account) / "whose.json"

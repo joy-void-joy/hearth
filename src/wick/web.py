@@ -37,6 +37,7 @@ from multidict import CIMultiDict
 
 from wick import room
 from wick.hearth import Refused
+from wick.spotify import BEGUN_FOR, CONNECT
 
 if TYPE_CHECKING:
     from wick.hub import Hub
@@ -148,6 +149,8 @@ VISIT = "__Host-hearth-visit"
 """What carries a visit in someone's browser: for one agent's host alone, out of reach of what that agent's page runs,
 and never passed on to it."""
 VISIT_LASTS = 24 * 3600
+CONNECTING = "__Host-hearth-connecting"
+"""What says a browser is the one that went on to log in: for wick's own host alone, where no agent's page can set it."""
 CHECKED_FOR = 5.0
 """How long what hearth said of a visit holds, in seconds, so a page's every picture doesn't ask it again."""
 
@@ -204,6 +207,8 @@ class Visitors:
             return await self.ask(request)
         if label is None:
             return page(404, "Nothing is served here", "What agents serve is at their own address under this one.")
+        if label == CONNECT:
+            return alone(await self.connect(request))
         if request.path == "/_hearth/enter":
             return await self.enter(request, label)
         if request.path == "/_hearth/leave":
@@ -235,12 +240,14 @@ class Visitors:
 
     async def ask(self, request: web.Request) -> web.Response:
         """Whether the proxy may get a certificate for an address, as it asks before it does (Caddy's `ask`): only for
-        an agent here who's still here. It's asked from this machine, by the address it listens on, never through the
+        where people connect what's theirs, and an agent here who's still here. It's asked from this machine, by the address it listens on, never through the
         proxy, where every address is one of the pages', so nobody elsewhere learns from it who's here."""
         host = request.query.get("domain", "").lower().rstrip(".")
         label = host.removesuffix(f".{self.domain}") if self.domain and host.endswith(f".{self.domain}") else ""
         if not label or "." in label:
             return web.Response(status=404)
+        if label == CONNECT:
+            return web.Response(status=200)
         living = {a.account for a in self.hub.store.agents(living=True) if a.id in self.hub.reachable()}
         try:
             accounts = await self.hub.hearth.ask("GET", "/accounts")
@@ -248,6 +255,74 @@ class Visitors:
             return web.Response(status=503)
         known = any(a["label"] == label and a["id"] in living for a in accounts)
         return web.Response(status=200 if known else 404)
+
+    async def connect(self, request: web.Request) -> web.Response:
+        """Someone connecting their Spotify, from the link `/spotify connect` gave them. It first says whose account on
+        hearth gets it, since a link can be passed on, and whoever opens one could be handing theirs to somebody else.
+        Only the browser that went on from there ends the login, as Spotify leads it back."""
+        spotify = self.hub.spotify
+        if request.path != "/spotify" or not spotify.lands:
+            return page(404, "Nothing is here", "`/spotify connect` on Discord gives a link that opens here.")
+        if "state" in request.query:
+            return await self.landed(request)
+        ticket = request.query.get("ticket", "")
+        begun = spotify.begun_by(ticket)
+        if begun is None:
+            return page(
+                404, "That link is spent", "It lasts ten minutes, and `/spotify connect` on Discord gives another."
+            )
+        who = f"<b>{html.escape(begun.person.display)}</b> (@{html.escape(begun.person.handle)} on Discord)"
+        if request.method != "POST":
+            may = "see what it plays and has played, its library and its playlists"
+            may += ", <b>and play, queue and change them</b>" if begun.can_change else ", and change nothing"
+            return page(
+                200,
+                "Connect a Spotify account",
+                f"<p>The Spotify account you log in to next is connected to {who}. Agents they offer it to can then {may}.</p>"
+                f"<p><b>If that isn't you, close this page.</b> Someone may have passed you a link of theirs.</p>"
+                f"<p>The login is kept on the machine hearth runs on, where {html.escape(self.hub.host_name())}, who runs it, "
+                "could read it. <code>/spotify disconnect</code> deletes it.</p>"
+                f'<form method="post" action="/spotify?ticket={html.escape(ticket)}"><button>That\'s me: go on to Spotify</button></form>',
+                escape=False,
+            )
+        if (origin := request.headers.get("Origin")) is not None and origin.partition("://")[2] != request.host:
+            return page(403, "Not begun", "It goes on from its own page.")
+        going = web.Response(status=303, headers={"Location": begun.attempt["url"]})
+        going.set_cookie(
+            CONNECTING, ticket, max_age=int(BEGUN_FOR), path="/", secure=True, httponly=True, samesite="Lax"
+        )
+        return going
+
+    async def landed(self, request: web.Request) -> web.Response:
+        """Where Spotify leads them back: the login ends here, for the browser that began it."""
+        spotify = self.hub.spotify
+        begun = spotify.begun_by(request.cookies.get(CONNECTING, ""))
+        if begun is None:
+            return page(
+                403,
+                "Not connected",
+                "This browser has no login under way: open the link from `/spotify connect`, and go on from there. It lasts ten minutes.",
+            )
+        try:
+            now, places = await self.hub.spotify_finish(begun.person, f"{spotify.redirect}?{request.query_string}")
+        except Refused as why:
+            return page(
+                400,
+                "Not connected",
+                f"{str(why)[:1].upper()}{str(why)[1:]}. `/spotify connect` on Discord begins again.",
+            )
+        then = (
+            f"What {begun.person.display} offers in {places} {'place' if places == 1 else 'places'} is this now."
+            if places
+            else "Nobody has it yet: on Discord, `/spotify offer` lends it to an agent."
+        )
+        done = page(
+            200,
+            "Connected",
+            f"The Spotify account {now.shown} is connected to {begun.person.display}. {then} You can close this page.",
+        )
+        done.del_cookie(CONNECTING, path="/", secure=True, httponly=True, samesite="Lax")
+        return done
 
     async def check(self, token: str) -> dict[str, Any] | None:
         """What hearth says of a visit, as it said it a moment ago or as it says it now: none, for one that's over."""
@@ -416,6 +491,16 @@ async def websocket(
 
         await asyncio.gather(carry(browser, upstream), carry(upstream, browser), return_exceptions=True)
         return browser
+
+
+def alone(response: web.Response) -> web.Response:
+    """A page whose address holds something of a login: kept nowhere, passed on to nobody, and shown inside no other."""
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+    )
+    return response
 
 
 def page(status: int, title: str, body: str, *, escape: bool = True) -> web.Response:

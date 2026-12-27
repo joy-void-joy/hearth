@@ -55,7 +55,7 @@ from wick import room
 from wick.config import Config
 from wick.hearth import Hearth
 from wick.hub import Hub, shortly, status_of
-from wick.spotify import BEGUN_FOR
+from wick.spotify import BEGUN_FOR, NOWHERE
 from wick.store import Agent, Message, Person, Place, Someone, Store
 from wick.tools import Refused
 
@@ -248,7 +248,7 @@ class TakeBack(discord.ui.DynamicItem[discord.ui.Button[Any]], template=r"hearth
         await interaction.followup.send(f"-# {said}", ephemeral=True)
 
 
-def spotify_told(host: str, link: str, *, can_change: bool, own_app: bool) -> str:
+def spotify_told(host: str, link: str, *, can_change: bool, own_app: bool, lands: bool) -> str:
     """What someone reads before they connect their Spotify: what it lets agents do, who could read it, and how."""
     may = (
         "see what you play and have played, your library and your playlists, and **play, queue and change them too**"
@@ -260,14 +260,19 @@ def spotify_told(host: str, link: str, *, can_change: bool, own_app: bool) -> st
         if own_app
         else f" If Spotify refuses at the end, {host} first has to add you to the app, by your Spotify account's email."
     )
+    steps = (
+        f"**[Connect your Spotify](<{link}>)**. The link lasts ten minutes, and is yours: whoever opens it connects their "
+        f"Spotify to you. The page says once it's done.{first}"
+        if lands
+        else f"1. Open this, and agree: <{link}>\n"
+        f"2. It leads to a page that **won't load**, at an address beginning `{NOWHERE}`. Copy that whole address: don't "
+        "post it anywhere.\n"
+        f"3. Press the button, and paste it.{first}"
+    )
     return (
         f"This lets agents you offer it to {may}. Nobody has it until you use `/spotify offer`.\n"
         f"Your login is kept on the machine hearth runs on, where {host}, who runs it, could read it. `/spotify disconnect` "
-        "deletes it.\n\n"
-        f"1. Open this, and agree: <{link}>\n"
-        "2. It leads to a page that **won't load**, at an address beginning `http://127.0.0.1:8899/callback`. Copy that "
-        "whole address: don't post it anywhere.\n"
-        f"3. Press the button, and paste it.{first}"
+        f"deletes it.\n\n{steps}"
     )
 
 
@@ -930,8 +935,14 @@ class Bot(discord.Client):
                 await interaction.followup.send(f"Not begun: {why}.", ephemeral=True)
                 return
             await interaction.followup.send(
-                spotify_told(self.hub.host_name(), link, can_change=can_change, own_app=client_id is not None),
-                view=Landed(self.hub),
+                spotify_told(
+                    self.hub.host_name(),
+                    link,
+                    can_change=can_change,
+                    own_app=client_id is not None,
+                    lands=self.hub.spotify.lands,
+                ),
+                view=discord.utils.MISSING if self.hub.spotify.lands else Landed(self.hub),
                 ephemeral=True,
             )
 

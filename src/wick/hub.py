@@ -1571,7 +1571,7 @@ class Hub:
 
     async def spotify_begin(self, person: Person, *, can_change: bool, client_id: str | None) -> str:
         account, _, _ = await self.spotify_of(person)
-        return await self.spotify.begin(account, can_change=can_change, client_id=client_id)
+        return await self.spotify.begin(person, account, can_change=can_change, client_id=client_id)
 
     async def spotify_finish(self, person: Person, address: str) -> tuple[Connected, int]:
         """End the login they began. What they offer already says what it is now: return it, and in how many places."""

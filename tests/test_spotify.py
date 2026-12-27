@@ -3,13 +3,20 @@ and no Spotify."""
 
 from __future__ import annotations
 
+import dataclasses
+
 import sys
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import discord
 import pytest
+import pytest_asyncio
+from aiohttp import DummyCookieJar
+from aiohttp.test_utils import TestClient, TestServer
+from multidict import CIMultiDictProxy
 from test_bot import bot, used  # noqa: F401 - `bot` is a fixture
 from test_hub import BEN, CLEO, account, hub, posted, spawn  # noqa: F401 - `hub` is a fixture
 from test_words import Agent, ada  # noqa: F401 - `ada` is a fixture
@@ -20,6 +27,9 @@ from wick.hearth import Refused
 from wick.hub import Hub
 from wick.spotify import offered_as
 from wick.store import Person, Someone
+from wick.web import Visitors
+
+type Browse = Callable[..., Awaitable[tuple[int, str, CIMultiDictProxy[str]]]]
 
 SPOTCTL = '''
 import json, os, sys
@@ -45,6 +55,8 @@ elif sys.argv[2] == "begin":
     print(json.dumps({"client_id": "c", "verifier": "v" + at.name, "state": state, "url": f"https://spotify.example/{look}/{state}"}))
 else:
     given = json.load(sys.stdin)
+    if "error=" in given["address"]:
+        sys.exit("spotctl: Spotify login failed: access_denied.")
     if given["state"] not in given["address"]:
         sys.exit("spotctl: That address is from another login.")
     name = given["address"].rsplit("=", 1)[1]
@@ -213,3 +225,115 @@ def test_what_its_offered_as_is_a_name_a_server_may_have() -> None:
     assert offered_as("Ünïcode name!") == "spotify-n-code-name"
     assert offered_as("…") == "spotify-someone"
     assert len(offered_as("a" * 60)) == 32
+
+
+# Where people's browsers reach wick, Spotify leads them to a page of its own, which ends the login.
+
+AT = "https://connect.pages.example.org"
+
+
+@pytest_asyncio.fixture
+async def pages(hub: Hub) -> AsyncIterator[Browse]:  # noqa: F811
+    hub.config = hub.spotify.config = dataclasses.replace(hub.config, pages_url="https://pages.example.org")
+    async with TestClient(TestServer(Visitors(hub).app()), cookie_jar=DummyCookieJar()) as client:
+
+        async def browse(
+            method: str, url: str, cookie: str = "", origin: str | None = None, host: str | None = None
+        ) -> tuple[int, str, CIMultiDictProxy[str]]:
+            headers = {"Host": host or AT.removeprefix("https://")}
+            headers |= {"Cookie": cookie} if cookie else {}
+            headers |= {"Origin": origin} if origin else {}
+            got = await client.request(method, url.removeprefix(AT), headers=headers, allow_redirects=False)
+            return got.status, await got.text(), got.headers
+
+        yield browse
+
+
+async def goes_on(browse: Browse, link: str) -> tuple[str, str]:
+    """Someone opening a link, and going on from it: what their browser carries then, and where Spotify leads them back."""
+    status, _, headers = await browse("POST", link, origin=AT)
+    assert status == 303
+    return headers["Set-Cookie"].split(";")[0], f"{AT}/spotify?code=c&state={headers['Location'].rsplit('/', 1)[1]}"
+
+
+async def test_a_login_ends_on_the_page_spotify_leads_back_to(hub: Hub, pages: Browse) -> None:  # noqa: F811
+    link = await hub.spotify_begin(BEN, can_change=False, client_id=None)
+    assert link.startswith(f"{AT}/spotify?ticket=")
+    for _ in range(2):  # looked at, as a preview of it does, it begins nothing, and stays good
+        status, said, headers = await pages("GET", link)
+        assert status == 200 and "is connected to <b>Ben</b> (@ben on Discord)" in said
+        assert "If that isn't you, close this page" in said and "change nothing" in said and "Lou, who runs it" in said
+        assert headers["Cache-Control"] == "no-store" and headers["Referrer-Policy"] == "no-referrer"
+        assert "frame-ancestors 'none'" in headers["Content-Security-Policy"] and "Set-Cookie" not in headers
+    assert (await pages("POST", link, origin="https://elsewhere.example"))[0] == 403
+    assert (await pages("GET", f"{AT}/spotify?ticket=another"))[0] == 404
+    assert (await pages("GET", f"{AT}/else"))[0] == 404
+    status, _, headers = await pages("POST", link, origin=AT)
+    assert status == 303 and headers["Location"].startswith("https://spotify.example/look/")
+    cookie = headers["Set-Cookie"]
+    assert cookie.startswith("__Host-") and "Secure" in cookie and "HttpOnly" in cookie and "Domain" not in cookie
+    carried, back = await goes_on(pages, link)
+    of = await hub.account_of(Someone("person", BEN.id, BEN.display))
+    status, said, _ = await pages("GET", back)  # another browser, which never went on from the page
+    assert status == 403 and "no login under way" in said and hub.spotify.connected(of) is None
+    status, said, headers = await pages("GET", back, cookie=carried)
+    assert status == 200 and "is connected to Ben. Nobody has it yet" in said and "/spotify offer" in said
+    assert "Max-Age=0" in headers["Set-Cookie"]
+    assert hub.spotify.connected(of) is not None
+    assert (await pages("GET", back, cookie=carried))[0] == 403  # once
+
+
+async def test_nobodys_login_ends_as_anothers(hub: Hub, pages: Browse) -> None:  # noqa: F811
+    bens, back_to_ben = await goes_on(pages, await hub.spotify_begin(BEN, can_change=False, client_id=None))
+    cleos, _ = await goes_on(pages, await hub.spotify_begin(CLEO, can_change=False, client_id=None))
+    status, said, _ = await pages("GET", back_to_ben, cookie=cleos)
+    assert status == 400 and "from another login" in said
+    accounts = [await hub.account_of(Someone("person", p.id, p.display)) for p in (BEN, CLEO)]
+    assert [hub.spotify.connected(a) for a in accounts] == [None, None]
+    assert (await pages("GET", back_to_ben, cookie=bens))[0] == 200
+    assert hub.spotify.connected(accounts[0]) is not None and hub.spotify.connected(accounts[1]) is None
+
+
+async def test_a_link_lapses_and_a_newer_one_replaces_it(
+    hub: Hub,  # noqa: F811
+    pages: Browse,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    older = await hub.spotify_begin(BEN, can_change=False, client_id=None)
+    link = await hub.spotify_begin(BEN, can_change=True, client_id=None)
+    assert (await pages("GET", older))[0] == 404
+    assert "<b>and play, queue and change them</b>" in (await pages("GET", link))[1]
+    carried, back = await goes_on(pages, link)
+    status, said, _ = await pages("GET", back.replace("code=c", "error=access_denied"), cookie=carried)
+    assert status == 400 and "access_denied" in said
+    monkeypatch.setattr(spotify, "BEGUN_FOR", -1.0)
+    assert (await pages("GET", link))[0] == 404 and (await pages("GET", back, cookie=carried))[0] == 403
+
+
+async def test_what_someone_calls_themselves_is_only_words_there(hub: Hub, pages: Browse) -> None:  # noqa: F811
+    odd = dataclasses.replace(BEN, display="<script>alert(1)</script>", handle='"><b>x')
+    link = await hub.spotify_begin(odd, can_change=False, client_id=None)
+    said = (await pages("GET", link))[1]
+    assert "<script" not in said and "&lt;script&gt;" in said and '"><b>x' not in said
+    carried, back = await goes_on(pages, link)
+    assert "<script" not in (await pages("GET", back, cookie=carried))[1]
+
+
+async def test_that_address_is_wicks_whatever_an_agent_goes_by(hub: Hub, pages: Browse) -> None:  # noqa: F811
+    await spawn(hub, name="connect")
+    link = await hub.spotify_begin(BEN, can_change=False, client_id=None)
+    assert (await pages("GET", link))[0] == 200 and (await pages("GET", f"{AT}/"))[0] == 404
+    asked = "/_hearth/ask?domain=connect.pages.example.org"  # so the proxy can have a certificate for it
+    assert (await pages("GET", asked, host="127.0.0.1:8801"))[0] == 200
+    assert (await pages("GET", link.replace(AT, ""), host="ada.pages.example.org"))[0] == 401
+
+
+async def test_the_link_is_all_someone_is_given_where_a_page_ends_it(bot: Bot, pages: Browse) -> None:  # noqa: F811
+    said = await command(bot, "connect")
+    assert (
+        f"[Connect your Spotify](<{AT}/spotify?ticket=" in said
+        and "whoever opens it connects their Spotify to you" in said
+    )
+    assert "won't load" not in said and "paste" not in said and len(said) <= 2000
+    object.__setattr__(bot.hub.config, "spotify_client_id", "")
+    assert f"with `{AT}/spotify` as its redirect" in await command(bot, "connect")

@@ -34,12 +34,13 @@ def main(argv: list[str] | None = None) -> int:
     steps = parser.add_subparsers(dest="step", required=True)
     begin = steps.add_parser("begin")
     begin.add_argument("--client-id", required=True)
+    begin.add_argument("--redirect", required=True)
     begin.add_argument("--read-only", action="store_true")
     steps.add_parser("finish")
     args = parser.parse_args(argv)
     try:
         if args.step == "begin":
-            told = asdict(client.begin_login(args.client_id, read_only=args.read_only))
+            told = asdict(client.begin_login(args.client_id, args.redirect, read_only=args.read_only))
         else:
             told = finished(json.load(sys.stdin))
     except SpotifyError as error:

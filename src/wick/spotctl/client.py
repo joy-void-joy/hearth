@@ -22,8 +22,6 @@ ACCOUNTS_URL = "https://accounts.spotify.com"
 API_URL = "https://api.spotify.com/v1"
 
 # Spotify refuses `localhost` as a redirect URI, so this has to be the IP literal.
-# Nothing of ours answers there: whoever logs in does it in a browser of their own, and gives back the address it led to.
-REDIRECT_URI = "http://127.0.0.1:8899/callback"
 
 SCOPES = (
     "user-read-playback-state",
@@ -268,9 +266,11 @@ class Attempt:
     verifier: str
     state: str
     url: str
+    redirect: str
+    """Where Spotify leads whoever agrees: one the app names."""
 
 
-def begin_login(client_id: str, *, read_only: bool) -> Attempt:
+def begin_login(client_id: str, redirect: str, *, read_only: bool) -> Attempt:
     """Begin a login through a Spotify app, by its client ID."""
     verifier = secrets.token_urlsafe(64)
     digest = hashlib.sha256(verifier.encode()).digest()
@@ -279,14 +279,14 @@ def begin_login(client_id: str, *, read_only: bool) -> Attempt:
         {
             "client_id": client_id,
             "response_type": "code",
-            "redirect_uri": REDIRECT_URI,
+            "redirect_uri": redirect,
             "code_challenge_method": "S256",
             "code_challenge": base64.urlsafe_b64encode(digest).rstrip(b"=").decode(),
             "state": state,
             "scope": " ".join(READ_SCOPES if read_only else SCOPES),
         }
     )
-    return Attempt(client_id, verifier, state, f"{ACCOUNTS_URL}/authorize?{query}")
+    return Attempt(client_id, verifier, state, f"{ACCOUNTS_URL}/authorize?{query}", redirect)
 
 
 def _redeem(attempt: Attempt, code: str) -> None:
@@ -294,7 +294,7 @@ def _redeem(attempt: Attempt, code: str) -> None:
         {
             "grant_type": "authorization_code",
             "code": code,
-            "redirect_uri": REDIRECT_URI,
+            "redirect_uri": attempt.redirect,
             "client_id": attempt.client_id,
             "code_verifier": attempt.verifier,
         }
@@ -306,10 +306,8 @@ def finish_login(attempt: Attempt, address: str) -> None:
     """End a login with the address the browser landed on, whether or not a page was there to answer it."""
     parts = urlsplit(address.strip().strip("<>"))
     query = parse_qs(parts.query)
-    if parts.path != "/callback" or not ({"code", "error"} & query.keys()):
-        raise SpotifyError(
-            f"That isn't the address Spotify sent you to: it begins with {REDIRECT_URI}?code=, and the page there doesn't load."
-        )
+    if parts.path != urlsplit(attempt.redirect).path or not ({"code", "error"} & query.keys()):
+        raise SpotifyError(f"That isn't the address Spotify sent you to: it begins with {attempt.redirect}?code=.")
     if not secrets.compare_digest(query.get("state", [""])[0].encode(), attempt.state.encode()):
         raise SpotifyError(
             "That address is from another login. Open the newest link, and give the address it leads to."
