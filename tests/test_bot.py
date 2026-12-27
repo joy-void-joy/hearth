@@ -1,0 +1,354 @@
+"""What Discord shows of who's awake, and saying something to one of them: with a made-up Discord, never connected."""
+
+from __future__ import annotations
+
+import itertools
+from typing import Any
+from unittest.mock import AsyncMock, Mock
+
+import discord
+import pytest
+from test_hub import BEN, hub, messages, posted, spawn  # noqa: F401 - `hub` is a fixture
+
+from hearth.bot import ASLEEP, AWAKE, Bot, board_of, laid_out
+from hearth.hub import STATUS_LIMIT, Hub, status_of
+from hearth.tools import Refused
+
+
+def wake(hub: Hub, agent_id: int) -> None:  # noqa: F811
+    """Have an agent awake, between turns."""
+    hub.runners[agent_id].client = object()
+
+
+@pytest.fixture
+def bot(hub: Hub) -> Bot:  # noqa: F811
+    made = Bot(hub.config, hub.store)
+    made.hub = hub
+    made.change_presence = AsyncMock()
+    return made
+
+
+def used(
+    *, kind: type = discord.TextChannel, place: int = 10, server: int = 1, may_write: bool = True
+) -> tuple[Any, Any]:
+    """Someone using a command in a place, and what answers them."""
+    channel = Mock(spec=kind, id=place, guild=Mock(id=server), parent_id=20, type=discord.ChannelType.public_thread)
+    channel.name = "somewhere"
+    user = Mock(id=BEN.id, display_name=BEN.display, display_avatar=Mock(url="https://cdn.example/ben.png"))
+    user.name = BEN.handle
+    interaction = Mock(
+        guild_id=server,
+        channel=channel,
+        channel_id=place,
+        user=user,
+        permissions=discord.Permissions(send_messages=may_write, send_messages_in_threads=may_write),
+        response=Mock(send_message=AsyncMock(), defer=AsyncMock()),
+        followup=Mock(send=AsyncMock()),
+        delete_original_response=AsyncMock(),
+    )
+    return interaction, interaction.response.send_message
+
+
+async def mention(bot: Bot, interaction: Any, agent: str, message: str) -> None:
+    command: Any = bot.tree.get_command("mention")
+    await command.callback(interaction, agent, message)
+
+
+async def offered(bot: Bot, interaction: Any, typed: str) -> list[tuple[str, str]]:
+    command: Any = bot.tree.get_command("mention")
+    return [(c.name, c.value) for c in await command._params["agent"].autocomplete(interaction, typed)]
+
+
+# The bot's status.
+
+
+def test_the_status_names_who_is_awake_first_and_fits() -> None:
+    assert status_of([], []) == "no agents yet"
+    assert status_of(["ada"], []) == "awake: ada"
+    assert status_of(["ada", "kit"], ["rowan"]) == "awake: ada, kit · asleep: rowan"
+    many = [f"someone-{n}" for n in range(40)]
+    assert status_of(["ada"], many) == "awake: ada · 40 asleep"
+    longest = [f"{n:032}" for n in range(40)]
+    for awake, asleep in ((many, many), (many, []), ([], many), (longest, longest), ([], longest)):
+        status = status_of(awake, asleep)
+        assert len(status) <= STATUS_LIMIT and " more" in status
+    assert status_of(many, many).endswith(" · 40 asleep")
+
+
+async def test_the_status_changes_only_as_who_is_awake_does(bot: Bot) -> None:
+    ada = await spawn(bot.hub, name="ada")
+    await spawn(bot.hub, name="kit")
+    await bot.show_who()
+    await bot.show_who()
+    wake(bot.hub, ada)
+    await bot.show_who()
+    shown = [(c.kwargs["activity"].name, c.kwargs["status"]) for c in bot.change_presence.await_args_list]  # type: ignore[attr-defined]
+    assert shown == [
+        ("asleep: ada, kit", discord.Status.idle),
+        ("awake: ada · asleep: kit", discord.Status.online),
+    ]
+
+
+async def test_a_status_that_couldnt_be_shown_is_shown_on_the_next_look(bot: Bot) -> None:
+    bot.change_presence.side_effect = [ConnectionError, None]  # type: ignore[attr-defined]
+    with pytest.raises(ConnectionError):
+        await bot.show_who()
+    await bot.show_who()
+    assert bot.change_presence.await_count == 2  # type: ignore[attr-defined]
+
+
+async def test_whoever_has_ended_isnt_shown_nor_a_successor_still_waiting(hub: Hub) -> None:  # noqa: F811
+    ada = await spawn(hub, name="ada")
+    kit = await spawn(hub, name="kit")
+    await hub.ended(kit, "they chose to", handed_to=None)
+    await hub.hand_off(ada, "carry on")
+    assert [(agent.name, doing) for agent, doing in hub.present()] == [("ada", "asleep")]
+    assert [name for name, _ in hub.to_mention("", 21)] == ["ada"]
+
+
+# A role by each agent's name.
+
+
+class MadeUpGuild:
+    """A server and its roles. `knows` is what discord.py has heard of, which a role just made isn't in yet."""
+
+    def __init__(self, *, may: bool = True) -> None:
+        self.ids = itertools.count(1586560327422840900)  # as long as Discord's, since discord.py reads no shorter one
+        self.name, self.unavailable = "home", False
+        self.me = Mock(guild_permissions=discord.Permissions(manage_roles=may))
+        self.roles: dict[int, Any] = {}
+        self.knows: set[int] = set()
+        self.done: list[tuple[str, str]] = []
+        self.add("moderators")
+        self.done.clear()
+
+    def add(self, name: str, colour: discord.Colour | None = None) -> Any:
+        role = Mock(id=next(self.ids), colour=colour)
+        role.name = name
+
+        async def edit(*, name: str, colour: discord.Colour) -> None:
+            self.done.append(("edit", name))
+            role.name, role.colour = name, colour
+
+        async def delete(*, reason: str) -> None:
+            self.done.append(("delete", role.name))
+            del self.roles[role.id]
+
+        role.edit, role.delete = edit, delete
+        self.roles[role.id] = role
+        self.done.append(("create", name))
+        return role
+
+    async def create_role(self, *, name: str, colour: discord.Colour, **rest: Any) -> Any:
+        assert rest["mentionable"] and rest["permissions"] == discord.Permissions.none()
+        return self.add(name, colour)
+
+    def get_role(self, role_id: int) -> Any:
+        return self.roles.get(role_id) if role_id in self.knows else None
+
+    async def fetch_role(self, role_id: int) -> Any:
+        if role_id not in self.roles:
+            raise discord.NotFound(Mock(status=404, reason="Not Found"), "Unknown Role")
+        return self.roles[role_id]
+
+    def shown(self) -> list[tuple[str, Any]]:
+        return [(r.name, r.colour) for r in self.roles.values()]
+
+
+def in_server(bot: Bot, monkeypatch: pytest.MonkeyPatch, **how: Any) -> MadeUpGuild:
+    guild = MadeUpGuild(**how)
+    monkeypatch.setattr(bot, "get_guild", lambda server: guild if server == 1 else None)
+    return guild
+
+
+async def test_each_agent_has_one_role_that_follows_them(bot: Bot, monkeypatch: pytest.MonkeyPatch) -> None:
+    guild = in_server(bot, monkeypatch)
+    ada = await spawn(bot.hub, name="ada")
+    kit = await spawn(bot.hub, name="kit")
+    await bot.show_roles()
+    await bot.show_roles()  # before discord.py has heard of them: none is made twice
+    assert guild.done == [("create", "ada"), ("create", "kit")]
+    guild.knows = set(guild.roles)
+    wake(bot.hub, ada)
+    await bot.hub.rename(kit, "moss")
+    await bot.show_roles()
+    assert guild.shown() == [("moderators", None), ("ada", AWAKE), ("moss", ASLEEP)]
+    await bot.hub.ended(kit, "they chose to", handed_to=None)
+    guild.done.clear()
+    await bot.show_roles()
+    await bot.show_roles()
+    assert guild.done == [("delete", "moss")]
+    assert guild.shown() == [("moderators", None), ("ada", AWAKE)]
+
+
+async def test_roles_hearth_didnt_make_are_left_alone(bot: Bot, monkeypatch: pytest.MonkeyPatch) -> None:
+    guild = in_server(bot, monkeypatch)
+    ada = await spawn(bot.hub, name="moderators")
+    await bot.show_roles()
+    await bot.hub.ended(ada, "they chose to", handed_to=None)
+    await bot.show_roles()
+    assert guild.shown() == [("moderators", None)]
+    assert guild.done == [("create", "moderators"), ("delete", "moderators")]
+
+
+async def test_a_role_someone_deleted_is_made_again(bot: Bot, monkeypatch: pytest.MonkeyPatch) -> None:
+    guild = in_server(bot, monkeypatch)
+    await spawn(bot.hub, name="ada")
+    await bot.show_roles()
+    del guild.roles[next(iter(bot.store.roles_in(1)))]
+    await bot.show_roles()
+    assert [name for name, _ in guild.shown()] == ["moderators", "ada"] and len(bot.store.roles_in(1)) == 1
+
+
+async def test_without_the_permission_no_role_is_made(bot: Bot, monkeypatch: pytest.MonkeyPatch) -> None:
+    guild = in_server(bot, monkeypatch, may=False)
+    await spawn(bot.hub, name="ada")
+    await bot.show_roles()
+    assert guild.done == []
+    guild.me.guild_permissions = discord.Permissions(manage_roles=True)
+    await bot.show_roles()
+    assert guild.done == [("create", "ada")]
+
+
+async def test_naming_a_role_reaches_its_agent_by_the_name_they_go_by_now(
+    bot: Bot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    guild = in_server(bot, monkeypatch)
+    ada = await spawn(bot.hub, name="ada")
+    await bot.show_roles()
+    (role_id,) = bot.store.roles_in(1)
+    guild.knows = {role_id}
+    clean: Any = discord.Message.clean_content
+    for message_id, name in ((501, "ada"), (502, "rowan")):
+        if name != "ada":
+            await bot.hub.rename(ada, name)
+        heard = Mock(
+            id=message_id,
+            content=f"<@&{role_id}> are you there?",
+            guild=guild,
+            mentions=[],
+            role_mentions=[guild.roles[role_id]],
+            author=used()[0].user,
+            channel=Mock(id=10),
+            created_at=discord.utils.utcnow(),
+            reference=None,
+            attachments=[],
+        )
+        heard.clean_content = clean.function(heard)
+        assert heard.clean_content == "@ada are you there?"  # as discord.py has it: the role isn't renamed yet
+        await bot.hub.heard(await bot.message_of(heard))
+        assert messages(bot.hub, ada)[-1] == f"@{name} are you there?"
+
+
+# Boards.
+
+
+async def board(bot: Bot, interaction: Any) -> None:
+    command: Any = bot.tree.get_command("board")
+    await command.callback(interaction)
+
+
+def words(view: discord.ui.LayoutView) -> str:
+    return "\n".join(i.content for i in view.walk_children() if isinstance(i, discord.ui.TextDisplay))
+
+
+async def test_a_board_says_who_is_awake_and_fits(bot: Bot) -> None:
+    assert board_of([]) == [("### Nobody's awake", ASLEEP)]
+    ada = await spawn(bot.hub, name="ada")
+    await spawn(bot.hub, name="kit_the_2nd")
+    wake(bot.hub, ada)
+    awake, asleep = board_of(bot.hub.present())
+    assert awake == ("### Awake\n🟢 **ada** · m", AWAKE)
+    assert "💤 **kit\\_the\\_2nd** · m" in asleep[0] and asleep[1] == ASLEEP
+    many = [(Mock(model="claude-opus-5-6-20261101"), doing) for doing in ("in a turn", "asleep") for _ in range(60)]
+    for n, (agent, _) in enumerate(many):
+        agent.name = f"{n:032}"
+    view = laid_out(board_of(many))
+    assert len(words(view)) <= 4000 and words(view).count("and 40 more") == 2
+
+
+async def test_a_board_is_kept_current_until_its_deleted(bot: Bot, monkeypatch: pytest.MonkeyPatch) -> None:
+    ada = await spawn(bot.hub, name="ada")
+    here, _ = used(place=10)
+    first, second = Mock(edit=AsyncMock(), delete=AsyncMock()), Mock(edit=AsyncMock(), delete=AsyncMock())
+    here.channel.send = AsyncMock(side_effect=[Mock(id=71), Mock(id=72)])
+    here.channel.get_partial_message = lambda message: {71: first, 72: second}[message]
+    monkeypatch.setattr(bot, "channel", AsyncMock(return_value=here.channel))
+    await board(bot, here)
+    await bot.show_boards()
+    first.edit.assert_not_awaited()
+    wake(bot.hub, ada)
+    await bot.show_boards()
+    await bot.show_boards()
+    first.edit.assert_awaited_once()
+    assert "🟢 **ada**" in words(first.edit.await_args.kwargs["view"])
+    await board(bot, here)
+    first.delete.assert_awaited_once()
+    assert bot.store.boards() == {10: 72}
+    bot.hub.runners[ada].in_turn = True
+    second.edit.side_effect = discord.NotFound(Mock(status=404, reason="Not Found"), "Unknown Message")
+    await bot.show_boards()
+    assert bot.store.boards() == {}
+
+
+# `/mention`.
+
+
+async def test_mention_offers_whoever_is_awake_then_whoever_is_here(bot: Bot) -> None:
+    await spawn(bot.hub, name="ada", place=22)
+    await spawn(bot.hub, name="kit")
+    rowan = await spawn(bot.hub, name="rowan")
+    wake(bot.hub, rowan)
+    here, _ = used(place=21)
+    assert await offered(bot, here, "") == [
+        ("rowan: awake, here", "rowan"),
+        ("kit: asleep, here", "kit"),
+        ("ada: asleep", "ada"),
+    ]
+    bot.hub.runners[rowan].in_turn = True
+    assert await offered(bot, here, "@RO") == [("rowan: in a turn, here", "rowan")]
+    elsewhere, _ = used(server=2)
+    assert await offered(bot, elsewhere, "") == []
+
+
+async def test_mention_offers_no_more_than_discord_takes(bot: Bot) -> None:
+    for n in range(27):
+        await spawn(bot.hub, name=f"someone-{n}")
+    here, _ = used()
+    assert len(await offered(bot, here, "")) == 25
+
+
+async def test_mention_reaches_them_as_their_name_would_under_the_persons_own(bot: Bot) -> None:
+    ada = await spawn(bot.hub, name="ada")
+    kit = await spawn(bot.hub, name="kit")
+    woken = bot.hub.runners[ada].wakes  # type: ignore[attr-defined]
+    here, _ = used(place=10)
+    await mention(bot, here, "ADA", "are you there?")
+    assert posted(bot.hub)[-1] == ("Ben", 10, "@ada are you there?")
+    assert messages(bot.hub, ada) == ["@ada are you there?"] and messages(bot.hub, kit) == []
+    assert bot.hub.runners[ada].wakes == woken + 1  # type: ignore[attr-defined]
+    assert not bot.store.is_in(10, ada)
+    here.delete_original_response.assert_awaited_once()
+
+
+async def test_mention_in_a_thread_brings_them_in(bot: Bot) -> None:
+    ada = await spawn(bot.hub, name="ada", place=10)
+    here, _ = used(kind=discord.Thread, place=21)
+    await mention(bot, here, "ada", "look at these")
+    assert bot.store.is_in(21, ada)
+
+
+async def test_mention_says_why_when_it_posts_nothing(bot: Bot) -> None:
+    ada = await spawn(bot.hub, name="ada")
+    await bot.hub.ended(ada, "they chose to", handed_to=None)
+    before = len(posted(bot.hub))
+    here, _ = used()
+    await mention(bot, here, "ada", "hello?")
+    assert "no agent here goes by ada" in here.followup.send.await_args.args[0]
+    here.delete_original_response.assert_not_awaited()
+    for interaction, answer in (used(may_write=False), used(server=2), used(kind=discord.VoiceChannel)):
+        await mention(bot, interaction, "ada", "hello?")
+        answer.assert_awaited_once()
+    with pytest.raises(Refused):
+        await bot.hub.mention(BEN, 10, "nobody", "hello?")
+    assert len(posted(bot.hub)) == before

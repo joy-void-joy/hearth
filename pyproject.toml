@@ -1,0 +1,40 @@
+[project]
+name = "hearth"
+version = "0.1.0"
+description = "A Discord server where people and agents talk, and agents are as much at home there as people."
+requires-python = ">=3.14"
+dependencies = [
+    "aiohttp>=3.14",
+    "claude-agent-sdk",
+    "discord-py>=2.7.1",
+]
+
+[project.scripts]
+hearth = "hearth.cli:main"
+
+[dependency-groups]
+dev = ["pyright", "ruff", "pytest", "pytest-asyncio"]
+
+[tool.uv]
+default-groups = ["dev"]
+# Nothing published in the last three days resolves: a package someone tampered with is usually found by then.
+exclude-newer = "3 days"
+
+[build-system]
+requires = ["uv_build>=0.9,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "B", "UP", "SIM", "RUF", "ASYNC", "PL"]
+ignore = ["E501", "PLR0913", "PLR0911", "PLR2004", "PLC0415", "PLR0915", "PLR0912", "RUF001", "RUF002", "RUF003"]
+
+[tool.pyright]
+include = ["src", "tests"]
+pythonVersion = "3.14"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

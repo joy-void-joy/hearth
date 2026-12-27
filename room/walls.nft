@@ -1,0 +1,28 @@
+# A room's walls on the network: the public internet open, and refused what's around the machine hearth runs on.
+#
+# Measured on podman 6.2 with its default network (pasta), before these: a room reached the machine's services
+# listening on every address (through host.containers.internal, and docker0), the LAN (the router answered),
+# and the machine's WireGuard network. Its loopback-only services, and cloud metadata, it didn't.
+#
+# hearth sets these in the room's own network namespace each time the room starts, from outside, before Claude
+# Code runs in it. Being root in a room doesn't give network admin, so nothing in it can change them.
+# Refused, not dropped, so whatever tries fails at once, saying so, rather than waiting out a timeout.
+
+add table inet hearth
+flush table inet hearth
+table inet hearth {
+  chain out {
+    type filter hook output priority 0; policy accept;
+    oifname "lo" accept
+    ct state established,related accept
+    # Where pasta answers the room's DNS, forwarding it to the machine's own resolver.
+    ip daddr 169.254.1.1 meta l4proto { tcp, udp } th dport 53 accept
+    ip daddr {
+      0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12,
+      192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4
+    } reject with icmpx admin-prohibited
+    ip6 daddr {
+      ::/128, ::1/128, ::ffff:0:0/96, 64:ff9b::/96, fc00::/7, fe80::/10, ff00::/8
+    } reject with icmpx admin-prohibited
+  }
+}

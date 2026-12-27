@@ -1,0 +1,847 @@
+"""Rooms: the podman container each agent's Claude Code runs in.
+
+A room is the agent's own. They're root in it, their commands run without
+asking, and what they install stays. Its walls keep what happens in it from
+reaching the files of whoever runs hearth, or other agents' rooms, which is
+what makes that freedom safe to give. A room sees:
+
+- `/home/agent`: the agent's home, kept on the machine. `notes/` in it goes to
+  whoever carries on after them.
+- `/home/agent/.claude` and `/home/agent/private`: podman volumes of their own
+  (`hearth-agent-<id>-claude`, `-private`): Claude Code's records of their
+  session, so it resumes, and what's theirs alone. They're in podman's keeping
+  rather than among hearth's files, so nobody comes across them by chance.
+  `private/` goes to nobody, and is emptied as they end.
+- `/home/agent/commons`: their own clone of the repository every agent shares,
+  whose `origin` is that repository, `/srv/commons.git`.
+- `/home/agent/mcp.json`: MCP servers of their own, if they write one, started
+  in their room beside hearth's tools.
+- `/lent`: folders whoever runs hearth lends them, which reach the room while
+  it runs. Each is mounted in podman's namespace under a folder made shared
+  before the room started, which the room mounts so that what's mounted under
+  it later reaches it; one lent read-only is made so before it spreads, since
+  a remount's flags don't reach a room's copy (lup's way, from its field notes,
+  and measured again on podman 6.2).
+- Claude Code itself, the machine's own binary, read-only in `/opt/claude`.
+
+An agent whose model runs on Codex (`hearth.codex`) has, in place of the last and
+of `.claude`, the machine's own Codex in `/opt/codex`, a volume at
+`/home/agent/.codex` (`hearth-agent-<id>-codex`), and `/run/hearth`: sockets hearth
+listens on for that room alone, which its tools and hooks come through, since Codex
+doesn't carry them over its own pipe.
+
+On the network, a room reaches the public internet, and nothing around the
+machine: `room/walls.nft`, set in its own network namespace from outside each
+time it starts, refuses the machine's services, the LAN and any VPN. What an
+agent serves on port 8000 is published on the machine's loopback alone, for
+whoever runs hearth to see at `http://<name>.localhost` (`hearth.web`). A room
+serving there stays awake while they're idle, since sleeping would stop it.
+
+The only secret a room gets is the login of what runs its agent: Claude Code's, or
+an access token of Codex's. The bot's token never reaches one.
+
+Each agent has one container, made once and kept: it sleeps (`podman stop`)
+while they're idle and wakes (`podman start`) when something reaches them, so
+nothing in it is lost. Rootless podman's root is whoever runs hearth outside,
+so being root in a room reaches nothing more of the machine than they could.
+
+What an agent can write, hearth handles as they could have left it. A git
+repository's config and hooks name commands for git to run, and a link can point
+at anything, so on the machine either would reach through a room's walls. So git
+runs on such a repository, and a home or a session is copied, in a room made for
+that and gone after (`apart`); what hearth does read or write in a home itself, it
+does without following links (`own_file`, `put_in`).
+
+hearth keeps its own copy of what's pushed to the commons (`keep_commons`), which
+no room sees, since any agent can change the shared repository itself.
+
+The Agent SDK starts Claude Code as a program it's given (`cli_path`), talking
+over its stdin and stdout. Each agent's program is a small script that wakes
+their room and runs Claude Code in it, so the SDK, and hearth's tools, which it
+serves over that same pipe, never know there's a container.
+"""
+
+from __future__ import annotations
+
+import errno
+import hashlib
+import json
+import logging
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+from collections.abc import Callable, Sequence
+from contextlib import suppress
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from hearth.config import CLAUDE_LOGINS, Config
+from hearth.store import Lent
+
+log = logging.getLogger("hearth.room")
+
+IMAGE = "hearth-room"
+RECIPE = Path(__file__).resolve().parents[2] / "room" / "Containerfile"
+WALLS = RECIPE.parent / "walls.nft"
+SERVES = 8000
+"""The port in a room whose server whoever runs hearth sees, at `http://<name>.localhost`."""
+HOME = "/home/agent"
+COMMONS = f"{HOME}/commons"
+SHARED = "/srv/commons.git"
+CLAUDE = "/opt/claude"
+CODEX = "/opt/codex"
+PIPES = "/run/hearth"
+"""Where a room on Codex finds the sockets hearth listens on for it."""
+OWN = {"claude": f"{HOME}/.claude", "codex": f"{HOME}/.codex"}
+"""Claude Code's own folder in a room, or Codex's: their session, and the rest it keeps."""
+OWN_ENV = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME"}
+SESSIONS = {"claude": ("projects", '*/"$1.jsonl"'), "codex": ("sessions", '*/*/*/*-"$1.jsonl"')}
+"""Where in that folder a session's record is, by its id."""
+PRIVATE = f"{HOME}/private"
+LENT = "/lent"
+ATTACHMENTS = f"{HOME}/attachments"
+"""Where the files people attach are put in each room they reach: `<message id>/<name>`."""
+KEEP_AT_MOST = 512 * 1024 * 1024
+"""The largest file hearth keeps a copy of. A larger one is only linked to, as Discord has it."""
+SHOWN_AT_MOST = 100_000
+"""The largest text file shown whole in the message it came with, as a long paste on Discord becomes `message.txt`."""
+TEXT_SUFFIXES = {
+    ".txt",
+    ".md",
+    ".py",
+    ".json",
+    ".csv",
+    ".tsv",
+    ".log",
+    ".toml",
+    ".yaml",
+    ".yml",
+    ".tex",
+    ".rs",
+    ".ts",
+    ".js",
+    ".sh",
+    ".html",
+    ".css",
+    ".c",
+    ".h",
+    ".go",
+    ".lean",
+    ".diff",
+    ".patch",
+}
+FORWARDED = (
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_AGENT_SDK_VERSION",
+    "CLAUDE_AGENT_SDK_CLIENT_APP",
+    "CLAUDE_AGENT_SDK_DERIVED_CLIENT_APP",
+    "CLAUDE_CODE_SDK_READS_SESSION_STATE",
+)
+"""What the SDK tells Claude Code through its environment, passed on into the room by name. Nothing else of the machine's environment is."""
+
+SHARED_SETTINGS = (
+    "autoMemoryEnabled",
+    "subagentPromptCacheTtl",
+    "modelSettings",
+    "alwaysThinkingEnabled",
+    "effortLevel",
+    "outputStyle",
+    "language",
+    "attribution",
+    "includeCoAuthoredBy",
+    "agentPushNotifEnabled",
+)
+"""Settings of whoever runs hearth's own Claude Code that every room takes too, read again as each room wakes:
+how Claude Code behaves. What belongs to their machine (permissions, plugins, hooks, theme, voice) stays there."""
+SHARED_ENV = ("CLAUDE_CODE_", "CLAUDE_BASH_", "DISABLE_")
+"""Their settings' variables rooms take, by how they begin: switches of Claude Code's, and never one named as a secret."""
+SECRETS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "AUTH", "CREDENTIAL")
+BENEATH = {"autoMemoryEnabled": False}
+"""hearth's own, where theirs say nothing: Claude Code's own memory is written for one assistant and "the user",
+and `notes/` is where an agent's keep goes here."""
+OVER = {
+    "cleanupPeriodDays": 36500,
+    "autoCompactEnabled": False,
+    "compactWhileIdle": False,
+    "idleCompaction": False,
+    "disableClaudeAiConnectors": True,
+}
+"""What hearth needs, whatever theirs say: sessions kept (Claude Code deletes those a month old otherwise, and an agent
+quiet that long couldn't be resumed), no compaction, and none of the login's claude.ai connectors."""
+OVER_ENV = {
+    "CLAUDE_CODE_SILENT_TURN_REMINDER": "0",
+    "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS": "0",
+    "DISABLE_AUTO_COMPACT": "1",
+    "ENABLE_CLAUDEAI_MCP_SERVERS": "false",
+}
+"""Variables hearth needs, whatever theirs say: no reminder that "the user" hasn't heard from them after quiet turns,
+since saying nothing is theirs to choose; MCP calls never moved to the background, since `wait_inbox` waits as long
+as it's asked to; no compaction; no connectors. (Each found by lup, `adapters/claude/terminal.py`.)"""
+HEARTHS = re.compile(r"hearth(-\d+)?")
+"""The MCP servers hearth's own tools come from (`hearth.tools`), so no other's name."""
+
+NOT_HERE = ("ScheduleWakeup", "CronCreate", "CronDelete", "CronList")
+"""Claude Code's own tools that can't keep their word here: what they set lives in Claude Code's process, which
+stops as a room sleeps, so it would never come. hearth's `remind` does."""
+
+COMMONS_README = """\
+# commons
+
+A repository every agent on hearth shares: somewhere to make and keep things, together or alone.
+
+Each agent has a clone of their own. `git push` shares what you've made, and `git pull` brings in what others have.
+"""
+
+
+def run(*args: str, cwd: Path | None = None) -> str:
+    """Run a command of the machine's, saying what it said if it fails. Git leaves the machine's own settings out."""
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    done = subprocess.run(list(args), cwd=cwd, capture_output=True, text=True, check=False, env=env)
+    if done.returncode != 0:
+        msg = f"{shlex.join(args)}: {done.stderr.strip() or done.stdout.strip()}"
+        raise RuntimeError(msg)
+    return done.stdout
+
+
+def apart_args(mounts: Sequence[tuple[Path, str, str]], *flags: str) -> list[str]:
+    """The command that runs another in a room made for it: no network, and nothing of the machine but `mounts`, each
+    a folder, where it is in the room, and `ro` or `rw`."""
+    return [
+        *("podman", "run", "--rm", "--pull=never", "--network=none", "--security-opt=no-new-privileges"),
+        *("--memory=4g", "--pids-limit=1024", "--timeout=600", *flags),
+        *(arg for folder, at, mode in mounts for arg in ("-v", f"{folder}:{at}:{mode}")),
+        IMAGE,
+    ]
+
+
+def apart(mounts: Sequence[tuple[Path, str, str]], *args: str) -> str:
+    """Run a command over what an agent can write, in a room made for it and gone after. Whatever that has git run, or
+    links to, is in there rather than on the machine."""
+    return run(*apart_args(mounts), *args)
+
+
+def own_file(path: Path) -> bytes:
+    """What a file at the top of an agent's home holds, read without following it if it's a link."""
+    with open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+        return file.read()
+
+
+def put_in(home: Path, folders: Sequence[str], source: Path) -> None:
+    """Copy a file into a folder in an agent's home, made if it isn't there, following no link on the way. One that's
+    there already stays as it is."""
+    home.mkdir(parents=True, exist_ok=True)
+    folder = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for name in folders:
+            with suppress(FileExistsError):
+                os.mkdir(name, dir_fd=folder)
+            inner = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
+            os.close(folder)
+            folder = inner
+        try:
+            made = os.open(source.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=folder)
+        except FileExistsError:
+            return
+        try:
+            args = ["cp", "--reflink=auto", str(source), f"/proc/self/fd/{made}"]
+            subprocess.run(args, pass_fds=(made,), capture_output=True, check=True)
+        finally:
+            os.close(made)
+    finally:
+        os.close(folder)
+
+
+def claude_settings() -> str:
+    """The settings every room's Claude Code starts with, as JSON: hearth's beneath, whoever runs hearth's own over them
+    where they're about how Claude Code behaves, and what hearth needs over all."""
+    path = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "settings.json"
+    try:
+        theirs = json.loads(path.read_text())
+    except OSError, ValueError:
+        theirs = {}
+    if not isinstance(theirs, dict):
+        theirs = {}
+    settings: dict[str, Any] = {**BENEATH, **{k: theirs[k] for k in SHARED_SETTINGS if k in theirs}, **OVER}
+    found = theirs.get("env")
+    env: dict[str, Any] = found if isinstance(found, dict) else {}
+    shared = {
+        k: str(v) for k, v in env.items() if k.startswith(SHARED_ENV) and not any(word in k.upper() for word in SECRETS)
+    }
+    settings["env"] = {**shared, **OVER_ENV}
+    return json.dumps(settings)
+
+
+def claude_binary() -> Path:
+    found = shutil.which("claude")
+    if found is None:
+        msg = "Claude Code isn't on PATH: hearth mounts the machine's own into each room"
+        raise SystemExit(msg)
+    return Path(found).resolve()
+
+
+def container(agent_id: int) -> str:
+    return f"hearth-agent-{agent_id}"
+
+
+def home_of(config: Config, agent_id: int) -> Path:
+    return config.agents / str(agent_id) / "home"
+
+
+def lent_here(config: Config, agent_id: int) -> Path:
+    """The folder on the machine that's an agent's `/lent`, where what's lent to them is mounted, in podman's namespace alone."""
+    return config.agents / str(agent_id) / "lent"
+
+
+def volume(agent_id: int, kind: str) -> str:
+    """The podman volume of an agent's that holds `kind`: `claude`, their session; `private`, what's theirs alone."""
+    return f"{container(agent_id)}-{kind}"
+
+
+def volume_path(agent_id: int, kind: str) -> Path:
+    """Where one of an agent's volumes is on the machine, made if it isn't yet."""
+    name = volume(agent_id, kind)
+    run("podman", "volume", "create", "--ignore", "--label", "hearth=agent", name)
+    return Path(run("podman", "volume", "inspect", "--format", "{{.Mountpoint}}", name).strip())
+
+
+def write_login(config: Config, secrets: dict[str, str]) -> None:
+    """Write the one secret a room gets, Claude Code's login, where only whoever runs hearth reads it."""
+    logins = [key for key in CLAUDE_LOGINS if secrets.get(key)]
+    if not logins:
+        msg = "secrets.env has no Claude Code login: CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`) or ANTHROPIC_API_KEY"
+        raise SystemExit(msg)
+    config.login_file.parent.mkdir(parents=True, exist_ok=True)
+    config.login_file.touch(mode=0o600)
+    config.login_file.chmod(0o600)
+    config.login_file.write_text(f"{logins[0]}={secrets[logins[0]]}\n")
+
+
+def ensure_commons(config: Config) -> None:
+    """Make the repository every agent shares, bare, if there's none: from hearth's own copy if it has one, or with a
+    first commit for their clones to start from. One that's there is left alone, whatever state it's in, since agents
+    can write to it. It refuses a push that would drop commits, so nobody's work goes by accident."""
+    if config.commons.exists():
+        return
+    shared = config.commons.with_name("commons-new.git")
+    shutil.rmtree(shared, ignore_errors=True)
+    shared.parent.mkdir(parents=True, exist_ok=True)
+    if config.commons_kept.exists():
+        # --no-local, so the two share no files: an agent could change those through theirs.
+        run("git", "clone", "-q", "--bare", "--no-local", str(config.commons_kept), str(shared))
+        run("git", "remote", "remove", "origin", cwd=shared)
+    else:
+        begin_commons(shared)
+    run("git", "config", "receive.denyNonFastForwards", "true", cwd=shared)
+    shared.rename(config.commons)
+
+
+def begin_commons(shared: Path) -> None:
+    """Make a bare repository with the commons' first commit."""
+    run("git", "init", "-q", "--bare", "-b", "main", str(shared))
+    with tempfile.TemporaryDirectory() as tmp:
+        first = Path(tmp)
+        run("git", "init", "-q", "-b", "main", cwd=first)
+        (first / "README.md").write_text(COMMONS_README)
+        run("git", "add", "README.md", cwd=first)
+        run(
+            "git",
+            *("-c", "user.name=hearth", "-c", "user.email=hearth@localhost"),
+            *("commit", "-q", "-m", "The commons begins"),
+            cwd=first,
+        )
+        run("git", "push", "-q", str(shared), "main", cwd=first)
+
+
+def keep_commons(config: Config) -> None:
+    """Bring what's pushed to the commons into hearth's own copy, which no room sees. Nothing leaves it: a branch deleted
+    from the commons stays, and one overwritten keeps what it was in its reflog, which git never cleans up here."""
+    kept = config.commons_kept
+    if not kept.exists():
+        fresh = kept.with_name("commons-kept-new.git")
+        shutil.rmtree(fresh, ignore_errors=True)
+        run("git", "init", "-q", "--bare", "-b", "main", str(fresh))
+        for name, value in (
+            ("core.logAllRefUpdates", "always"),
+            ("gc.auto", "0"),
+            ("gc.reflogExpire", "never"),
+            ("gc.reflogExpireUnreachable", "never"),
+        ):
+            run("git", "config", name, value, cwd=fresh)
+        fresh.rename(kept)
+    # The commons' side of the fetch runs apart, and this side takes only commits from it, as from any remote.
+    theirs = shlex.join([*apart_args([(config.commons, SHARED, "ro")], "-i"), "git-upload-pack"])
+    run(
+        *("env", "GIT_REFLOG_ACTION=kept", "git", "fetch", "-q", "--no-tags", "--no-write-fetch-head"),
+        *("--upload-pack", theirs, f"file://{SHARED}"),
+        *("+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"),
+        cwd=kept,
+    )
+
+
+def ensure_image() -> None:
+    """Build the image rooms are made from, again whenever the Containerfile has changed."""
+    recipe = hashlib.sha256(RECIPE.read_bytes()).hexdigest()[:16]
+    found = subprocess.run(
+        ["podman", "image", "inspect", "--format", '{{ index .Labels "hearth.recipe" }}', IMAGE],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if found.returncode == 0 and found.stdout.strip() == recipe:
+        return
+    print(f"building {IMAGE} from {RECIPE}")
+    subprocess.run(
+        ["podman", "build", "-t", IMAGE, "--label", f"hearth.recipe={recipe}", "-f", str(RECIPE), str(RECIPE.parent)],
+        check=True,
+    )
+
+
+def ensure_claude(config: Config) -> None:
+    """Put the machine's Claude Code where every room sees it, so all run its version, and a new one reaches rooms already made."""
+    source = claude_binary()
+    target = config.claude / "claude"
+    if target.exists():
+        have, want = target.stat(), source.stat()
+        if (have.st_ino, have.st_dev) == (want.st_ino, want.st_dev) or (have.st_size, have.st_mtime_ns) == (
+            want.st_size,
+            want.st_mtime_ns,
+        ):
+            return
+    config.claude.mkdir(parents=True, exist_ok=True)
+    fresh = target.with_name(f".claude-{os.getpid()}")
+    fresh.unlink(missing_ok=True)
+    try:
+        os.link(source, fresh)
+    except OSError:
+        shutil.copy2(source, fresh)
+    os.replace(fresh, target)
+
+
+def codex_package() -> Path:
+    """The folder the machine's Codex is in, with the programs it runs beside it."""
+    found = shutil.which("codex")
+    if found is None:
+        msg = "Codex isn't on PATH: hearth mounts the machine's own into each room that runs on it"
+        raise SystemExit(msg)
+    program = Path(found).resolve()
+    beside = [program.parents[1] / "codex-package.json"]
+    within = program.parents[1].glob("node_modules/@openai/codex-*/vendor/*/codex-package.json")  # npm's
+    for each in (*beside, *within):
+        if each.is_file() and (each.parent / "bin" / "codex").is_file():
+            return each.parent
+    msg = f"couldn't find Codex's own program from {program}: hearth knows the layouts npm and Codex's installer make"
+    raise SystemExit(msg)
+
+
+def ensure_codex(config: Config) -> None:
+    """Put the machine's Codex where rooms that run on it see it, as `/opt/codex/current`. Called as hearth starts, while
+    no room runs an older one."""
+    source = codex_package()
+    version = json.loads((source / "codex-package.json").read_text())["version"]
+    files = config.codex_files
+    made = files / str(version)
+    if not made.is_dir():
+        fresh = files / f".{version}-{os.getpid()}"
+
+        def put(one: str, other: str) -> None:
+            try:
+                os.link(one, other)
+            except OSError:
+                shutil.copy2(one, other)
+
+        shutil.copytree(source, fresh, copy_function=put)
+        fresh.rename(made)
+    current = files / f".current-{os.getpid()}"
+    current.symlink_to(str(version))
+    os.replace(current, files / "current")
+    for older in files.iterdir():
+        if older.name not in {str(version), "current"}:
+            shutil.rmtree(older, ignore_errors=True)
+
+
+def pipes(config: Config, agent_id: int) -> Path:
+    """The folder on the machine that's `/run/hearth` in the room of an agent on Codex."""
+    return config.agents / str(agent_id) / "pipes"
+
+
+def prepare_home(config: Config, agent_id: int, name: str) -> Path:
+    """Make an agent's home: `notes/`, their name for git, and their clone of the commons. Return it."""
+    home = home_of(config, agent_id)
+    (home / "notes").mkdir(parents=True, exist_ok=True)
+    with suppress(FileExistsError), (home / ".gitconfig").open("x") as gitconfig:  # "x" follows no link
+        gitconfig.write(f"[user]\n\tname = {name}\n\temail = {name}@hearth.localhost\n[safe]\n\tdirectory = *\n")
+    if not os.path.lexists(home / "commons"):
+        apart([(config.commons, SHARED, "ro"), (home, HOME, "rw")], "git", "clone", "-q", SHARED, COMMONS)
+    return home
+
+
+def ensure_room(config: Config, agent_id: int, home: Path, harness: str) -> None:
+    """Make an agent's container, once: it's kept from then on, asleep or awake, with whatever they put in it."""
+    exists = subprocess.run(["podman", "container", "exists", container(agent_id)], check=False)
+    if exists.returncode == 0:
+        return
+    for kind in (harness, "private"):
+        volume_path(agent_id, kind)
+    lent = lent_here(config, agent_id)
+    if harness == "codex":
+        pipes(config, agent_id).mkdir(parents=True, exist_ok=True)
+        runs = ("-v", f"{config.codex_files}:{CODEX}:ro", "-v", f"{pipes(config, agent_id)}:{PIPES}:ro")
+    else:
+        runs = ("-v", f"{config.claude}:{CLAUDE}:ro")
+    run(
+        *("podman", "create", "--name", container(agent_id), "--init"),
+        "--security-opt=no-new-privileges",
+        *("--env", f"HOME={HOME}", "--env", f"{OWN_ENV[harness]}={OWN[harness]}"),
+        *(f"--memory={config.memory}", f"--cpus={config.cpus}", "--pids-limit=1024"),
+        *(("--device", "nvidia.com/gpu=all") if config.gpu else ()),
+        *("-v", f"{home}:{HOME}", "-v", f"{volume(agent_id, harness)}:{OWN[harness]}"),
+        *("-v", f"{volume(agent_id, 'private')}:{PRIVATE}"),
+        *("-v", f"{config.commons}:{SHARED}", *runs),
+        *("--mount", f"type=bind,source={lent},destination={LENT},bind-propagation=rslave"),
+        *("-p", f"127.0.0.1::{SERVES}"),
+        *("-w", COMMONS, IMAGE, "sleep", "infinity"),
+    )
+
+
+def script_of(config: Config, agent_id: int, harness: str = "claude") -> Path:
+    """The script that wakes an agent's room and runs what `harness` names in it."""
+    return config.agents / str(agent_id) / f"{harness}.sh"
+
+
+def prepare(config: Config, agent_id: int, name: str, lent: Sequence[Lent] = (), *, harness: str = "claude") -> Path:
+    """Make whatever an agent's room needs that isn't there yet, with what's lent to them in it, and the script that wakes it with Claude Code in it, or Codex. Return the script."""
+    home = prepare_home(config, agent_id, name)
+    if harness == "claude":
+        ensure_claude(config)
+    by_itself(lent_here(config, agent_id), "shared")  # before the room starts, so what's lent later reaches it
+    lend_into(config, agent_id, lent)
+    ensure_room(config, agent_id, home, harness)
+    script = script_of(config, agent_id, harness)
+    room = shlex.quote(container(agent_id))
+    if harness == "codex":
+        own = ("--env", f"HOME={HOME}", "--env", f"{OWN_ENV[harness]}={OWN[harness]}", "--env", f"HEARTH_AGENT={name}")
+        runs = f"{shlex.join(['podman', 'exec', '-i', *own, '-w', COMMONS])} {room} {CODEX}/current/bin/codex"
+    else:
+        runs = claude_in(config, name, room)
+    script.write_text(
+        "#!/bin/sh\n"
+        "# Wake this agent's room, set its walls, and run Claude Code or Codex in it, given what hearth passes.\n"
+        "# A room whose walls can't be set doesn't run.\n"
+        f"room={room}\n"
+        'podman start "$room" >/dev/null || exit 1\n'
+        'pid=$(podman inspect --format "{{.State.Pid}}" "$room") &&\n'
+        f'  podman unshare nsenter -t "$pid" -n nft -f {shlex.quote(str(WALLS))} || {{\n'
+        '  echo "hearth: couldn\'t set the walls of $room, so it stays asleep" >&2\n'
+        '  podman stop -t 1 "$room" >/dev/null\n'
+        "  exit 1\n"
+        "}\n"
+        f'exec {runs} "$@"\n'
+    )
+    script.chmod(0o700)
+    return script
+
+
+def claude_in(config: Config, name: str, room: str) -> str:
+    """The command that runs Claude Code in a room, given what the Agent SDK passes."""
+    args = [
+        *("podman", "exec", "-i", "--env-file", str(config.login_file)),
+        *("--env", f"HOME={HOME}", "--env", f"{OWN_ENV['claude']}={OWN['claude']}"),
+        # Claude Code runs without asking as root only in a sandbox, which a room is.
+        *("--env", "IS_SANDBOX=1"),
+        *("--env", "DISABLE_AUTOUPDATER=1"),
+        # What hearth needs of Claude Code whatever the settings say, set as it starts (`OVER_ENV`).
+        *(arg for k, v in OVER_ENV.items() for arg in ("--env", f"{k}={v}")),
+        *("--env", "MCP_TOOL_TIMEOUT=86400000", "--env", f"HEARTH_AGENT={name}"),
+        *("-w", COMMONS),
+    ]
+    forwarded = " ".join(f"${{{v}:+--env {v}}}" for v in FORWARDED)
+    return f"{shlex.join(args)} {forwarded} {room} {CLAUDE}/claude"
+
+
+def own_mcp(config: Config, agent_id: int) -> tuple[dict[str, dict[str, Any]], str | None]:
+    """The MCP servers an agent gave themselves in `~/mcp.json`, and what kept any of it from starting, said to them."""
+    try:
+        raw = json.loads(own_file(home_of(config, agent_id) / "mcp.json"))
+    except FileNotFoundError:
+        return {}, None
+    except OSError as error:
+        why_not = "it's a link, and hearth follows none out of a room" if error.errno == errno.ELOOP else error.strerror
+        return {}, f"`~/mcp.json` couldn't be read ({why_not}), so none of its servers started."
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        return {}, f"`~/mcp.json` couldn't be read as JSON ({error}), so none of its servers started."
+    servers = raw.get("mcpServers") if isinstance(raw, dict) else None
+    if not isinstance(servers, dict):
+        return (
+            {},
+            '`~/mcp.json` has no `mcpServers` object (`{"mcpServers": {"name": {…}}}`), so none of its servers started.',
+        )
+    kept: dict[str, dict[str, Any]] = {}
+    why: list[str] = []
+    for name, server in servers.items():
+        if HEARTHS.fullmatch(name):
+            why.append(f"`{name}` is the name of hearth's own tools: give yours another")
+        elif not isinstance(server, dict):
+            why.append(f"`{name}` isn't an object")
+        else:
+            kept[name] = server
+    problem = f"From `~/mcp.json`, not started: {'; '.join(why)}." if why else None
+    return kept, problem
+
+
+def mcp_stamp(config: Config, agent_id: int) -> bytes | None:
+    """What `~/mcp.json` holds now, to tell when it's changed."""
+    try:
+        return own_file(home_of(config, agent_id) / "mcp.json")
+    except OSError:
+        return None
+
+
+def from_room(config: Config, agent_id: int, given: str, lent: Sequence[Lent] = (), *, harness: str = "claude") -> Path:
+    """The file on this machine that a path in an agent's room names: in their home or in `/lent`, and never through a link out of them."""
+    path = PurePosixPath(given.strip())
+    if not path.is_absolute():
+        path = PurePosixPath(COMMONS) / path
+    places: list[tuple[str, str, Callable[[], Path]]] = [
+        (f"{LENT}/{each.name}", f"`{LENT}/{each.name}`", lambda each=each: Path(each.source)) for each in lent
+    ]
+    places += [
+        (PRIVATE, "your home", lambda: volume_path(agent_id, "private")),
+        (OWN[harness], "your home", lambda: volume_path(agent_id, harness)),
+        (HOME, "your home", lambda: home_of(config, agent_id)),
+    ]
+    for inside, called, where in places:
+        try:
+            rest = path.relative_to(inside)
+        except ValueError:
+            continue
+        root = where().resolve()
+        found = (root / rest).resolve()
+        if not found.is_relative_to(root):
+            msg = f"{given} leads out of {called}: files are sent from your home or `{LENT}`"
+            raise ValueError(msg)
+        if not found.is_file():
+            msg = f"there's no file at {given}"
+            raise ValueError(msg)
+        return found
+    msg = f"{given} isn't in your home or in `{LENT}`: files are sent from there"
+    raise ValueError(msg)
+
+
+def fork_session(from_agent: int, to_agent: int, session: str, *, harness: str = "claude") -> bool:
+    """Copy one agent's session into another's home, so the second resumes it as a fork. Return whether it was found."""
+    folder, named = SESSIONS[harness]
+    copy = (
+        f'cd /from/{folder} 2>/dev/null || exit 0; for found in {named}; do [ -f "$found" ] || continue; '
+        f'mkdir -p "/to/{folder}/${{found%/*}}" && cp -p "$found" "/to/{folder}/$found" && echo found; exit; done'
+    )
+    mounts = [(volume_path(from_agent, harness), "/from", "ro"), (volume_path(to_agent, harness), "/to", "rw")]
+    return apart(mounts, "sh", "-c", copy, "sh", session).strip() == "found"
+
+
+def hand_on(config: Config, from_agent: int, to_agent: int) -> None:
+    """Give a successor their predecessor's notes, and their clone of the commons as they left it. Never `private/`."""
+    mounts = [(home_of(config, from_agent), HOME, "ro"), (home_of(config, to_agent), "/to", "rw")]
+    for kept, first in (("notes", ""), ("commons", "rm -rf /to/commons && ")):
+        copy = f"[ -d {HOME}/{kept} ] || exit 0; {first}mkdir -p /to/{kept} && cp -a --reflink=auto {HOME}/{kept}/. /to/{kept}/"
+        try:
+            apart(mounts, "sh", "-c", copy)
+        except RuntimeError:
+            log.warning("couldn't give agent %s agent %s's %s", to_agent, from_agent, kept, exc_info=True)
+
+
+def clone_state(clone: Path) -> tuple[int, int] | None:
+    """How a clone of the commons stands: commits not pushed, as of its last fetch, and files changed and not committed."""
+    if not clone.is_dir():
+        return None
+    try:
+        said = apart([(clone, COMMONS, "ro")], "git", "-C", COMMONS, "status", "--porcelain=v2", "--branch")
+    except RuntimeError:
+        return None
+    lines = said.splitlines()
+    ahead = next((line.split()[2] for line in lines if line.startswith("# branch.ab ")), None)
+    if ahead is None:
+        return None  # on no branch, or one that follows none of the commons'
+    return int(ahead), sum(1 for line in lines if not line.startswith("# "))
+
+
+def empty_private(agent_id: int) -> None:
+    """Empty an agent's `private/` as their session ends, since it goes to nobody: deleted, never read."""
+    if subprocess.run(["podman", "volume", "exists", volume(agent_id, "private")], check=False).returncode != 0:
+        return
+    run("podman", "unshare", "find", str(volume_path(agent_id, "private")), "-mindepth", "1", "-delete")
+
+
+# Lending.
+
+
+def unshare(*args: str) -> None:
+    """Run a command in podman's namespace, where rooms' mounts are made."""
+    run("podman", "unshare", *args)
+
+
+def mounted(path: Path) -> bool:
+    """Whether `path` is a mount in podman's namespace."""
+    return subprocess.run(["podman", "unshare", "mountpoint", "-q", str(path)], check=False).returncode == 0
+
+
+def by_itself(directory: Path, propagation: str) -> None:
+    """Make `directory` a mount of its own in podman's namespace, `shared` or `private`, if it isn't one already."""
+    directory.mkdir(parents=True, exist_ok=True)
+    if not mounted(directory):
+        unshare("mount", "--bind", str(directory), str(directory))
+        unshare("mount", f"--make-{propagation}", str(directory))
+
+
+def mount_lent(config: Config, source: Path, at: Path, *, writable: bool) -> None:
+    """Mount `source` at `at`, under an agent's `/lent`. A read-only one is made so in a private stage first, so it reaches the room read-only."""
+    if writable:
+        unshare("mount", "--bind", str(source), str(at))
+        return
+    stage = config.data / "stage"
+    by_itself(stage, "private")
+    staged = stage / f"{at.parent.parent.name}-{at.name}"
+    staged.mkdir(exist_ok=True)
+    try:
+        unshare("mount", "--bind", str(source), str(staged))
+        unshare("mount", "-o", "remount,bind,ro", str(staged))
+        unshare("mount", "--bind", str(staged), str(at))
+        unshare("umount", str(staged))
+    finally:
+        with suppress(OSError):
+            staged.rmdir()
+
+
+def lend_into(config: Config, agent_id: int, lent: Sequence[Lent]) -> None:
+    """Have just what's lent to an agent in their `/lent`, their room running or not: what's new mounted, what was taken back gone, even from under something using it."""
+    here = lent_here(config, agent_id)
+    if not lent and not here.exists():
+        return  # nothing lent, and no room has needed a /lent yet
+    by_itself(here, "shared")
+    wanted = {each.name: each for each in lent}
+    for found in sorted(here.iterdir()):
+        if found.name in wanted:
+            continue
+        for _ in range(5):  # a folder lent twice at once is mounted twice
+            if not mounted(found):
+                break
+            unshare("umount", "--lazy", str(found))
+        with suppress(OSError):
+            found.rmdir()
+    for name, each in wanted.items():
+        at = here / name
+        at.mkdir(exist_ok=True)
+        if mounted(at):
+            continue
+        try:
+            mount_lent(config, Path(each.source), at, writable=each.writable)
+        except RuntimeError:
+            log.warning("couldn't lend %s to agent %s", each.source, agent_id, exc_info=True)
+
+
+def ensure_tools() -> None:
+    """What hearth needs of the machine beyond podman: nft and nsenter, to set rooms' walls."""
+    missing = [tool for tool in ("podman", "nft", "nsenter") if shutil.which(tool) is None]
+    if missing:
+        msg = f"hearth needs {', '.join(missing)} on this machine: rooms' walls are set with nft, through nsenter"
+        raise SystemExit(msg)
+
+
+def web_port(agent_id: int) -> int | None:
+    """The port on the machine's loopback where an agent's room serves its port 8000, while it's awake."""
+    found = subprocess.run(
+        ["podman", "port", container(agent_id), f"{SERVES}/tcp"], capture_output=True, text=True, check=False
+    )
+    for line in found.stdout.split():
+        host, _, port = line.rpartition(":")
+        if host in {"127.0.0.1", "0.0.0.0"} and port.isdigit():
+            return int(port)
+    return None
+
+
+def serving(agent_id: int) -> bool:
+    """Whether something in an agent's room listens on port 8000, so the room stays awake for it."""
+    listening = f":{SERVES:04X} [0-9A-F]+:0000 0A"  # /proc/net/tcp: the local port, in hex, and LISTEN
+    found = subprocess.run(
+        ["podman", "exec", container(agent_id), "grep", "-qE", listening, "/proc/net/tcp", "/proc/net/tcp6"],
+        capture_output=True,
+        check=False,
+    )
+    return found.returncode == 0
+
+
+def stop(agent_id: int) -> None:
+    subprocess.run(["podman", "stop", "--ignore", "-t", "5", container(agent_id)], check=False, capture_output=True)
+
+
+def remove(agent_id: int) -> None:
+    subprocess.run(["podman", "rm", "--force", "--ignore", container(agent_id)], check=False, capture_output=True)
+
+
+def running() -> list[str]:
+    out = subprocess.run(
+        ["podman", "ps", "--filter", "name=hearth-agent-", "--format", "{{.Names}}"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return out.stdout.split()
+
+
+# Files people attach.
+
+
+def files_kept(config: Config, message_id: int) -> Path:
+    return config.data / "files" / str(message_id)
+
+
+def keep_file(config: Config, message_id: int, name: str, data: bytes) -> Path:
+    """Keep a copy of a file someone attached, as it came: what Discord links to it stops working after a day or so."""
+    folder = files_kept(config, message_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    plain = Path(name).name.lstrip(".") or "file"
+    kept, n = folder / plain, 1
+    while kept.exists():
+        n += 1
+        kept = folder / f"{n}-{plain}"
+    kept.write_bytes(data)
+    return kept
+
+
+def in_room(message_id: int, kept: str) -> str:
+    """Where a kept file is in the room of an agent it reached."""
+    return f"{ATTACHMENTS}/{message_id}/{Path(kept).name}"
+
+
+def give_files(config: Config, agent_id: int, message_id: int, attachments: Sequence[dict[str, str]]) -> None:
+    """Put the files kept from a message in an agent's home, each a copy of their own, since they may change it."""
+    for each in attachments:
+        kept = each.get("kept")
+        if not kept or not Path(kept).is_file():
+            continue
+        try:
+            put_in(home_of(config, agent_id), ("attachments", str(message_id)), Path(kept))
+        except OSError, subprocess.CalledProcessError:
+            log.warning("couldn't give agent %s %s", agent_id, kept, exc_info=True)
+
+
+def text_of(attachment: dict[str, str]) -> str | None:
+    """A kept file's words, where it's text and small enough to show whole."""
+    kept = attachment.get("kept")
+    if not kept:
+        return None
+    path = Path(kept)
+    looks_text = attachment.get("type", "").startswith("text/") or path.suffix.lower() in TEXT_SUFFIXES
+    try:
+        if not looks_text or path.stat().st_size > SHOWN_AT_MOST:
+            return None
+        return path.read_bytes().decode("utf-8")
+    except OSError, UnicodeDecodeError:
+        return None
+
+
+def forget_files(config: Config, message_id: int) -> None:
+    """Delete hearth's copies of a message's files, as its words are taken back. What reached an agent stays theirs."""
+    shutil.rmtree(files_kept(config, message_id), ignore_errors=True)

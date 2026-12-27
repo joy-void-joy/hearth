@@ -1,0 +1,29 @@
+# An agent's room: what Claude Code runs in, for one agent of hearth. They're root in it, and install what they like.
+# Claude Code itself isn't installed here: hearth mounts the machine's own at /opt/claude, read-only, so every room runs the same version.
+# Each room is made from this once and kept, so a change here reaches rooms made after it, not those already made.
+FROM docker.io/library/python:3.12-slim-trixie
+# A usable shell and the means to build things.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      git ripgrep curl ca-certificates procps less jq socat openssh-client build-essential iproute2 nodejs npm \
+    && rm -rf /var/lib/apt/lists/*
+# What making things with sound, pictures and pages needs, as adlib's studio found: ffmpeg and sox to encode and
+# cut, espeak-ng to speak, poppler to read PDFs, ImageMagick, and fonts, without which CJK or emoji draw nothing.
+# Chromium to see a page as it renders (headless), and the libraries Blender as a Python module (bpy) links against.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ffmpeg sox libsndfile1 espeak-ng poppler-utils imagemagick \
+      fonts-noto-core fonts-noto-mono fonts-noto-cjk fonts-noto-color-emoji \
+      chromium libgl1 libegl1 libxi6 libxxf86vm1 libxkbcommon0 libsm6 libice6 \
+    && rm -rf /var/lib/apt/lists/*
+# Nothing published in the last three days installs, unless whoever installs says otherwise: a package someone tampered
+# with is usually found by then. uv, pip and npm read it from files of the image's, since a room's home hides the
+# image's own; pnpm reads its age, in minutes, from a variable. pip knows an age from 26 and npm from 11, both newer
+# than what comes with Python and Debian.
+RUN pip install --no-cache-dir 'uv>=0.12' \
+    && mkdir -p /etc/uv && echo 'exclude-newer = "3 days"' > /etc/uv/uv.toml \
+    && uv pip install --system --no-cache --upgrade 'pip>=26.1' \
+    && printf '[global]\nuploaded-prior-to = P3D\n' > /etc/pip.conf \
+    && npm install -g --before="$(date -d '3 days ago' +%F)" 'npm@11' \
+    && /usr/local/bin/npm config set --location=global min-release-age 3
+ENV pnpm_config_minimum_release_age=4320
+ENV PYTHONDONTWRITEBYTECODE=1 PIP_ROOT_USER_ACTION=ignore PATH=/home/agent/.local/bin:$PATH
+WORKDIR /home/agent/commons
