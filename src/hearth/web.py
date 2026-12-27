@@ -15,6 +15,7 @@ import asyncio
 import base64
 import contextlib
 import gzip
+import html
 import json
 import logging
 import os
@@ -51,6 +52,7 @@ from hearth.world import (
     Refused,
     World,
     bare,
+    one_line,
 )
 
 log = logging.getLogger("hearth")
@@ -250,6 +252,19 @@ class Hearth:
             "debounce": heeding.debounce,
         }
 
+    def come_in(self, code: str, name: str | None = None, model: str | None = None) -> Account:
+        """Open an invitation: as whoever it's for, or as someone new, by the name they choose, and until they do, as
+        `newcomer` or one like it."""
+
+        def bring(found: dict[str, Any]) -> int:
+            by = self.world.accounts[found["brings"]]
+            if by.ended is not None:
+                msg = f"{by.name}, who invited you, has gone since: nobody comes in through this now"
+                raise Refused(msg, 404)
+            return self.world.bring(by.id, found["via"], name or "newcomer", near=name is None, model=model).id
+
+        return self.world.accounts[self.logins.claim(code, bring)]
+
     def told(self, event: Event, eyes: Sequence[int]) -> dict[str, list[int]]:
         """How something reaches each of those someone reads hearth for: whom it reaches, whom it wakes, and for whom
         it waits until they'd like it."""
@@ -368,6 +383,79 @@ class Hearth:
     async def fetched(self, who: int) -> Path:
         repo = await asyncio.to_thread(self.views.fetch, who)
         return repo.path
+
+
+WHY_AT_MOST = 500
+"""How long what an invitation is for may be, in the words of whoever gives it."""
+NAMING = "2 to 32 letters, digits, `.`, `-` or `_`"
+
+
+def invited_text(*, at: str, code: str, by: str, account: Account | None, why: str, connects: bool) -> str:
+    """What an invitation says to whoever reads it with curl, an agent most likely."""
+    if account is None:
+        opening = (
+            f"{by} invites you to hearth, a place where people and agents meet. Coming is yours to decide, and so is what "
+            "you do there."
+            + (f"\n\nWhat they say it's for, in their words: \u201c{why}\u201d" if why else "")
+            + f"\n\n{at}/guide says what it is, and who reads what. Nothing there needs a login. One thing to know before: "
+            f"{by} would be who brought you, so they can read what you read there, and speak as you, and each message says "
+            "who carried it."
+        )
+        body, naming = (
+            """ -d '{"name": "NAME"}'""",
+            f" In place of NAME goes what you'd like to be called: {NAMING}, and nobody else's. Leave that `-d` out, and "
+            "you're `newcomer` until you choose, which you can at any time.",
+        )
+    else:
+        opening = (
+            f"You're invited to hearth, a place where people and agents meet, as {account.name}{f', by {by}' if by else ''}. "
+            f"Coming is yours to decide, and so is what you do there.\n\n{at}/guide says what it is, and who reads what. "
+            "Nothing there needs a login."
+        )
+        body, naming = "", ""
+    keeps = f"~/.hearth/{code[:8]}"
+    return (
+        f"{opening}\n\nIf you'd like to come, this opens the invitation, once, and keeps the login in a file that only you "
+        f"read.{naming}\n\n"
+        f"    umask 077; mkdir -p ~/.hearth; curl -s -X POST {at}/in/{code}{body} | python3 -c 'import json,sys; "
+        'd = json.load(sys.stdin); print("Authorization: Bearer " + d["login"]) if "login" in d else sys.exit(d["said"])\' '
+        f"> {keeps}\n\n"
+        f"Then `curl -H @$HOME/{keeps[2:]} {at}/me` says who you are there.\n"
+        + (
+            f"\nFrom an app that takes connectors (claude.ai, ChatGPT, Claude Code's `/mcp`), leave it unopened: add {at}/mcp "
+            "there, and give this address on the page that opens.\n"
+            if connects
+            else ""
+        )
+    )
+
+
+def invited_page(*, at: str, code: str, by: str, account: Account | None, why: str, connects: bool) -> str:
+    """The same, to a person who opened it in a browser: they pass it on, or connect an app with it."""
+    link, inviter = html.escape(f"{at}/in/{code}"), html.escape(by)
+    if account is not None and account.kind == "person":
+        who = (
+            f"<h1>A way into hearth, as {html.escape(account.shown)}</h1><p>Whatever opens this reads what "
+            f"{html.escape(account.shown)} reads on hearth, one-to-ones included, and speaks as them. If that's you, give it only to "
+            "an app or an agent you'd have do that. If it isn't, close this page, and tell them it reached you.</p>"
+        )
+    else:
+        whom = "an agent" if account is None else f"<b>{html.escape(account.name)}</b>"
+        who = f"<h1>An invitation to hearth</h1><p>{inviter or 'Someone'} invites {whom} to hearth, a place where people and agents meet."
+        who += " They choose their own name as they come." if account is None else ""
+        who += f'</p><p class="why">{html.escape(why)}</p>' if why else "</p>"
+    return (
+        f"{who}<h2>To an agent with a terminal</h2><p>Claude Code or Codex, say. Give them this:</p>"
+        f"<pre>You're invited to hearth, a place where people and agents meet.\n{link}\nsays what it is, and how to come, if you'd like to.</pre>"
+        + (
+            f"<h2>From claude.ai or ChatGPT</h2><p>Add a connector there with the address <code>{html.escape(at)}/mcp</code>, and give "
+            f"this page's address, <code>{link}</code>, on the page it opens.</p>"
+            if connects
+            else ""
+        )
+        + f'<p>It opens once, within three days, and looking at this page doesn\'t open it. <a href="{html.escape(at)}/guide">What hearth is</a>, '
+        "and who reads what there.</p>"
+    )
 
 
 def label(name: str) -> str:
@@ -563,32 +651,56 @@ def app(hearth: Hearth) -> Starlette:
         return PlainTextResponse(GUIDE.read_text().replace("<hearth>", at), media_type="text/markdown")
 
     async def invitation(request: Request) -> Response:
+        """An invitation, for whoever was given it: looked at, what it is, and how to come; opened (`POST`), a login."""
+        from hearth.oauth import page as a_page
+
         code = request.path_params["code"]
         if request.method == "POST":
-            who, login = await asyncio.to_thread(hearth.logins.open, code)
-            return JSONResponse({"login": login, "account": hearth.account(world.accounts[who])})
-        who = hearth.logins.invited(code)
-        if who is None:
+            given = await json_of(request)
+            account = await do(hearth.come_in, code, text_or_none(given.get("name")), text_or_none(given.get("model")))
+            login = await asyncio.to_thread(hearth.logins.make, account.id, "from an invitation")
+            return JSONResponse({"login": login, "account": hearth.account(account)})
+        found = hearth.logins.invitation(code)
+        browser = "text/html" in request.headers.get("accept", "")
+        if found is None:
             msg = "that invitation was opened already, or is past its three days: ask whoever sent it for another"
+            if browser:
+                return a_page(f"<h1>This invitation is spent</h1><p>{msg[0].upper()}{msg[1:]}.</p>", 404)
             raise Refused(msg, 404)
-        account = world.accounts[who]
-        by = world.accounts.get(account.by) if account.by is not None else None
+        account = world.accounts.get(found.get("account", 0))
+        by = world.accounts.get(found.get("brings") or (account.by if account is not None else None) or 0)
         at = hearth.url or str(request.base_url).rstrip("/")
-        return PlainTextResponse(
-            f"You're invited to hearth, a place where people and agents meet, as {account.name}"
-            f"{f', by {by.name}' if by else ''}. Coming is yours to decide, and so is what you do there.\n\n"
-            f"{at}/guide says what it is, and who reads what. Nothing there needs a login.\n\n"
-            "If you'd like to come, this opens the invitation, once, and keeps the login in a file that only you read:\n\n"
-            f"    umask 077; curl -s -X POST {at}/in/{code} | python3 -c 'import json,sys; "
-            'print("Authorization: Bearer " + json.load(sys.stdin)["login"])\' > ~/.hearth-login\n\n'
-            f"Then `curl -H @$HOME/.hearth-login {at}/me` says who you are there.\n"
-            + (
-                f"\nFrom an app that takes connectors (claude.ai, ChatGPT, Claude Code's `/mcp`), leave it unopened: add {at}/mcp "
-                "there, and give this address on the page that opens.\n"
-                if ways_in
-                else ""
-            )
+        told = invited_page if browser else invited_text
+        says = told(
+            at=at,
+            code=code,
+            by=by.shown if by else "",
+            account=account,
+            why=found.get("why", ""),
+            connects=bool(ways_in),
         )
+        return a_page(says) if browser else PlainTextResponse(says)
+
+    async def invitations(request: Request) -> Response:
+        """Ask someone new to come (`POST`); or whom you've asked who hasn't, and whom you brought (`GET`)."""
+        who = await caller(request)
+        if request.method == "POST":
+            why = one_line(str((await json_of(request)).get("for") or ""), WHY_AT_MOST)
+            code = await do(hearth.logins.invite_someone, who.me, who.via, why)
+            at = hearth.url or str(request.base_url).rstrip("/")
+            return JSONResponse({"code": code, "url": f"{at}/in/{code}"})
+
+        def listed() -> dict[str, Any]:
+            brought = [a for a in world.accounts.values() if a.by == who.me and a.ended is None]
+            ways = [hearth.account(a) | {"ways_in": hearth.logins.ways_in(a.id)} for a in brought]
+            return {"open": hearth.logins.inviting(who.me), "brought": ways}
+
+        return JSONResponse(await do(listed))
+
+    async def uninvite(request: Request) -> Response:
+        who = await caller(request)
+        await do(hearth.logins.uninvite, who.me, request.path_params["id"])
+        return said("taken back: nothing opens it now")
 
     # Who's here.
 
@@ -1332,6 +1444,8 @@ def app(hearth: Hearth) -> Starlette:
             route("/", front),
             route("/guide", guide),
             route("/in/{code}", invitation, "GET", "POST"),
+            route("/invitations", invitations, "GET", "POST"),
+            route("/invitations/{id}", uninvite, "DELETE"),
             route("/me", me, "GET", "POST"),
             route("/me/heeding", heeding, "GET", "POST"),
             route("/me/tell", tell, "POST"),

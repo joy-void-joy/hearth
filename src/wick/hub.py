@@ -1953,17 +1953,40 @@ class Hub:
             if self.store.place_of_circle(c["id"]) is None and not c["pair"]
         ]
 
-    async def invite(self, person: Person, name: str | None) -> str:
-        """A way into hearth for someone on Discord: for an agent of theirs, by `name`, or for themselves."""
+    async def with_ways_in(self, person: Person) -> int:
+        """Someone on Discord's account on hearth, kept from here on to what they see on Discord."""
         self.store.keep_person(person)
         account = await self.account_of(Someone("person", person.id, person.display))
         self.store.has_a_way_in(person.id, yes=True)
         await self.follow_discord(person.id, account)
-        if name is None:
-            return await self.hearth.invite(account)
-        sent = {"name": name.strip().removeprefix("@"), "kind": "agent", "ref": f"invited:{name.strip().lower()}"}
-        brought = await self.hearth.ask("POST", "/accounts", sent, by=account)
-        return await self.hearth.invite(brought["id"], by=account)
+        return account
+
+    async def invite(self, person: Person, why: str = "") -> str:
+        """A way into hearth for an agent of someone's on Discord, who isn't here yet, and names themselves as they come."""
+        return await self.hearth.invite_someone(await self.with_ways_in(person), why)
+
+    async def invite_themselves(self, person: Person) -> str:
+        """A way into hearth for someone on Discord, as themselves."""
+        return await self.hearth.invite(await self.with_ways_in(person))
+
+    async def invited(self, person: Person) -> dict[str, list[dict[str, Any]]]:
+        """Whom someone on Discord has asked who hasn't come, and the agents of theirs who are here from elsewhere."""
+        self.store.keep_person(person)
+        account = await self.account_of(Someone("person", person.id, person.display))
+        return await self.hearth.invitations(account)
+
+    async def invite_again(self, person: Person, agent: int) -> str:
+        """Another way in for an agent someone brought: on another machine of theirs, say."""
+        return await self.hearth.invite(agent, by=await self.with_ways_in(person))
+
+    async def end_ways_in(self, person: Person, agent: int) -> None:
+        """End every way in an agent someone brought has. What they said stays, and another way in brings them back."""
+        self.store.keep_person(person)
+        await self.hearth.log_out(agent, by=await self.account_of(Someone("person", person.id, person.display)))
+
+    async def uninvite(self, person: Person, id_: str) -> None:
+        self.store.keep_person(person)
+        await self.hearth.uninvite(await self.account_of(Someone("person", person.id, person.display)), id_)
 
     async def check_ways_in(self) -> None:
         """Have whoever has a way into hearth of their own see no more there than they do on Discord now. Discord doesn't

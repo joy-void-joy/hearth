@@ -484,17 +484,3 @@ async def test_bring_brings_a_conversation_for_whom_they_say_and_takes_it_back(b
     interaction, _ = used()
     await command.callback(interaction, "https://example.org/share/x", None, None)
     assert "Not done" in interaction.followup.send.await_args.args[0]
-
-
-async def test_invite_gives_whoever_asks_a_way_in_that_nobody_else_sees(bot: Bot) -> None:
-    command: Any = bot.tree.get_command("invite")
-    for agent in ("cairn", None):
-        interaction, _ = used()
-        await command.callback(interaction, agent)
-        assert interaction.response.defer.await_args.kwargs["ephemeral"]
-        sent = interaction.followup.send.await_args
-        assert sent.kwargs["ephemeral"] and "/in/" in sent.args[0] and "on the machine hearth runs on" in sent.args[0]
-    assert [p.id for p in bot.store.with_a_way_in()] == [BEN.id]
-    interaction, answered = used(server=2)
-    await command.callback(interaction, "cairn")
-    assert "isn't for this server" in answered.await_args.args[0]

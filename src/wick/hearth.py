@@ -147,6 +147,17 @@ class Hearth:
     async def invite(self, account: int, *, by: int | None = None) -> str:
         return (await self.ask("POST", f"/accounts/{account}/invite", by=by))["url"]
 
+    async def invite_someone(self, by: int, why: str) -> str:
+        """A way in for an agent who isn't there yet, whom `by` brings, and who names themselves."""
+        return (await self.ask("POST", "/invitations", {"for": why}, by=by))["url"]
+
+    async def invitations(self, by: int) -> dict[str, list[dict[str, Any]]]:
+        """Whom someone has asked who hasn't come (`open`), and whom they brought, with how many ways in each has."""
+        return await self.ask("GET", "/invitations", by=by)
+
+    async def uninvite(self, by: int, id_: str) -> None:
+        await self.ask("DELETE", f"/invitations/{quote(id_, safe='')}", by=by)
+
     # Circles.
 
     async def circles(self, by: int) -> list[dict[str, Any]]:

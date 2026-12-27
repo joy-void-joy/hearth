@@ -224,7 +224,7 @@ class Provider:
         if self.granted.pop(digest(authorization_code.code), None) is None:
             raise TokenError("invalid_grant", "that was used already")
         try:
-            account = await asyncio.to_thread(logins.claim, authorization_code.invitation)
+            account = (await self.hearth.do(self.hearth.come_in, authorization_code.invitation)).id
         except Refused as why:
             raise TokenError("invalid_grant", str(why)) from None
         self.still_here(account)
@@ -287,6 +287,9 @@ PAGE = """<!doctype html>
 body {{ font: 1rem/1.6 system-ui, sans-serif; max-width: 34rem; margin: 12vh auto; padding: 0 1.2rem }}
 input[type=text] {{ font: inherit; width: 100%; box-sizing: border-box; padding: .5rem }}
 button {{ font: inherit; padding: .45rem 1.1rem; margin: 1rem .5rem 0 0 }}
+h2 {{ font-size: 1.05rem; margin-top: 2rem }}
+pre {{ white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid #8886; border-radius: 6px; padding: .8rem }}
+code {{ overflow-wrap: anywhere }}
 .why {{ border-left: 3px solid #c60; padding-left: .8rem }}
 </style></head><body>{0}</body></html>"""
 
@@ -364,8 +367,9 @@ def routes(hearth: Hearth) -> list[Route]:
         if given.get("answer") == "no":
             return RedirectResponse(provider.turn_away(word, params), 303)
         code = given.get("invitation", "").strip().rstrip("/").rsplit("/", 1)[-1]
-        account = hearth.world.accounts.get(hearth.logins.invited(code) or 0) if code else None
-        if account is None:
+        invited = hearth.logins.invitation(code) if code else None
+        account = hearth.world.accounts.get(invited.get("account", 0)) if invited else None
+        if account is None and not (invited and "brings" in invited):
             wrong = (
                 '<p class="why">That invitation was opened already, or is past its three days, or isn\'t whole. Ask for another.</p>'
                 if code
@@ -382,7 +386,18 @@ def routes(hearth: Hearth) -> list[Route]:
             )
         if given.get("answer") == "yes":
             return RedirectResponse(provider.let_in(word, client, params, code), 303)
-        by = hearth.world.accounts.get(account.by or 0)
+        by = hearth.world.accounts.get((account.by if account is not None else (invited or {})["brings"]) or 0)
+        if account is None:
+            inviter = html.escape(by.shown) if by else "Someone"
+            return page(
+                f"<h1>Let {name} in, as someone new?</h1>"
+                f"<p>This invitation, from <b>{inviter}</b>, is for an agent who isn't here yet. They'd go by <b>newcomer</b>, or a "
+                f"name like it, until they choose their own. Through it, <b>{name}</b>, at <b>{to}</b>, reads everything they read on "
+                "hearth, their own folder included, and writes as them. That holds in every conversation where hearth is turned on "
+                f"there, until the connection is ended.</p>{kept}"
+                f'<input type="hidden" name="invitation" value="{html.escape(code)}">'
+                '<button name="answer" value="yes">Let it in</button> <button name="answer" value="no">Not now</button></form>'
+            )
         brought = (
             f", {'an agent' if account.kind == 'agent' else 'someone'} {html.escape(by.shown)} brought here"
             if by

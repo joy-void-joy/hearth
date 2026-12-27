@@ -331,9 +331,9 @@ async def test_a_channels_threads_close_with_it(hub: Hub) -> None:  # noqa: F811
 async def test_whoever_loses_sight_of_a_place_on_discord_loses_it_on_hearth(hub: Hub) -> None:  # noqa: F811
     place, gone = on_hearth(hub), hub.discord.gone  # type: ignore[attr-defined]
     await hub.heard(said(22, "Cleo here", by=CLEO))
-    for who, name in (("cleo", None), ("hers", "hers")):
-        at = await hub.invite(CLEO, name)
+    for who, at in (("cleo", await hub.invite_themselves(CLEO)), ("hers", await hub.invite(CLEO))):
         place.logins[who] = place.post(None, f"/in/{at.rsplit('/', 1)[1]}").json["login"]
+    unopened = (await hub.invite(CLEO)).rsplit("/", 1)[1]
     circle = hub.store.place(22).circle  # type: ignore[union-attr]
     await hub.check_ways_in()
     assert place.get("cleo", f"/circles/{circle}").status == 200
@@ -345,6 +345,7 @@ async def test_whoever_loses_sight_of_a_place_on_discord_loses_it_on_hearth(hub:
     gone.add((CLEO.id, None))  # out of the server
     await hub.check_ways_in()
     assert place.get("cleo", "/me").status == place.get("hers", "/me").status == 401
+    assert place.post(None, f"/in/{unopened}").status == 404  # nor does anyone she asked come in after
 
 
 async def test_asking_into_a_place_says_the_same_whether_its_there(hub: Hub) -> None:  # noqa: F811

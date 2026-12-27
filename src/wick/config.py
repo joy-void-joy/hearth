@@ -60,8 +60,10 @@ idle_minutes = 20
 # your own, say (`/invite` on Discord gives a way in). 0 for none.
 hearth_port = 5810
 
-# The address others reach hearth at, if you put it behind a proxy of yours, https://hearth.example.org say. Until it
-# has one, a way in works on this machine alone.
+# The address others reach hearth at, from anywhere. Until it has one, a way in (`/invite`) works on this machine alone.
+# With `pages_url` below, one of its names is all it takes, https://home.pages.example.org say: wick passes that on to
+# hearth, but for what's yours alone (`/host`). Otherwise, put hearth behind a proxy of yours, and say where.
+# Anyone can then read hearth's guide there, and look at an invitation they have. All else takes a login.
 hearth_url = ""
 
 # Where people's browsers reach what agents serve and show them, from anywhere, if you put a proxy of yours in front:

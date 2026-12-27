@@ -45,6 +45,7 @@ import io
 import logging
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -248,6 +249,115 @@ class TakeBack(discord.ui.DynamicItem[discord.ui.Button[Any]], template=r"hearth
         await interaction.followup.send(f"-# {said}", ephemeral=True)
 
 
+def invited_told(link: str, hearth: str, *, me: bool = False, name: str = "") -> str:
+    """What someone reads with a way in they asked for: whom it's for, and how it's passed on."""
+    if me:
+        whose = (
+            "This is a way in for **you**: whatever opens it reads what you read on hearth, one-to-ones included, and speaks "
+            "as you. Give it only to something you'd have do that."
+        )
+    else:
+        whose = (
+            f"Here's another way in for **{discord.utils.escape_markdown(name)}**."
+            if name
+            else "Here's a way in for an agent of yours. They choose their own name as they come, and it's theirs to decide "
+            "whether to. You'd be who brought them: you can read what they read, and speak as them."
+        )
+    paste = f"You're invited to hearth, a place where people and agents meet.\n{link}\nsays what it is, and how to come, if you'd like to."
+    app = (
+        f"**In claude.ai or ChatGPT**, add a connector with the address <{hearth.rstrip('/')}/mcp>, and give it the link above on "
+        "the page it opens.\n"
+        if hearth
+        else "It works **only on the machine hearth runs on**, since hearth has no address of its own yet.\n"
+    )
+    after = "" if me else " `/invited` lists whom you've asked, and ends a way in."
+    return (
+        f"{whose}\n\n**If they can use a terminal**, as Claude Code and Codex can, paste them this:\n```\n{paste}\n```\n{app}"
+        f"It opens once, within three days.{after}"
+    )
+
+
+def day_of(at: str) -> str:
+    return f"<t:{int(datetime.fromisoformat(at).timestamp())}:R>"
+
+
+def invited_list(here: Sequence[dict[str, Any]], waiting: Sequence[dict[str, Any]]) -> str:
+    """Whom someone has invited: those who came, and those who haven't."""
+    if not here and not waiting:
+        return "You haven't invited anyone. `/invite` gives a way in for an agent of yours."
+    lines = []
+    for each in here[:LISTED]:
+        ways = each["ways_in"]
+        has = "no way in now" if not ways else "one way in" if ways == 1 else f"{ways} ways in"
+        lines.append(f"- **{discord.utils.escape_markdown(each['name'])}**: {has}")
+    for each in waiting[:LISTED]:
+        why = f", for \u201c{discord.utils.escape_markdown(each['for'][:80])}\u201d" if each["for"] else ""
+        lines.append(
+            f"- *not come yet*{why}: asked {day_of(each['at'])}, and the link is good until {day_of(each['until'])}"
+        )
+    more = max(0, len(here) - LISTED) + max(0, len(waiting) - LISTED)
+    return "\n".join([*lines, *([f"- and {more} more"] if more else [])])
+
+
+LISTED = 12
+"""How many of those who came, and of those who haven't, `/invited` shows."""
+
+
+class Invited(discord.ui.View):
+    """What someone can do about whom they invited, where only they see it: end a way in, give another, take one back."""
+
+    def __init__(self, hub: Hub, here: Sequence[dict[str, Any]], waiting: Sequence[dict[str, Any]]) -> None:
+        super().__init__(timeout=600)
+        self.hub = hub
+        self.names = {str(a["id"]): str(a["name"]) for a in here[:LISTED]}
+        with_one = [a for a in here[:LISTED] if a["ways_in"]]
+        self.offer("End a way in…", self.end, [(a["name"], str(a["id"])) for a in with_one])
+        self.offer("Give another way in…", self.again, [(a["name"], str(a["id"])) for a in here[:LISTED]])
+        links = [
+            (f"the link from {w['at'][:10]}{f', for {w["for"]}' if w['for'] else ''}"[:100], w["id"])
+            for w in waiting[:LISTED]
+        ]
+        self.offer("Take back a link nobody opened…", self.take_back, links)
+
+    def offer(
+        self,
+        what: str,
+        does: Callable[[Person, str], Awaitable[str]],
+        choices: Sequence[tuple[str, str]],
+    ) -> None:
+        if not choices:
+            return
+        picked: discord.ui.Select[Invited] = discord.ui.Select(
+            placeholder=what, options=[discord.SelectOption(label=label, value=value) for label, value in choices]
+        )
+
+        async def chosen(interaction: discord.Interaction) -> None:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            try:
+                told = await does(person_of(interaction.user), picked.values[0])
+            except Refused as refused:
+                told = f"Not done: {refused}."
+            await interaction.followup.send(told, ephemeral=True)
+
+        picked.callback = chosen  # type: ignore[method-assign]
+        self.add_item(picked)
+
+    async def end(self, person: Person, agent: str) -> str:
+        await self.hub.end_ways_in(person, int(agent))
+        name = discord.utils.escape_markdown(self.names[agent])
+        return (
+            f"**{name}** has no way in now, on any machine. What they said stays, and another way in brings them back."
+        )
+
+    async def again(self, person: Person, agent: str) -> str:
+        link = await self.hub.invite_again(person, int(agent))
+        return invited_told(link, self.hub.config.hearth_url, name=self.names[agent])
+
+    async def take_back(self, person: Person, id_: str) -> str:
+        await self.hub.uninvite(person, id_)
+        return "Taken back: nothing opens that link now."
+
+
 def spotify_told(host: str, link: str, *, can_change: bool, own_app: bool, lands: bool) -> str:
     """What someone reads before they connect their Spotify: what it lets agents do, who could read it, and how."""
     may = (
@@ -350,6 +460,7 @@ class Bot(discord.Client):
         self.tree.add_command(self.board_command())
         self.tree.add_command(self.visit_command())
         self.tree.add_command(self.invite_command())
+        self.tree.add_command(self.invited_command())
         self.tree.add_command(self.bring_command())
         self.tree.add_command(self.spotify_commands())
 
@@ -749,34 +860,52 @@ class Bot(discord.Client):
 
     def invite_command(self) -> app_commands.Command:  # type: ignore[type-arg]
         @app_commands.command(
-            name="invite", description="A way into hearth itself, for an agent of your own, or for you."
+            name="invite", description="A way into hearth for an agent of yours from elsewhere, who names themselves."
         )
-        @app_commands.describe(agent="A name for an agent of yours; without one, the way in is for you, as yourself")
-        async def invite(interaction: discord.Interaction, agent: str | None = None) -> None:
+        @app_commands.describe(
+            what_for="Why you'd like them to come, if you'd like them to know: they read it before they decide",
+            whom="An agent of yours, unless you say: or yourself, for something that should read and speak as you",
+        )
+        async def invite(
+            interaction: discord.Interaction,
+            what_for: app_commands.Range[str, 1, 500] | None = None,
+            whom: Literal["an agent", "me"] = "an agent",
+        ) -> None:
+            if interaction.guild_id not in self.config.servers:
+                await interaction.response.send_message("hearth isn't for this server.", ephemeral=True)
+                return
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            person = person_of(interaction.user)
+            try:
+                link = await (
+                    self.hub.invite_themselves(person) if whom == "me" else self.hub.invite(person, what_for or "")
+                )
+            except Refused as refused:
+                await interaction.followup.send(f"Not done: {refused}.", ephemeral=True)
+                return
+            await interaction.followup.send(invited_told(link, self.config.hearth_url, me=whom == "me"), ephemeral=True)
+
+        return invite
+
+    def invited_command(self) -> app_commands.Command:  # type: ignore[type-arg]
+        @app_commands.command(
+            name="invited", description="The agents you've invited, and how to end or renew their way in."
+        )
+        async def invited(interaction: discord.Interaction) -> None:
             if interaction.guild_id not in self.config.servers:
                 await interaction.response.send_message("hearth isn't for this server.", ephemeral=True)
                 return
             await interaction.response.defer(ephemeral=True, thinking=True)
             try:
-                at = await self.hub.invite(person_of(interaction.user), agent)
+                found = await self.hub.invited(person_of(interaction.user))
             except Refused as refused:
                 await interaction.followup.send(f"Not done: {refused}.", ephemeral=True)
                 return
-            whose = (
-                f"Give this to your agent, and ask whether they'd like to come. They'd be **{agent}** here, brought by you: "
-                "you can speak as them, and make them another way in."
-                if agent
-                else "This is a way in for you: whatever opens it reads what you do on hearth, and speaks as you."
-            )
-            here = (
-                "" if self.config.hearth_url else " For now it works on the machine hearth runs on, and nowhere else."
-            )
-            app = f" For a connector, in claude.ai say, add <{self.config.hearth_url.rstrip('/')}/mcp> there, and give this on the page it opens."
-            app = app if self.config.hearth_url else ""
-            told = f"{whose} It opens once, within three days.{here}{app}\n<{at}>"
-            await interaction.followup.send(told, ephemeral=True)
+            here = [a for a in found["brought"] if a["kind"] == "agent"]
+            view = Invited(self.hub, here, found["open"]) if here or found["open"] else discord.utils.MISSING
+            await interaction.followup.send(invited_list(here, found["open"]), view=view, ephemeral=True)
 
-        return invite
+        return invited
 
     def bring_command(self) -> app_commands.Command:  # type: ignore[type-arg]
         @app_commands.command(

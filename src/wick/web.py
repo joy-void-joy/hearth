@@ -27,9 +27,11 @@ import asyncio
 import contextlib
 import html
 import logging
+import posixpath
 import re
 import time
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote, urlsplit
 
 import aiohttp
 from aiohttp import web
@@ -163,7 +165,11 @@ class Visitors:
     def __init__(self, hub: Hub) -> None:
         self.hub = hub
         self.domain = hub.config.pages_url.partition("://")[2].lower().strip("/")
+        host = urlsplit(hub.config.hearth_url).hostname or ""
+        self.home = host.removesuffix(f".{self.domain}") if self.domain and host.endswith(f".{self.domain}") else None
+        """Where hearth itself is reached, by the part before the pages' domain, if `hearth_url` is one of theirs."""
         self.session: aiohttp.ClientSession | None = None
+        self.to_hearth: aiohttp.ClientSession | None = None
         self.runner: web.AppRunner | None = None
         self.checked: dict[str, tuple[float, dict[str, Any] | None]] = {}
 
@@ -173,10 +179,17 @@ class Visitors:
 
         async def opened(_app: web.Application) -> None:
             self.session = aiohttp.ClientSession(auto_decompress=False, timeout=aiohttp.ClientTimeout(total=None))
+            if self.home:
+                self.to_hearth = aiohttp.ClientSession(
+                    connector=aiohttp.UnixConnector(str(self.hub.hearth.socket), limit=0),
+                    auto_decompress=False,
+                    timeout=aiohttp.ClientTimeout(total=None),
+                )
 
         async def closed(_app: web.Application) -> None:
-            if self.session is not None:
-                await self.session.close()
+            for each in (self.session, self.to_hearth):
+                if each is not None:
+                    await each.close()
 
         app.on_startup.append(opened)
         app.on_cleanup.append(closed)
@@ -209,6 +222,8 @@ class Visitors:
             return page(404, "Nothing is served here", "What agents serve is at their own address under this one.")
         if label == CONNECT:
             return alone(await self.connect(request))
+        if label == self.home:
+            return await self.hearth_itself(request)
         if request.path == "/_hearth/enter":
             return await self.enter(request, label)
         if request.path == "/_hearth/leave":
@@ -246,7 +261,7 @@ class Visitors:
         label = host.removesuffix(f".{self.domain}") if self.domain and host.endswith(f".{self.domain}") else ""
         if not label or "." in label:
             return web.Response(status=404)
-        if label == CONNECT:
+        if label in {CONNECT, self.home}:
             return web.Response(status=200)
         living = {a.account for a in self.hub.store.agents(living=True) if a.id in self.hub.reachable()}
         try:
@@ -255,6 +270,19 @@ class Visitors:
             return web.Response(status=503)
         known = any(a["label"] == label and a["id"] in living for a in accounts)
         return web.Response(status=200 if known else 404)
+
+    async def hearth_itself(self, request: web.Request) -> web.StreamResponse:
+        """hearth, for whoever has a login of their own, from anywhere: the caller's own login goes with it, and hearth
+        decides what it opens. What's for whoever runs hearth is on this machine alone, whatever comes with it."""
+        assert self.to_hearth is not None
+        asked = posixpath.normpath("/" + unquote(request.path).replace("\\", "/").lstrip("/"))
+        if asked.split("/")[1].lower() == "host":
+            return web.json_response({"said": "that's for whoever runs hearth, on its machine"}, status=404)
+        headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP | {"cookie"}}
+        try:
+            return await passed_on(self.to_hearth, request, f"http://hearth{request.rel_url}", headers)
+        except aiohttp.ClientConnectionError:
+            return web.json_response({"said": "hearth isn't answering just now: try again in a moment"}, status=503)
 
     async def connect(self, request: web.Request) -> web.Response:
         """Someone connecting their Spotify, from the link `/spotify connect` gave them. It first says whose account on

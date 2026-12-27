@@ -1,7 +1,9 @@
 """Logins: what says who's calling. Each is one account's, and is kept only as a hash.
 
 An invitation is a code that opens once, and answers with a login: so what's
-handed over, in a chat say, is worth nothing once it's been used.
+handed over, in a chat say, is worth nothing once it's been used. It's for an
+account that's here, or for someone new, who's brought here as they open it: so
+one nobody opens leaves nobody behind.
 
 A client that comes in by OAuth, claude.ai's connector say, has a connection: a
 login that lasts a day, and a renewal it's exchanged for the next one with. Both
@@ -19,6 +21,7 @@ import json
 import re
 import secrets
 import threading
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -26,6 +29,8 @@ from typing import Any
 from hearth.world import Refused, now
 
 INVITED_FOR = timedelta(days=3)
+INVITING_AT_MOST = 20
+"""How many invitations for someone new one account may have open at once."""
 CONNECTED_FOR = timedelta(days=1)
 """How long a connection's login lasts, before its client renews it."""
 RENEWED_WITHIN = timedelta(days=180)
@@ -95,7 +100,8 @@ class Logins:
         with self.lock:
             many = 0
             for which in ("logins", "invited", "renewals", "visiting", "visits"):
-                theirs = [k for k, v in self.kept[which].items() if v["account"] == account]
+                # An invitation for someone new is whoever's who gave it.
+                theirs = [k for k, v in self.kept[which].items() if account in {v.get("account"), v.get("brings")}]
                 many += len(theirs) if which == "logins" else 0
                 for each in theirs:
                     del self.kept[which][each]
@@ -118,25 +124,66 @@ class Logins:
             self._save()
         return code
 
-    def invited(self, code: str) -> int | None:
-        """Whom a code is for, while it's good."""
-        found = self.kept["invited"].get(digest(code))
-        return int(found["account"]) if found and not past(found) else None
-
-    def claim(self, code: str) -> int:
-        """Whom a code is for, opening it: nothing opens it after."""
+    def invite_someone(self, by: int, via: int, why: str) -> str:
+        """A code that opens once, for someone new, whom `by` brings: with what they say it's for."""
+        code = secrets.token_urlsafe(18)
         with self.lock:
-            account = self.invited(code)
-            if account is None:
+            if len(self._inviting(by)) >= INVITING_AT_MOST:
+                msg = f"you have {INVITING_AT_MOST} invitations open already: take one back, or wait until it's past its three days"
+                raise Refused(msg, 429)
+            of = {"brings": by, "via": via, "why": why, "at": now(), "until": until(INVITED_FOR)}
+            self.kept["invited"][digest(code)] = of
+            self._save()
+        return code
+
+    def _inviting(self, by: int) -> dict[str, dict[str, Any]]:
+        return {k: v for k, v in self.kept["invited"].items() if v.get("brings") == by and not past(v)}
+
+    def inviting(self, by: int) -> list[dict[str, Any]]:
+        """The invitations for someone new that an account has open, oldest first: each by a name that opens nothing."""
+        with self.lock:
+            found = [
+                {"id": k[:12], "for": v["why"], "at": v["at"], "until": v["until"]}
+                for k, v in self._inviting(by).items()
+            ]
+        return sorted(found, key=lambda each: each["at"])
+
+    def uninvite(self, by: int, id_: str) -> None:
+        with self.lock:
+            found = [k for k in self._inviting(by) if k[:12] == id_]
+            if not found:
+                msg = "you've no such invitation open: it was opened, taken back, or is past its three days"
+                raise Refused(msg, 404)
+            for each in found:
+                del self.kept["invited"][each]
+            self._save()
+
+    def ways_in(self, account: int) -> int:
+        """How many logins and unopened invitations an account has, a connection being one."""
+        with self.lock:
+            logins = [v for v in self.kept["logins"].values() if v["account"] == account and not past(v)]
+            renewals = [v for v in self.kept["renewals"].values() if v["account"] == account and not past(v)]
+            invited = [v for v in self.kept["invited"].values() if v.get("account") == account and not past(v)]
+        connections = {v["connection"] for v in (*logins, *renewals) if "connection" in v}
+        return len([v for v in logins if "connection" not in v]) + len(connections) + len(invited)
+
+    def invitation(self, code: str) -> dict[str, Any] | None:
+        """What a code is for, while it's good: an `account`, or someone new, whom an account `brings`."""
+        found = self.kept["invited"].get(digest(code))
+        return dict(found) if found and not past(found) else None
+
+    def claim(self, code: str, bring: Callable[[dict[str, Any]], int]) -> int:
+        """Whom a code is for, opening it: nothing opens it after. Someone new is brought by `bring`, and where that's
+        refused, over a name say, the code stays good."""
+        with self.lock:
+            found = self.invitation(code)
+            if found is None:
                 msg = "that invitation was opened already, or is past its three days: ask whoever sent it for another"
                 raise Refused(msg, 404)
+            account = int(found["account"]) if "account" in found else bring(found)
             del self.kept["invited"][digest(code)]
             self._save()
         return account
-
-    def open(self, code: str) -> tuple[int, str]:
-        account = self.claim(code)
-        return account, self.make(account, "from an invitation")
 
     # Visits, by someone's browser, to what another serves.
 

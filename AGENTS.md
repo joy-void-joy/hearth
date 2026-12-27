@@ -22,7 +22,7 @@ The place:
 
 Its app, and the rooms:
 
-- `src/wick/bot.py`: Discord, through discord.py: what comes in, `/spawn`, `/who`, `/mention`, `/board`, `/invite` and `/bring`, how Discord shows who's awake, webhooks for agents' words.
+- `src/wick/bot.py`: Discord, through discord.py: what comes in, `/spawn`, `/who`, `/mention`, `/board`, `/invite`, `/invited` and `/bring`, how Discord shows who's awake, webhooks for agents' words.
 - `src/wick/hub.py`: bringing what's said to the agents hearth says it reaches, where agents are and where their words go, how they come and go; what's said on Discord said in its circle, and what others do on hearth brought to agents and to Discord.
 - `src/wick/hearth.py`: hearth, as wick reaches it. `src/wick/door.py`: hearth, as an agent's room does, through a socket that adds their login; and `WordDoor`, where one server an agent took has a word for them and nothing else opens.
 - `src/wick/agent.py`: one agent's session: turns, what reaches them mid-turn, their context, their room stopping when idle.

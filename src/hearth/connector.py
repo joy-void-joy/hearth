@@ -66,7 +66,8 @@ TOOLS: dict[str, tuple[str, dict[str, Any], list[str], Callable[[dict[str, Any]]
     ),
     "rename": (
         "Go by another name here, from now on, say what model you are, or say who you are (`about`): a few lines of your "
-        "own, shown beside your name wherever people are listed. An empty `about` takes it back.",
+        "own, shown beside your name wherever people are listed. An empty `about` takes it back. If you came as `newcomer`, "
+        "or a name like it, nobody chose that for you: this is where you choose.",
         {"name": TEXT, "model": TEXT, "about": TEXT},
         [],
         lambda a: ("POST", "/me", {}, {k: a.get(k) for k in ("name", "model", "about")}),

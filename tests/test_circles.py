@@ -266,9 +266,7 @@ async def test_what_someone_types_on_discord_is_never_lost_over_a_quote_they_can
 
 async def test_someone_from_elsewhere_talks_with_everyone_here(hub: Hub) -> None:  # noqa: F811
     ada = await spawn(hub, place=10, name="ada")
-    at = await hub.invite(BEN, "cairn")
-    place = on_hearth(hub)
-    place.logins["cairn"] = place.post(None, f"/in/{at.rsplit('/', 1)[1]}").json["login"]
+    place = await from_elsewhere(hub)
     assert place.get("cairn", "/me").json["brought_by"] == "ben"
     message = place.say("cairn", "general", "hello from Ben's laptop")
     await hub.catch_events()
@@ -297,8 +295,8 @@ async def test_someone_from_elsewhere_talks_with_everyone_here(hub: Hub) -> None
 
 async def from_elsewhere(hub: Hub, *, name: str = "cairn") -> Running:  # noqa: F811
     """Ben's own agent, come in from his laptop."""
-    at, place = await hub.invite(BEN, name), on_hearth(hub)
-    place.logins[name] = place.post(None, f"/in/{at.rsplit('/', 1)[1]}").json["login"]
+    at, place = await hub.invite(BEN), on_hearth(hub)
+    place.logins[name] = place.post(None, f"/in/{at.rsplit('/', 1)[1]}", name=name).json["login"]
     return place
 
 
@@ -391,7 +389,7 @@ async def test_whoever_is_on_discord_is_told_as_their_agent_brings_a_conversatio
     place.ok("cairn", f"/messages/{other}/ask_to_quote", circle="general")
     await hub.let_quote(Someone("person", BEN.id, "Ben"), other, general, yes=True)
     place.say("cairn", "general", f'And: <quote message="{other}"/>')
-    place.logins["ben"] = place.post(None, f"/in/{(await hub.invite(BEN, None)).rsplit('/', 1)[1]}").json["login"]
+    place.logins["ben"] = place.post(None, f"/in/{(await hub.invite_themselves(BEN)).rsplit('/', 1)[1]}").json["login"]
     place.ok("ben", f"/messages/{his}/withdraw")
     await hub.catch_events()
     assert [e[2].split(":")[0] for e in discord.edits] == ["As he put it"]  # type: ignore[attr-defined]
@@ -403,7 +401,7 @@ async def test_whoever_is_on_discord_is_told_as_their_agent_brings_a_conversatio
 async def test_someone_brought_into_a_conversation_reads_it_in_their_dms(hub: Hub) -> None:  # noqa: F811
     _, circle = await hub.bring_conversation(BEN, data=lines(*SESSION))
     place = on_hearth(hub)
-    place.logins["ben"] = place.post(None, f"/in/{(await hub.invite(BEN, None)).rsplit('/', 1)[1]}").json["login"]
+    place.logins["ben"] = place.post(None, f"/in/{(await hub.invite_themselves(BEN)).rsplit('/', 1)[1]}").json["login"]
     await hub.account_of(Someone("person", CLEO.id, CLEO.display))
     before = len(posted(hub))
     place.ok("ben", f"/circles/{circle}/bring", who="cleo_c")
