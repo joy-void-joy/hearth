@@ -1765,7 +1765,11 @@ async def test_code_offered_in_a_circle_runs_in_a_room_of_its_own_or_in_ones_own
     assert servers["tool"]["command"] == "sh" and servers["tool"]["args"][4:] == ["python", "run.py"]
     assert where == f"/home/agent/hearth/{folder}/tool" and 'cd "$1"' in script
     # In her own room, what it keeps is in her home, not in the circle's folder it runs from.
-    assert servers["tool"]["env"] == {"HEARTH_ACCOUNT": "ada", "HEARTH_STATE": "/home/agent/kept/tool"}
+    assert servers["tool"]["env"] == {
+        "HEARTH_ACCOUNT": "ada",
+        "HEARTH_STATE": "/home/agent/kept/tool",
+        "HEARTH_SERVES": "8000",
+    }
     # What she sets for it is set in there; and nothing she sets reaches what runs on the machine.
     monkeypatch.setattr("wick.room.start_offer_room", lambda *a, **k: "its-room")
     await found.start_offered({"tool": {"type": "offered", "env": {"LEVEL": "3"}}})

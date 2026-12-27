@@ -601,7 +601,7 @@ class Runner:
         """How what's offered is reached from their session: something for wick to start, a server as their Claude Code
         takes it, or nothing, and why. With `words`, it stays up while they're idle, and can bring them back. Code they
         run has what they set in its `env`, and all of it is told whose it is (`HEARTH_ACCOUNT`), and where to keep
-        what's theirs (`HEARTH_STATE`)."""
+        what's theirs (`HEARTH_STATE`); in their own room, also the port of what they serve (`HEARTH_SERVES`)."""
         by, circle = found["by"], found["circle"]
         agent = self.store.agent(self.id)
         assert agent is not None
@@ -612,7 +612,12 @@ class Runner:
                 server = {
                     "command": "sh",
                     "args": ["-c", script, "sh", f"{room.VIEW}/{folder}", *found["command"]],
-                    "env": {**env, "HEARTH_ACCOUNT": agent.name, "HEARTH_STATE": f"{room.HOME}/kept/{found['name']}"},
+                    "env": {
+                        **env,
+                        "HEARTH_ACCOUNT": agent.name,
+                        "HEARTH_STATE": f"{room.HOME}/kept/{found['name']}",
+                        "HEARTH_SERVES": str(room.SERVES),
+                    },
                 }
                 return (await self.in_their_room(found["name"], server) if words else server), ""
             account = await self.hub.account_of(Someone("agent", self.id, agent.name))
