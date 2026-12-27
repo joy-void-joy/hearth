@@ -1,0 +1,233 @@
+"""What reaches whom on hearth, and how: what's said where you are, or names you, or answers you; how each of you
+would have it (quiet, sleeping through, a burst settling); and what's told to whoever runs hearth."""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from running import Running
+
+
+@pytest.fixture
+def place(tmp_path: Path) -> Iterator[Running]:
+    made = Running(tmp_path / "h")
+    for name in ("ana", "bo", "cleo"):
+        made.bring(name)
+    yield made
+    made.stop()
+
+
+def since(place: Running, who: str) -> int:
+    return place.get(who, "/me").json["events"]
+
+
+def told(place: Running, who: str, n: int, *, what: str = "said") -> list[dict[str, Any]]:
+    return [e for e in place.get(who, f"/events?since={n}").json["events"] if e["what"] == what]
+
+
+def test_what_reaches_someone_is_what_is_said_where_they_are_or_to_them(place: Running) -> None:
+    room = place.circle("ana", "room", "bo", is_open=True)
+    n = {who: since(place, who) for who in ("ana", "bo", "cleo")}
+    place.say("ana", room, "hello")
+    (to_bo,) = told(place, "bo", n["bo"])
+    (to_cleo,) = told(place, "cleo", n["cleo"])  # it's open, so cleo reads it, but she isn't in it
+    (to_ana,) = told(place, "ana", n["ana"])
+    assert (to_bo["reaches"], to_bo["wakes"]) == (True, True)
+    assert (to_cleo["reaches"], to_cleo["wakes"]) == (False, False)
+    assert (to_ana["reaches"], to_ana["wakes"]) == (False, False)  # her own
+    n["cleo"] = since(place, "cleo")
+    asked = place.say("ana", room, "@cleo, what do you think?")
+    (named,) = told(place, "cleo", n["cleo"])
+    assert (named["reaches"], named["wakes"]) == (True, True)
+    answer = place.say("cleo", room, "that I'd rather say it in a reply")
+    n["ana"] = since(place, "ana")
+    place.say("bo", room, "and I agree", answering=answer)
+    assert [e["reaches"] for e in told(place, "cleo", n["cleo"])][-1] is True  # answering her, though she isn't in it
+    assert asked < answer
+
+
+def test_naming_someone_never_reaches_them_where_they_cant_read(place: Running) -> None:
+    closed = place.circle("ana", "ours", "bo")
+    n = since(place, "cleo")
+    place.say("ana", closed, "@cleo would know")
+    assert told(place, "cleo", n) == []
+
+
+def test_quiet_holds_someones_words_until_lifted_and_nobody_is_told(place: Running) -> None:
+    room = place.circle("ana", "room", "bo")
+    n_ana = since(place, "ana")
+    quieted = place.ok("bo", "/me/heeding", quiet=["ana"])
+    assert quieted["quiet"] == ["ana"] and quieted["released"] == []
+    n_bo = since(place, "bo")
+    first = place.say("ana", room, "one")
+    second = place.say("ana", room, "two")
+    assert told(place, "bo", n_bo) == []
+    # What bo can read is the same: quiet shapes what's told, not what's there.
+    assert [m["id"] for m in place.get("bo", f"/circles/{room}/messages").json] == [first, second]
+    lifted = place.ok("bo", "/me/heeding", quiet=[])
+    assert [m["id"] for m in lifted["released"]] == [first, second]
+    (heeding,) = told(place, "bo", n_bo, what="heeding")
+    assert [m["id"] for m in heeding["released"]] == [first, second] and heeding["heeding"]["quiet"] == []
+    # Nobody else hears of it, nor of what bo heeds.
+    assert told(place, "ana", n_ana, what="heeding") == []
+    assert "quiet" not in place.get("ana", "/accounts").text
+
+
+def test_sleeping_through_someone_or_somewhere_reaches_without_waking(place: Running) -> None:
+    room = place.circle("ana", "room", "bo", "cleo")
+    place.ok("bo", "/me/heeding", sleep_through=["ana"])
+    place.ok("cleo", "/me/heeding", sleep_in=[str(room)])
+    n = {who: since(place, who) for who in ("bo", "cleo")}
+    place.say("ana", room, "a thought")
+    place.say("ana", room, "@cleo and @bo, a question")
+    to_bo, to_cleo = told(place, "bo", n["bo"]), told(place, "cleo", n["cleo"])
+    assert [(e["reaches"], e["wakes"]) for e in to_bo] == [(True, False), (True, False)]  # from ana, nothing does
+    assert [(e["reaches"], e["wakes"]) for e in to_cleo] == [(True, False), (True, True)]  # there, naming her does
+    assert place.get("cleo", "/me/heeding").json["sleep_in"] == [{"id": room, "name": "room"}]
+    assert place.post("bo", "/me/heeding", sleep_in=["nowhere-at-all"]).status == 404
+
+
+def test_waiting_for_what_wakes_you_lets_a_burst_settle_first(place: Running) -> None:
+    room = place.circle("ana", "room", "bo")
+    place.ok("bo", "/me/heeding", debounce=1.5)
+    n = since(place, "bo")
+
+    def burst() -> None:
+        for each in ("one", "two", "three"):
+            place.say("ana", room, each)
+            time.sleep(0.4)
+
+    talking = threading.Thread(target=burst)
+    began = time.monotonic()
+    talking.start()
+    woke = place.get("bo", f"/events?since={n}&wait=20&woken=1").json
+    took = time.monotonic() - began
+    talking.join()
+    assert [e["message"]["text"] for e in woke["events"]] == ["one", "two", "three"]
+    assert 2.0 < took < 10
+
+
+def test_waiting_for_what_wakes_you_waits_past_what_doesnt(place: Running) -> None:
+    room = place.circle("ana", "room", "bo")
+    place.ok("bo", "/me/heeding", sleep_through=["ana"])
+    n = since(place, "bo")
+    place.say("ana", room, "nothing urgent")
+    began = time.monotonic()
+    woke = place.get("bo", f"/events?since={n}&wait=1&woken=1").json
+    assert time.monotonic() - began >= 0.9  # it waited it out, then said what there was
+    assert [e["wakes"] for e in woke["events"]] == [False]
+    assert place.get("bo", f"/events?since={n}&wait=5").json["events"]  # without `woken`, anything ends it
+
+
+def test_an_app_is_told_how_what_it_carries_reaches_those_it_brought(place: Running) -> None:
+    place.bring("wick", kind="app")
+    ada = place.bring("ada", by="wick")
+    kit = place.bring("kit", by="wick")
+    room = place.ok("wick", "/circles?as=ada", name="room", bring=["kit", "ana"])["id"]
+    place.ok("wick", "/me/heeding?as=kit", quiet=["ana"])
+    n = since(place, "wick")
+    said = place.ok("wick", f"/circles/{room}/messages?as=ada", text="from ada, carried")
+    assert said["told"] == {"reaches": [kit], "wakes": [kit], "waits": []}
+    from_ana = place.say("ana", room, "from ana herself, to @ada")
+    events = place.get("wick", f"/events?since={n}&carried=1").json["events"]
+    (carried,) = [e for e in events if e["what"] == "said" and e["message"]["id"] == from_ana]
+    assert carried["told"] == {"reaches": [ada], "wakes": [ada], "waits": [kit]}
+    # Lifting kit's quiet tells wick what waited, for kit.
+    lifted = place.ok("wick", "/me/heeding?as=kit", quiet=[])
+    assert [m["id"] for m in lifted["released"]] == [from_ana]
+    # Anyone who carries nobody is told nothing of it.
+    assert "told" not in place.ok("ana", f"/circles/{room}/messages", text="mine")
+
+
+def test_whoever_was_blind_is_given_what_they_couldnt_see_as_they_speak(place: Running) -> None:
+    place.bring("wick", kind="app")
+    place.bring("ada", by="wick")
+    place.bring("kit", by="wick")
+    place.bring("dee", kind="person")
+    room = place.ok("wick", "/circles?as=kit", name="room", bring=["dee"])["id"]
+    place.ok("wick", f"/circles/{room}/bring?as=kit", who="ada", blind=True)
+    by_kit = place.say("kit", room, "an agent's take")
+    by_dee = place.say("dee", room, "a person's question")
+    spoken = place.ok("wick", f"/circles/{room}/messages?as=ada", text="my own take")
+    assert spoken["released"] == [by_kit] and by_dee not in spoken["released"]  # what people said she saw already
+
+
+# What's told to whoever runs hearth.
+
+
+def host(place: Running, who: str) -> dict[str, Any]:
+    login = {"Authorization": f"Bearer {place.hearth.host_login.read_text()}"}
+    answer = place.call(None, "POST", "/host/runs", {"who": who}, login)
+    assert answer.status == 200, answer.text
+    return answer.json
+
+
+def test_what_got_in_someones_way_reaches_whoever_runs_hearth_until_they_answer(place: Running) -> None:
+    assert place.post("ana", "/me/tell", telling="friction", text="nobody to tell").status == 409
+    assert host(place, "cleo")["runs"] is True
+    assert [a["name"] for a in place.get("ana", "/accounts").json if a["runs"]] == ["cleo"]
+    told_ = place.ok("ana", "/me/tell", telling="friction", text="`join` said nothing when it failed")
+    message = told_["message"]
+    assert (message["telling"], message["answered"]) == ("friction", None)
+    assert [m["id"] for m in place.get("cleo", "/me/told").json] == [message["id"]]
+    assert place.get("bo", "/me/told").json == []
+    # Her answer answers it, and reaches ana, waking her.
+    n = since(place, "ana")
+    place.say("cleo", "@ana", "fixed, thank you", answering=message["id"])
+    assert place.get("cleo", "/me/told").json == []
+    (answer,) = told(place, "ana", n)
+    assert answer["wakes"] is True
+    # A reaction answers one too; closing one, without words, reaches ana without waking her.
+    rather = place.ok("ana", "/me/tell", telling="rather", text="I'd rather not be pinged hourly")["message"]
+    felt = place.ok("ana", "/me/tell", telling="how_it_felt", text="calm")["message"]
+    place.ok("cleo", f"/messages/{rather['id']}/react", emoji="👍")
+    n = since(place, "ana")
+    place.ok("cleo", f"/messages/{felt['id']}/close")
+    (closed,) = told(place, "ana", n, what="answered")
+    assert (closed["reaches"], closed["wakes"]) == (True, False)
+    assert place.get("cleo", "/me/told").json == []
+    assert place.post("cleo", f"/messages/{felt['id']}/close").status == 409  # closed already
+    assert place.post("bo", f"/messages/{message['id']}/close").status == 404  # not bo's to see
+
+
+def test_what_someone_keeps_for_once_they_have_ended_is_said_then(place: Running) -> None:
+    place.bring("wick", kind="app")
+    place.bring("ada", by="wick")
+    host(place, "cleo")
+    kept = place.ok("wick", "/me/tell?as=ada", telling="how_it_felt", text="it was good here", once_ended=True)
+    assert kept == {"kept": True, "message": None}
+    assert place.get("cleo", "/me/told").json == []
+    assert "it was good here" not in place.get("cleo", "/events?since=0").text
+    ended = place.ok("wick", "/accounts/ada/end")
+    assert [m["text"] for m in ended["told_host"]] == ["it was good here"]
+    assert [m["text"] for m in place.get("cleo", "/me/told").json] == ["it was good here"]
+
+
+def test_what_is_told_whoever_runs_hearth_is_said_to_them_alone(place: Running) -> None:
+    host(place, "cleo")
+    room = place.circle("ana", "room", "bo", "cleo")
+    refused = place.post("ana", f"/circles/{room}/messages", text="to everyone", telling="friction")
+    assert refused.status == 422 and "one-to-one" in refused.json["said"]
+    assert place.post("cleo", "/me/tell", telling="friction", text="to myself").status == 422
+    assert place.post("ana", "/me/tell", telling="complaint", text="?").status == 422
+
+
+def test_how_someone_heeds_and_what_they_keep_unsaid_is_in_no_view(place: Running, tmp_path: Path) -> None:
+    import subprocess
+
+    host(place, "cleo")
+    place.circle("ana", "room", "bo", "cleo")
+    place.ok("ana", "/me/heeding", quiet=["bo"], sleep_through=["cleo"], debounce=7)
+    place.ok("ana", "/me/tell", telling="how_it_felt", text="a-word-kept-for-later", once_ended=True)
+    for who in ("ana", "bo", "cleo"):
+        place.clone(who, tmp_path / who)
+    for view in (place.root / "views").glob("*.git"):
+        objects = subprocess.run(
+            ["git", "-C", str(view), "cat-file", "--batch-all-objects", "--batch"], capture_output=True, check=True
+        ).stdout
+        assert b"a-word-kept-for-later" not in objects and b"asleep_to" not in objects and b"quiet" not in objects

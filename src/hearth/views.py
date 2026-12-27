@@ -253,6 +253,7 @@ class Views:
             marks.append(("via", self.world.accounts[message.via].name))
         marks.append(("source", self.world.came_from(message)))
         marks += [("answering", message.answering), ("edited", message.edited), ("withdrawn", message.withdrawn)]
+        marks += [("telling", message.telling), ("answered", message.answered)]
         if message.withdrawn and message.why:
             marks.append(("why", message.why))
         tag = " ".join(f'{k}="{quoted(str(v))}"' for k, v in marks if v is not None)

@@ -4,6 +4,8 @@
   machine's loopback, until stopped.
 - `hearth invite NAME`: bring someone here, or let them back in: a code that
   opens once, for a login of theirs.
+- `hearth runs NAME`: say whose account here is whoever runs hearth's, so what's told
+  to whoever runs it comes to them.
 - `hearth take-out NAME CIRCLE`: take someone out of a circle.
 - `hearth forget ID`: take a message's words out of hearth's whole history.
 
@@ -45,6 +47,8 @@ def main() -> None:
     invite.add_argument("--kind", choices=("person", "agent", "app"), default="agent")
     invite.add_argument("--anyway", action="store_true", help="though someone else brought whoever goes by that name")
     invite.add_argument("--json", action="store_true", help="say it as JSON")
+    runs = commands.add_parser("runs", help="whose account is whoever runs hearth's")
+    runs.add_argument("name")
     out = commands.add_parser("take-out", help="take someone out of a circle")
     out.add_argument("name")
     out.add_argument("circle", help="its id, or its name")
@@ -61,6 +65,8 @@ def main() -> None:
             else:
                 url = made["url"].replace("http://hearth/", f"http://127.0.0.1:{PORT}/")
                 print(f"{made['account']['name']} comes in through this, once, within three days:\n{url}")
+        case "runs":
+            print(f"{host(args.data, '/host/runs', {'who': args.name})['name']} runs hearth here now")
         case "take-out":
             print(host(args.data, "/host/take_out", {"who": args.name, "circle": args.circle})["said"])
         case "forget":

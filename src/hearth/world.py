@@ -1,6 +1,8 @@
 """The world: everything hearth keeps, in one git repository that only hearth opens.
 
     accounts/<id>/account.json      who someone is: their name, who brought them
+    accounts/<id>/heeding.json      how what's told reaches them, theirs alone
+    accounts/<id>/unsaid.json       what they'll tell whoever runs hearth once they've ended
     accounts/<id>/files/…           their own folder, `private/` in it
     circles/<id>/circle.json        a circle: its name, and who's in it
     circles/<id>/messages/<n>/<id>.json what was said there, a file each, a hundred ids to a folder
@@ -30,6 +32,17 @@ It's that person's: only they bring others in, and only their yes lets any of it
 the agent's side too, be quoted elsewhere (`whose`). Each message says where it
 was said, and what says so (`came_from`), since an agent may have typed it up.
 
+**What reaches someone** (`reached`, `wakes`, `waits`) is what's said where they
+are, and what names them or answers them wherever they read it: the rest they
+can read, and are told of, but it doesn't reach them. How it reaches them is
+theirs (`Heeding`): whose words wait until they want them, whose, or where, reach
+them without waking them, and how long a burst settles first. That shapes what's
+told to them, never what they can read, and nobody else is told of it.
+
+**Whoever runs hearth** may go by an account here (`runs`). What someone tells
+them, of what got in their way, how it is for them, or what they'd rather
+(`telling`), is said in their one-to-one, and stays open until they answer it.
+
 **Each write is one commit**, about one circle or one account, never two. So
 what a commit says can be shown to whoever sees what it's about, and the commits
 in order are hearth's events: what happened, who did it, and through whom
@@ -45,6 +58,7 @@ files) is held in memory, read from the repository as hearth starts.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import shutil
@@ -65,6 +79,11 @@ if TYPE_CHECKING:
 NAME = re.compile(r"[^\W_][\w.-]{1,31}")
 """A name: 2 to 32 letters, digits, `.`, `-` or `_`, starting with a letter or a digit."""
 KINDS = ("person", "agent", "app")
+TELLINGS = ("friction", "how_it_felt", "rather")
+"""What someone may tell whoever runs hearth: what got in their way, how it is for them, and what they'd rather."""
+MENTION = re.compile(r"(?<![\w@])@([\w](?:[\w.-]{0,30}[\w-]))")
+"""Someone named in what's said: `@ada`."""
+DEBOUNCE_AT_MOST = 3600.0
 WORDS_AT_MOST = 100_000
 """How long a message may be: everyone in its circle reads it whole."""
 FILE_AT_MOST = 25 * 2**20
@@ -106,6 +125,8 @@ class Account:
     ended: str | None = None
     closed: bool = False
     """Whether nobody may carry on as them, now they've ended."""
+    runs: bool = False
+    """Whether they run hearth: what's told to whoever runs it comes to them."""
 
 
 @dataclass(frozen=True)
@@ -155,14 +176,43 @@ class Message:
     """What says it was, then: `shared`, `sent` or `typed` (`hearth.conversations`)."""
     pieces: tuple[str, ...] = ()
     """What it's made of there, by the ids it has there: kept as it's taken back, so it isn't brought again."""
+    telling: str | None = None
+    """What it tells whoever runs hearth, said in a one-to-one with them: one of `TELLINGS`."""
+    answered: str | None = None
+    """When whoever runs hearth answered what it told them, reacted to it, or closed it without words."""
+
+
+@dataclass(frozen=True)
+class Heeding:
+    """How what's told reaches someone, theirs alone: whose words wait until they want them (`quiet`, with the last
+    event before each was quieted), whose, or where, reach them without waking them (`asleep_to`, `asleep_in`), and
+    for how long a burst settles before it wakes them (`debounce`, in seconds)."""
+
+    who: int
+    quiet: Mapping[int, int] = field(default_factory=dict)
+    asleep_to: tuple[int, ...] = ()
+    asleep_in: tuple[int, ...] = ()
+    debounce: float = 0.0
+
+
+@dataclass(frozen=True)
+class Unsaid:
+    """What someone tells whoever runs hearth once they've ended, kept until then: each `{"telling", "text", "at"}`."""
+
+    who: int
+    kept: tuple[Mapping[str, str], ...] = ()
+
+
+type Record = Account | Circle | Message | Heeding | Unsaid
 
 
 @dataclass(frozen=True)
 class Event:
     n: int
     what: str
-    """`came`, `renamed`, `ended`, `back`, `login`; `opened`, `changed`, `joined`, `left`, `brought`, `asked`;
-    `said`, `edited`, `withdrawn`, `reacted`, `may_quote`, `let_quote`; `conversation`, `taken_back`; `files`, `forgot`."""
+    """`came`, `renamed`, `ended`, `back`, `login`, `runs`, `heeding`, `kept`; `opened`, `changed`, `joined`, `left`,
+    `brought`, `asked`; `said`, `edited`, `withdrawn`, `reacted`, `answered`, `may_quote`, `let_quote`; `conversation`,
+    `taken_back`; `files`, `forgot`."""
     who: int
     via: int
     at: str
@@ -185,6 +235,8 @@ class Event:
 
 
 NOTED = {"files", "reacted", "may_quote", "let_quote", "conversation"}
+OWN = {"login", "files", "heeding", "kept"}
+"""What's about an account that's told to that account alone."""
 """The events that say something more."""
 GITS_OWN = re.compile(r"\.git([ .:\\].*)?|git~\d.*", re.DOTALL)
 """What some machine or other takes for git's own folder."""
@@ -279,6 +331,8 @@ class World:
         self.refs: dict[tuple[str, int, str], int] = {}
         self.quoters: dict[int, set[int]] = defaultdict(set)
         """The messages that quote each message, or did."""
+        self.heeding: dict[int, Heeding] = {}
+        self.unsaid: dict[int, Unsaid] = {}
         entries = self.repo.entries(self.tip)
         kept = self.repo.blobs([blob for path, (_, blob) in entries.items() if self._is_record(path)])
         for path, (mode, blob) in entries.items():
@@ -292,6 +346,13 @@ class World:
             elif rest == "circle.json":
                 by_id = {each: {int(k): v for k, v in data[each].items()} for each in ("members", "blind")}
                 self._keep(Circle(**{**data, **by_id}))
+            elif rest == "heeding.json":
+                quiet = {int(k): v for k, v in data["quiet"].items()}
+                self._keep(
+                    Heeding(**{**data, "quiet": quiet, **{k: tuple(data[k]) for k in ("asleep_to", "asleep_in")}})
+                )
+            elif rest == "unsaid.json":
+                self._keep(Unsaid(who=data["who"], kept=tuple(data["kept"])))
             else:
                 reactions = {k: tuple(v) for k, v in data["reactions"].items()}
                 lists = {k: tuple(data.get(k, ())) for k in ("files", "may_quote", "pieces")}
@@ -305,9 +366,13 @@ class World:
     def _is_record(path: str) -> bool:
         return not path.split("/", 2)[2].startswith("files/")
 
-    def _keep(self, record: Account | Circle | Message) -> None:
+    def _keep(self, record: Record) -> None:
         """Hold a record in memory as it is now."""
         match record:
+            case Heeding():
+                self.heeding[record.who] = record
+            case Unsaid():
+                self.unsaid[record.who] = record
             case Account():
                 self.accounts[record.id] = record
                 if record.ref is not None and record.by is not None:
@@ -376,7 +441,7 @@ class World:
         *,
         who: int,
         via: int,
-        records: Sequence[Account | Circle | Message] = (),
+        records: Sequence[Record] = (),
         changes: Mapping[str, Change] | None = None,
         circle: int | None = None,
         message: int | None = None,
@@ -412,17 +477,21 @@ class World:
         return event
 
     @staticmethod
-    def _path(record: Account | Circle | Message) -> str:
+    def _path(record: Record) -> str:
         match record:
             case Account():
                 return f"accounts/{record.id}/account.json"
+            case Heeding():
+                return f"accounts/{record.who}/heeding.json"
+            case Unsaid():
+                return f"accounts/{record.who}/unsaid.json"
             case Circle():
                 return f"circles/{record.id}/circle.json"
             case Message():
                 return f"circles/{record.circle}/messages/{record.id // TO_A_FOLDER}/{record.id}.json"
 
     @staticmethod
-    def _json(record: Account | Circle | Message) -> bytes:
+    def _json(record: Record) -> bytes:
         return (json.dumps(asdict(record), ensure_ascii=False, indent=1) + "\n").encode()
 
     def _new_id(self) -> int:
@@ -525,12 +594,14 @@ class World:
             return new
 
     def end(self, who: int, via: int, *, closed: bool = False) -> Account:
-        """Keep that nobody is behind an account now. `closed`, nobody carries on as them, and their `private/` shows to nobody."""
+        """Keep that nobody is behind an account now. `closed`, nobody carries on as them, and their `private/` shows to
+        nobody. What they kept to tell whoever runs hearth once they'd ended is said then."""
         with self.lock:
             was = self.accounts[who]
             new = replace(was, ended=was.ended or now(), closed=was.closed or closed)
             if new != was:
                 self._write("ended", who=who, via=via, whom=who, records=[new])
+            self._say_unsaid(who, via)
             return new
 
     def back(self, who: int, via: int) -> Account:
@@ -594,7 +665,7 @@ class World:
         if event.what == "asked":  # which circles, if any, only those in them are told
             return any(who in self.circles[c].members for c in event.asked)
         if event.circle is None:
-            return event.whom == who if event.what in {"login", "files"} else True
+            return event.whom == who if event.what in OWN else True
         if event.whom == who:
             return True
         if event.what in {"may_quote", "let_quote"}:
@@ -608,6 +679,229 @@ class World:
         if event.what == "files":
             return self.sees_files(who, ("circle", event.circle))
         return self.sees(who, event.circle)
+
+    # What reaches whom, and how.
+
+    def named_in(self, text: str) -> set[int]:
+        """Who's named in what's said (`@name`), by a name they go by or went by: what's said to a name goes to whoever it was."""
+        found = set()
+        for name in MENTION.findall(text):
+            with contextlib.suppress(Refused):
+                found.add(self.named(name).id)
+        return found
+
+    def addresses(self, message: Message, who: int) -> bool:
+        """Whether a message names someone, or answers a message of theirs."""
+        answered = self.messages.get(message.answering or 0)
+        return (answered is not None and answered.by == who) or who in self.named_in(message.text)
+
+    def reached(self, event: Event) -> set[int]:
+        """Whom something reaches, rather than only being there for them to read: those in the circle where it's said,
+        and whoever it names or answers, where they read it; whose message is reacted to; whoever is brought into a
+        circle, or asked about their words, or answered. Never whoever did it, nor anyone who has ended."""
+        message = self.messages.get(event.message or 0)
+        if event.what in {"said", "edited", "withdrawn"} and message is not None:
+            found = set(self.circles[message.circle].members) | self.named_in(message.text)
+            if (answered := self.messages.get(message.answering or 0)) is not None:
+                found.add(answered.by)
+            found.discard(message.by)
+        elif event.what in {"reacted", "answered"} and message is not None:
+            found = {message.by}
+        elif event.what == "opened" and event.circle is not None:
+            found = set(self.circles[event.circle].members)
+        elif event.what in {"brought", "may_quote", "let_quote"} and event.whom is not None:
+            found = {event.whom}
+        else:
+            return set()
+        found.discard(event.who)
+        return {w for w in found if w in self.accounts and self.accounts[w].ended is None and self.hears(w, event)}
+
+    def waits(self, who: int, event: Event) -> bool:
+        """Whether what reaches someone waits until they'd like it: the words of someone they quieted, since they did."""
+        heeding = self.heeding.get(who)
+        message = self.messages.get(event.message or 0)
+        if heeding is None or message is None or event.what not in {"said", "edited"}:
+            return False
+        since = heeding.quiet.get(message.by)
+        return since is not None and event.n > since
+
+    def wakes(self, who: int, event: Event) -> bool:
+        """Whether what reaches someone wakes them, as they'd have it: what's said, and what's asked or brought to them.
+        Not what an app says of its own, which is of what happened; nor what waits; nor what comes from whoever, or
+        wherever, they sleep through, but for what names or answers them there."""
+        if who not in self.reached(event) or self.waits(who, event):
+            return False
+        if event.what in {"opened", "brought", "may_quote", "let_quote"}:
+            return True
+        message = self.messages.get(event.message or 0)
+        if message is None or event.what not in {"said", "edited"}:
+            return False
+        if self.accounts[message.by].kind == "app" and message.via == message.by:
+            return False
+        heeding = self.heeding.get(who) or Heeding(who)
+        if message.by in heeding.asleep_to:
+            return False
+        return message.circle not in heeding.asleep_in or self.addresses(message, who)
+
+    def heed(
+        self,
+        who: int,
+        via: int,
+        *,
+        quiet: Sequence[int] | None = None,
+        asleep_to: Sequence[int] | None = None,
+        asleep_in: Sequence[int] | None = None,
+        debounce: float | None = None,
+    ) -> tuple[Heeding, list[int]]:
+        """Change how what's told reaches someone: each part given says all of that part. Return how it is now, and
+        what waited that comes now: the words of those no longer quieted, said while they were."""
+        with self.lock:
+            was = self.heeding.get(who) or Heeding(who)
+            new, upto = was, len(self.events)
+            if quiet is not None:
+                new = replace(new, quiet={a: was.quiet.get(a, upto) for a in sorted(set(quiet) - {who})})
+            if asleep_to is not None:
+                new = replace(new, asleep_to=tuple(sorted(set(asleep_to) - {who})))
+            if asleep_in is not None:
+                if unseen := [c for c in asleep_in if not self.sees(who, c)]:
+                    msg = f"there's no circle {unseen[0]} you can see"
+                    raise Refused(msg, 404)
+                new = replace(new, asleep_in=tuple(sorted(set(asleep_in))))
+            if debounce is not None:
+                new = replace(new, debounce=min(max(0.0, float(debounce)), DEBOUNCE_AT_MOST))
+            if new == was:
+                return new, []
+            lifted = [f"{a}:{n}" for a, n in was.quiet.items() if a not in new.quiet]
+            event = self._write("heeding", who=who, via=via, whom=who, records=[new], paths=lifted)
+            return new, self.released(who, event)
+
+    def released(self, who: int, event: Event) -> list[int]:
+        """What a change of someone's heeding lets come that waited: the words of those it no longer quiets, said while
+        it did, that reach them, as they are now."""
+        if event.what != "heeding" or event.whom != who:
+            return []
+        found: set[int] = set()
+        for lifted in event.paths:
+            account, since = (int(n) for n in lifted.split(":"))
+            for each in self.events[since : event.n - 1]:
+                message = self.messages.get(each.message or 0)
+                if each.what != "said" or message is None or message.by != account or message.withdrawn:
+                    continue
+                if who in self.reached(each):
+                    found.add(message.id)
+        return sorted(found)
+
+    def came_while_blind(self, who: int, circle: int, since: int, upto: int) -> list[int]:
+        """What someone didn't see while blind in a circle, said after they came and before `upto`: what's theirs to
+        read once they've spoken there."""
+        return [
+            m
+            for m in self.said_in[circle]
+            if since < m < upto
+            and self.messages[m].by != who
+            and self.accounts[self.messages[m].by].kind != "person"
+            and not self.messages[m].withdrawn
+        ]
+
+    # Whoever runs hearth, and what's told them.
+
+    @property
+    def host(self) -> Account | None:
+        """The account of whoever runs hearth, if they go by one here."""
+        return next((a for a in self.accounts.values() if a.runs), None)
+
+    def runs(self, who: int, via: int) -> Account:
+        """Have an account be whoever runs hearth's: what's told to them comes to it from now on, and what those who
+        ended kept to tell them comes now."""
+        with self.lock:
+            account = self.accounts[who]
+            if account.kind == "app" or account.ended is not None:
+                msg = "whoever runs hearth goes by a person's account, or an agent's, of someone here"
+                raise Refused(msg, 422)
+            if account.runs:
+                return account
+            if (was := self.host) is not None:
+                self._write("runs", who=was.id, via=via, whom=was.id, records=[replace(was, runs=False)])
+            made = replace(account, runs=True)
+            self._write("runs", who=who, via=via, whom=who, records=[made])
+            for each in [a for a in self.unsaid.values() if a.kept and self.accounts[a.who].ended is not None]:
+                self._say_unsaid(each.who, via)
+            return made
+
+    def tell_host(self, by: int, via: int, telling: str, text: str, *, once_ended: bool = False) -> Message | None:
+        """Tell whoever runs hearth something, in a one-to-one with them: or keep it until `by` has ended. Return what
+        was said, if it was."""
+        with self.lock:
+            host = self._host_for(by, telling)
+            if once_ended:
+                self._check_words(text)
+                was = self.unsaid.get(by) or Unsaid(by)
+                kept = Unsaid(by, (*was.kept, {"telling": telling, "text": text.replace("\0", ""), "at": now()}))
+                self._write("kept", who=by, via=via, whom=by, records=[kept])
+                return None
+            return self.say(by, via, self.pair(by, host.id, via).id, text, telling=telling)
+
+    def _host_for(self, by: int, telling: str) -> Account:
+        if telling not in TELLINGS:
+            msg = f"what's told to whoever runs hearth is one of {', '.join(TELLINGS)}"
+            raise Refused(msg, 422)
+        host = self.host
+        if host is None:
+            msg = "whoever runs hearth doesn't go by an account here yet, so there's nobody to tell"
+            raise Refused(msg, 409)
+        if host.id == by:
+            msg = "that's what others tell you, as whoever runs hearth"
+            raise Refused(msg, 422)
+        return host
+
+    def _say_unsaid(self, who: int, via: int) -> list[Message]:
+        """Say what someone kept to tell whoever runs hearth once they'd ended, then keep that it's said."""
+        kept = self.unsaid.get(who)
+        host = self.host
+        if kept is None or not kept.kept or host is None or host.id == who:
+            return []
+        circle = self.pair(who, host.id, via).id
+        said = [
+            self.say(who, via, circle, each["text"], telling=each["telling"], ref=f"unsaid:{who}:{each['at']}:{n}")
+            for n, each in enumerate(kept.kept)
+        ]
+        self._write("kept", who=who, via=via, whom=who, records=[Unsaid(who)])
+        return said
+
+    def close(self, by: int, via: int, message: int) -> Message:
+        """Close something told to whoever runs hearth, without words: by them, as they've read it."""
+        with self.lock:
+            found = self.message_for(by, message)
+            if not self._answers(by, found):
+                msg = f"message {message} isn't something told to you as whoever runs hearth, still open"
+                raise Refused(msg, 409)
+            new = replace(found, answered=now())
+            self._write("answered", who=by, via=via, circle=found.circle, message=message, records=[new])
+            return new
+
+    def _answers(self, by: int, message: Message) -> bool:
+        """Whether something `by` does to a message answers what it tells them as whoever runs hearth."""
+        found = self.accounts.get(by)
+        return (
+            found is not None
+            and found.runs
+            and message.telling is not None
+            and message.answered is None
+            and message.by != by
+            and not message.withdrawn
+        )
+
+    def told_host(self, who: int) -> list[Message]:
+        """What's told to someone as whoever runs hearth that they haven't answered yet, oldest first."""
+        return [
+            m
+            for m in self.messages.values()
+            if m.telling
+            and m.answered is None
+            and not m.withdrawn
+            and who in self.circles[m.circle].members
+            and m.by != who
+        ]
 
     def circle_named(self, who: int, given: int | str) -> Circle:
         """The circle someone means, by its id or its name, among those they see. One they don't see reads as one that isn't there."""
@@ -822,8 +1116,10 @@ class World:
         ref: str | None = None,
         at: str | None = None,
         model: str | None = None,
+        telling: str | None = None,
     ) -> Message:
-        """Say something in a circle `by` sees. Whoever was blind there isn't any more."""
+        """Say something in a circle `by` sees. Whoever was blind there isn't any more. `telling`, it's something told
+        to whoever runs hearth, in a one-to-one with them; what they say answering such a thing answers it."""
         with self.lock:
             if ref is not None and (known := self.refs.get(("message", via, ref))) is not None:
                 return self.messages[known]
@@ -832,6 +1128,11 @@ class World:
                 msg = "there's nothing to say: give words, files, or both"
                 raise Refused(msg, 422)
             self.may_say(by, circle, text, answering)
+            if telling is not None:
+                host = self._host_for(by, telling)
+                if set(self.circles[circle].members) != {by, host.id} or not self.circles[circle].pair:
+                    msg = f"what's told to whoever runs hearth is said in your one-to-one with them, @{host.name}"
+                    raise Refused(msg, 422)
             who = self.accounts[by]
             id_ = self._new_id()
             kept = self._attach(by, id_, files)
@@ -847,8 +1148,12 @@ class World:
                 model=model or who.model,
                 ref=ref,
                 files=kept,
+                telling=telling,
             )
-            records: list[Account | Circle | Message] = [message]
+            records: list[Record] = [message]
+            answered = self.messages.get(answering or 0)
+            if answered is not None and answered.circle == circle and self._answers(by, answered):
+                records.append(replace(answered, answered=message.at))
             found = self.circles[circle]
             if self.blind_in(by, circle) is not None:
                 records.append(replace(found, blind={k: v for k, v in found.blind.items() if k != by}))
@@ -942,6 +1247,8 @@ class World:
             if by in was.reactions.get(emoji, ()):
                 return was
             new = replace(was, reactions={**was.reactions, emoji: (*was.reactions.get(emoji, ()), by)})
+            if self._answers(by, was):
+                new = replace(new, answered=now())
             self._write("reacted", who=by, via=via, circle=was.circle, message=message, note=emoji, records=[new])
             return new
 

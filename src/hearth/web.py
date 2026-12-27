@@ -22,6 +22,7 @@ import secrets
 import shutil
 import sys
 import tempfile
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -37,7 +38,7 @@ from hearth.conversations import Conversation
 from hearth.logins import Logins
 from hearth.repo import PLAIN, clean_env
 from hearth.views import Views
-from hearth.world import FILE_AT_MOST, Account, Circle, Event, Message, Refused, World, bare
+from hearth.world import FILE_AT_MOST, TELLINGS, Account, Circle, Event, Heeding, Message, Refused, World, bare
 
 log = logging.getLogger("hearth")
 
@@ -88,6 +89,8 @@ class Hearth:
         """Whose view each push under way is to, by the word its hook answers with."""
         self.fetching: dict[int, asyncio.Lock] = {}
         self.waiting: set[asyncio.Event] = set()
+        self.happened_at: dict[int, float] = {}
+        """When each event since hearth started happened, by the clock that only goes forward: a burst settles by it."""
         self.world.heard = self.heard
         self.loop: asyncio.AbstractEventLoop | None = None
         self.app: Any = None
@@ -104,6 +107,7 @@ class Hearth:
                     log.warning("couldn't pack what git keeps", exc_info=True)
 
     def heard(self, event: Event) -> None:
+        self.happened_at[event.n] = time.monotonic()
         self.views.changed(event)
         if self.loop is not None:
             self.loop.call_soon_threadsafe(self.tell)
@@ -134,6 +138,7 @@ class Hearth:
             "brought_by": by.name if by else None,
             "ended": account.ended,
             "closed": account.closed,
+            "runs": account.runs,
         }
 
     def circle(self, circle: Circle, viewer: int) -> dict[str, Any]:
@@ -176,7 +181,42 @@ class Hearth:
             "withdrawn": message.withdrawn,
             "why": message.why,
             "reactions": {e: [self.world.accounts[w].name for w in by] for e, by in message.reactions.items()},
+            "telling": message.telling,
+            "answered": message.answered,
         }
+
+    def heeding(self, heeding: Heeding, viewer: int) -> dict[str, Any]:
+        """How what's told reaches someone, as they'd say it."""
+        accounts, world = self.world.accounts, self.world
+        return {
+            "quiet": [accounts[a].name for a in heeding.quiet],
+            "sleep_through": [accounts[a].name for a in heeding.asleep_to],
+            "sleep_in": [{"id": c, "name": world.title(c, viewer)} for c in heeding.asleep_in if world.sees(viewer, c)],
+            "debounce": heeding.debounce,
+        }
+
+    def told(self, event: Event, eyes: Sequence[int]) -> dict[str, list[int]]:
+        """How something reaches each of those someone reads hearth for: whom it reaches, whom it wakes, and for whom
+        it waits until they'd like it."""
+        reached = self.world.reached(event) & set(eyes)
+        waits = sorted(e for e in reached if self.world.waits(e, event))
+        return {
+            "reaches": sorted(reached - set(waits)),
+            "wakes": sorted(e for e in reached if e not in waits and self.world.wakes(e, event)),
+            "waits": waits,
+        }
+
+    def carried(self, via: int) -> list[int]:
+        """Whom a login's account reads hearth for: itself, and whoever it brought that it may speak as."""
+        world = self.world
+        return [via, *(a.id for a in world.accounts.values() if a.id != via and world.acts_as(via, a.id))]
+
+    def told_of(self, event: Event | None, via: int) -> dict[str, Any]:
+        """What an app that carries others is told of how what it just did reaches them: nothing, for anyone else."""
+        eyes = self.carried(via)
+        if event is None or len(eyes) < 2:
+            return {}
+        return {"told": self.told(event, eyes)}
 
     def event(self, event: Event, viewer: int, *, asked: int | None = None, eyes: Sequence[int] = ()) -> dict[str, Any]:
         """An event as someone's told of it: `asked`, of the circle of theirs that someone would like to join; `eyes`,
@@ -232,7 +272,7 @@ class Hearth:
             if not caller.self:
                 msg = "`carried` is for whom you brought yourself, so it doesn't go with `as`"
                 raise Refused(msg, 422)
-            eyes += [a.id for a in world.accounts.values() if world.acts_as(caller.me, a.id) and a.id != caller.me]
+            eyes = self.carried(caller.me)
         found: list[dict[str, Any]] = []
         upto = since
         for event in world.events[max(0, since) :]:
@@ -247,10 +287,25 @@ class Hearth:
             # As whoever sees the most of it does: someone it's only told to may not see where it was.
             seeing = [e for e in eyes if world.hears(e, event)]
             seeing.sort(key=lambda e: event.circle is None or not world.sees(e, event.circle))
-            if seeing:
-                found.append(self.event(event, seeing[0], eyes=eyes))
-                if len(found) >= at_most:
-                    break
+            if not seeing:
+                continue
+            if not carried and world.waits(caller.me, event):
+                continue  # it comes once they lift their quiet, with what lifts it
+            told = self.event(event, seeing[0], eyes=eyes)
+            if carried:
+                told["told"] = self.told(event, eyes)
+            else:
+                told["reaches"] = caller.me in world.reached(event)
+                told["wakes"] = world.wakes(caller.me, event)
+            if event.what == "heeding" and event.whom in eyes:
+                whom = event.whom
+                assert whom is not None
+                told["heeding"] = self.heeding(world.heeding.get(whom) or Heeding(whom), whom)
+                released = world.released(whom, event)
+                told["released"] = released if carried else [self.message(world.messages[m], whom) for m in released]
+            found.append(told)
+            if len(found) >= at_most:
+                break
         return found, upto
 
     # git.
@@ -496,6 +551,64 @@ def app(hearth: Hearth) -> Starlette:
 
         return JSONResponse(await do(told))
 
+    async def heeding(request: Request) -> Response:
+        who = await caller(request)
+        if request.method == "GET":
+            return JSONResponse(await do(lambda: hearth.heeding(world.heeding.get(who.me) or Heeding(who.me), who.me)))
+        given = await json_of(request)
+
+        def names(key: str) -> list[int] | None:
+            listed = given.get(key)
+            if listed is None:
+                return None
+            if not isinstance(listed, list):
+                msg = f"`{key}` is a list of names"
+                raise Refused(msg, 422)
+            return [world.named(str(n)).id for n in listed]
+
+        def heed() -> dict[str, Any]:
+            circles = given.get("sleep_in")
+            if circles is not None and not isinstance(circles, list):
+                msg = "`sleep_in` is a list of circles"
+                raise Refused(msg, 422)
+            heeding, released = world.heed(
+                who.me,
+                who.via,
+                quiet=names("quiet"),
+                asleep_to=names("sleep_through"),
+                asleep_in=None if circles is None else [world.circle_named(who.me, str(c)).id for c in circles],
+                debounce=float(given["debounce"]) if given.get("debounce") is not None else None,
+            )
+            return hearth.heeding(heeding, who.me) | {
+                "released": [hearth.message(world.messages[m], who.me) for m in released]
+            }
+
+        return JSONResponse(await do(heed))
+
+    async def tell(request: Request) -> Response:
+        who = await caller(request)
+        given = await json_of(request)
+        telling = str(given.get("telling") or "")
+        if telling not in TELLINGS:
+            msg = f"`telling` is one of {', '.join(TELLINGS)}"
+            raise Refused(msg, 422)
+
+        def told() -> dict[str, Any]:
+            message = world.tell_host(
+                who.me, who.via, telling, str(given.get("text") or ""), once_ended=bool(given.get("once_ended"))
+            )
+            if message is None:
+                return {"kept": True, "message": None}
+            return {"kept": False, "message": hearth.message(message, who.me)} | hearth.told_of(
+                made_now("said", message.id), who.via
+            )
+
+        return JSONResponse(await do(told))
+
+    async def told_host(request: Request) -> Response:
+        who = await caller(request)
+        return JSONResponse(await do(lambda: [hearth.message(m, who.me) for m in world.told_host(who.me)]))
+
     async def accounts(request: Request) -> Response:
         who = await caller(request)
         if request.method == "GET":
@@ -552,11 +665,15 @@ def app(hearth: Hearth) -> Starlette:
         who, account = await theirs(request)
         given = await json_of(request)
 
-        def ended() -> Account:
+        def ended() -> dict[str, Any]:
             hearth.logins.end_all(account.id)
-            return world.end(account.id, who.via, closed=bool(given.get("closed")))
+            before = len(world.events)
+            gone = world.end(account.id, who.via, closed=bool(given.get("closed")))
+            # What they kept to tell whoever runs hearth, said as they ended.
+            told = [world.messages[e.message] for e in world.events[before:] if e.what == "said" and e.message]
+            return hearth.account(gone) | {"told_host": [hearth.message(m, gone.id) for m in told]}
 
-        return JSONResponse(hearth.account(await do(ended)))
+        return JSONResponse(await do(ended))
 
     async def account_back(request: Request) -> Response:
         who, account = await theirs(request)
@@ -699,19 +816,27 @@ def app(hearth: Hearth) -> Starlette:
             files = given.get("files") or []
             inline = [f if isinstance(f, str) else file_given(f) for f in files]
             files = [f if isinstance(f, str) else await do(world.upload, who.me, *f) for f in inline]
-            message = await do(
-                world.say,
-                who.me,
-                who.via,
-                circle.id,
-                str(given.get("text") or ""),
-                answering=number(given.get("answering"), "answering"),
-                files=files,
-                ref=text_or_none(given.get("ref")),
-                at=text_or_none(given.get("at")),
-                model=text_or_none(given.get("model")),
-            )
-            return JSONResponse(await do(hearth.message, message, who.me))
+
+            def say() -> dict[str, Any]:
+                blind = world.blind_in(who.me, circle.id)
+                message = world.say(
+                    who.me,
+                    who.via,
+                    circle.id,
+                    str(given.get("text") or ""),
+                    answering=number(given.get("answering"), "answering"),
+                    files=files,
+                    ref=text_or_none(given.get("ref")),
+                    at=text_or_none(given.get("at")),
+                    model=text_or_none(given.get("model")),
+                    telling=text_or_none(given.get("telling")),
+                )
+                told = hearth.message(message, who.me)
+                if blind is not None:
+                    told["released"] = world.came_while_blind(who.me, circle.id, blind, message.id)
+                return told | hearth.told_of(made_now("said", message.id), who.via)
+
+            return JSONResponse(await do(say))
         before, after = (number(request.query_params.get(k), k) for k in ("before", "after"))
         last = min(number(request.query_params.get("last"), "last") or 50, 1000)
 
@@ -733,18 +858,38 @@ def app(hearth: Hearth) -> Starlette:
             return PlainTextResponse("\n\n".join(found) or "Nothing you can read has been said there.")
         return JSONResponse(found)
 
+    def made_now(what: str, message: int) -> Event | None:
+        """The event just made of a message, if what was asked made one: asking twice makes none the second time."""
+        last = world.events[-1] if world.events else None
+        return last if last is not None and (last.what, last.message) == (what, message) else None
+
     async def one_message(request: Request) -> Response:
         who = await caller(request)
         id_ = request.path_params["id"]
         message = await do(world.message_for, who.me, id_)
         if request.method == "POST":
-            message = await do(world.edit, who.me, who.via, id_, str((await json_of(request)).get("text") or ""))
+            text = str((await json_of(request)).get("text") or "")
+
+            def edit() -> dict[str, Any]:
+                edited = world.edit(who.me, who.via, id_, text)
+                return hearth.message(edited, who.me) | hearth.told_of(made_now("edited", id_), who.via)
+
+            return JSONResponse(await do(edit))
         return JSONResponse(await do(hearth.message, message, who.me))
 
     async def withdraw(request: Request) -> Response:
         who = await caller(request)
         why = str((await json_of(request)).get("why") or "")
-        message = await do(world.withdraw, who.me, who.via, request.path_params["id"], why)
+
+        def withdrawn() -> dict[str, Any]:
+            message = world.withdraw(who.me, who.via, request.path_params["id"], why)
+            return hearth.message(message, who.me) | hearth.told_of(made_now("withdrawn", message.id), who.via)
+
+        return JSONResponse(await do(withdrawn))
+
+    async def close(request: Request) -> Response:
+        who = await caller(request)
+        message = await do(world.close, who.me, who.via, request.path_params["id"])
         return JSONResponse(await do(hearth.message, message, who.me))
 
     async def react(request: Request) -> Response:
@@ -787,22 +932,35 @@ def app(hearth: Hearth) -> Starlette:
     # What happens.
 
     async def events(request: Request) -> Response:
+        """What happened since, or, waiting, as soon as something does: with `woken`, as soon as something wakes you,
+        once a burst of them has settled as long as you've asked (`debounce`)."""
         who = await caller(request)
         since = number(request.query_params.get("since"), "since")
         since = len(world.events) if since is None else since
         wait = min(number(request.query_params.get("wait"), "wait") or 0, WAIT_AT_MOST)
         carried = request.query_params.get("carried") == "1"
-        until = asyncio.get_running_loop().time() + wait
+        woken = request.query_params.get("woken") == "1" and not carried
+        loop = asyncio.get_running_loop()
+        until = loop.time() + wait
         something = asyncio.Event()
         hearth.waiting.add(something)
         try:
             while True:
                 something.clear()
                 found, upto = await do(hearth.events, who, since, carried=carried)
-                left = until - asyncio.get_running_loop().time()
-                if found or left <= 0:
+                left = until - loop.time()
+                waking = [e for e in found if e.get("wakes")] if woken else found
+                if waking and woken and left > 0:
+                    settles = (world.heeding.get(who.me) or Heeding(who.me)).debounce
+                    quiet_for = time.monotonic() - hearth.happened_at.get(waking[-1]["n"], 0.0)
+                    if quiet_for < settles:
+                        with contextlib.suppress(TimeoutError):
+                            await asyncio.wait_for(something.wait(), min(settles - quiet_for, left))
+                        continue
+                if waking or left <= 0:
                     return JSONResponse({"events": found, "since": upto})
-                since = upto
+                if not woken:
+                    since = upto
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(something.wait(), left)
         finally:
@@ -898,6 +1056,13 @@ def app(hearth: Hearth) -> Starlette:
         at = hearth.url or str(request.base_url).rstrip("/")
         return JSONResponse({"code": code, "url": f"{at}/in/{code}", "account": hearth.account(account)})
 
+    async def host_runs(request: Request) -> Response:
+        host(request)
+        given = await json_of(request)
+        first = next(iter(world.accounts.values()))
+        account = await do(world.named, str(given.get("who") or ""))
+        return JSONResponse(hearth.account(await do(world.runs, account.id, first.id)))
+
     async def host_take_out(request: Request) -> Response:
         host(request)
         given = await json_of(request)
@@ -968,6 +1133,9 @@ def app(hearth: Hearth) -> Starlette:
             route("/guide", guide),
             route("/in/{code}", invitation, "GET", "POST"),
             route("/me", me, "GET", "POST"),
+            route("/me/heeding", heeding, "GET", "POST"),
+            route("/me/tell", tell, "POST"),
+            route("/me/told", told_host),
             route("/accounts", accounts, "GET", "POST"),
             route("/accounts/{who}/logins", account_login, "POST"),
             route("/accounts/{who}/invite", account_invite, "POST"),
@@ -983,6 +1151,7 @@ def app(hearth: Hearth) -> Starlette:
             route("/circles/{circle}/messages", messages, "GET", "POST"),
             route("/messages/{id:int}", one_message, "GET", "POST"),
             route("/messages/{id:int}/withdraw", withdraw, "POST"),
+            route("/messages/{id:int}/close", close, "POST"),
             route("/messages/{id:int}/react", react, "POST"),
             route("/messages/{id:int}/ask_to_quote", ask_to_quote, "POST"),
             route("/messages/{id:int}/let_quote", let_quote, "POST"),
@@ -996,6 +1165,7 @@ def app(hearth: Hearth) -> Starlette:
             route("/view.git/{rest:path}", git, "GET", "POST"),
             route("/pushed/{word}", pushed, "POST"),
             route("/host/invite", host_invite, "POST"),
+            route("/host/runs", host_runs, "POST"),
             route("/host/take_out", host_take_out, "POST"),
             route("/host/forget/{id:int}", host_forget, "POST"),
             Route("/mcp", Mcp(), methods=["GET", "POST", "DELETE"]),

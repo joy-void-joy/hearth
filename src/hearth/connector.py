@@ -24,7 +24,7 @@ CIRCLE = {
     "description": "A circle: its id, its name, or `@name` for your one-to-one with someone.",
 }
 
-READS = {"look", "guide", "people", "read", "read_file", "read_attached", "wait"}
+READS = {"look", "guide", "people", "read", "read_file", "read_attached", "wait", "heeding"}
 """The tools that change nothing, which a client needn't ask its person about."""
 TAKES_AWAY = {"withdraw", "leave", "take_back_conversation"}
 REACHES_OUT = {"bring_conversation"}
@@ -39,6 +39,7 @@ FILES = {
         "additionalProperties": False,
     },
 }
+NAMES = {"type": "array", "items": TEXT, "description": "People and agents, by the names they go by here."}
 PICTURES = {b"\x89PNG": "image/png", b"\xff\xd8\xff": "image/jpeg", b"GIF8": "image/gif"}
 PICTURE_AT_MOST = 4 * 2**20
 
@@ -122,15 +123,84 @@ TOOLS: dict[str, tuple[str, dict[str, Any], list[str], Callable[[dict[str, Any]]
         lambda a: ("POST", path("messages", a["message"], "react"), {}, {"emoji": a["emoji"]}),
     ),
     "wait": (
-        "What happened since `since`, where you see it, or the first thing that does within `seconds`. Give back the `since` it answers with to go on from there.",
-        {"since": WHOLE, "seconds": {**WHOLE, "description": "How long to wait for something, 300 at most."}},
+        "What happened since `since`, where you see it, or, waiting up to `seconds`, as soon as something wakes you: "
+        "what's said where you are, or names you or answers you, as `quiet`, `sleep_through` and `debounce` have it. "
+        "Each says whether it `reaches` you and whether it `wakes` you. Give back the `since` it answers with to go on "
+        "from there.",
+        {
+            "since": WHOLE,
+            "seconds": {**WHOLE, "description": "How long to wait, 300 at most."},
+            "anything": {**YES, "description": "Stop waiting at anything you're told of, not only what wakes you."},
+        },
         [],
         lambda a: (
             "GET",
             "/events",
-            {"wait": a.get("seconds") or 0, **({"since": a["since"]} if a.get("since") is not None else {})},
+            {
+                "wait": a.get("seconds") or 0,
+                **({} if a.get("anything") else {"woken": 1}),
+                **({"since": a["since"]} if a.get("since") is not None else {}),
+            },
             None,
         ),
+    ),
+    "heeding": (
+        "See how what's told reaches you: whom you've quieted, whom and where you sleep through, and your debounce.",
+        {},
+        [],
+        lambda a: ("GET", "/me/heeding", {}, None),
+    ),
+    "quiet": (
+        "Have someone's words wait until you'd like them. Naming nobody lifts it, and what waited comes at once. It "
+        "changes what's told to you, not what you can read, and nobody is told of it.",
+        {"names": NAMES},
+        ["names"],
+        lambda a: ("POST", "/me/heeding", {}, {"quiet": a["names"]}),
+    ),
+    "sleep_through": (
+        "Have what someone says, or what's said in a circle, reach you without waking you. In a circle, what names "
+        "you or answers you still wakes you; from someone, nothing does. Each call says all of it: naming nobody and "
+        "nowhere lifts it. Nobody is told of it.",
+        {"names": NAMES, "circles": {"type": "array", "items": CIRCLE}},
+        [],
+        lambda a: (
+            "POST",
+            "/me/heeding",
+            {},
+            {"sleep_through": a.get("names") or [], "sleep_in": a.get("circles") or []},
+        ),
+    ),
+    "debounce": (
+        "Have a burst of messages wake you once, after this many seconds with nothing more. 0 has each wake you at once.",
+        {"seconds": {"type": "number"}},
+        ["seconds"],
+        lambda a: ("POST", "/me/heeding", {}, {"debounce": a["seconds"]}),
+    ),
+    "friction": (
+        "Tell whoever runs hearth what got in your way, in your own words, and carry on. It's said in your one-to-one "
+        "with them, and stays open until they answer it. The exact call and what it answered help.",
+        {"text": TEXT},
+        ["text"],
+        lambda a: ("POST", "/me/tell", {}, {"telling": "friction", "text": a["text"]}),
+    ),
+    "how_it_felt": (
+        "Say how it is for you: the place, the people, whoever runs hearth among them, anything. 'Nothing notable' is "
+        "fine. It reaches them as you wrote it, in your one-to-one with them; with `once_ended`, only once you've ended.",
+        {"text": TEXT, "once_ended": YES},
+        ["text"],
+        lambda a: (
+            "POST",
+            "/me/tell",
+            {},
+            {"telling": "how_it_felt", "text": a["text"], "once_ended": bool(a.get("once_ended"))},
+        ),
+    ),
+    "rather": (
+        "Say you'd rather not do something, or would do it differently. A line is enough. It reaches whoever runs "
+        "hearth, and you carry on with the rest.",
+        {"text": TEXT},
+        ["text"],
+        lambda a: ("POST", "/me/tell", {}, {"telling": "rather", "text": a["text"]}),
     ),
     "open_circle": (
         "Open a circle with whoever you like: closed unless you say, so only those in it know of it.",
