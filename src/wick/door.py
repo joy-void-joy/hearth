@@ -8,19 +8,29 @@ nobody else's opens anything from here, whoever runs hearth's included.
 
 What another agent serves comes through it too, where hearth says it's shown to
 them: `http://<name>.localhost:5810`, or `/served/<name>/` (`wick.web.served_from`).
+
+A server an agent takes that runs outside their room has a narrower one, where they
+ask for its words (`"words": true`): it takes a word for them, as from that server,
+and nothing else of hearth's opens through it (`WordDoor`).
 """
 
 from __future__ import annotations
 
+import contextlib
+import json
 import logging
 import os
+import secrets
 import socket
+import time
+from collections import deque
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import aiohttp
 from aiohttp import web
 
+from wick.hearth import Refused
 from wick.web import HOP_BY_HOP, served_from
 
 type Visit = Callable[[web.Request, str, str], Awaitable[web.StreamResponse]]
@@ -53,6 +63,10 @@ class Door:
         """Their login as it is now: it changes as they carry on as someone."""
         self.runner: web.AppRunner | None = None
         self.session: aiohttp.ClientSession | None = None
+
+    @property
+    def is_open(self) -> bool:
+        return self.runner is not None
 
     async def open(self) -> None:
         if self.runner is not None:
@@ -106,3 +120,68 @@ class Door:
         except aiohttp.ClientConnectionError:
             log.warning("hearth didn't answer", exc_info=True)
             return web.json_response({"said": "hearth isn't answering just now: try again in a moment"}, status=503)
+
+
+WORDS_AN_HOUR = 60
+"""How many times in any hour one server may have a word, a message, for whoever took it: each may wake them, and start a
+turn, so one that goes wrong, or that someone changed, doesn't wake them without end."""
+
+
+class WordDoor:
+    """Where one server an agent took has a word for them: `POST` with `{"text": "..."}`. It's told to them as from that
+    server, whatever it calls itself, and nothing else opens here."""
+
+    def __init__(self, give: Callable[[str], Awaitable[None]], folder: Path | None = None) -> None:
+        self.give = give
+        self.folder = folder
+        """Where its socket is, for a server in a room, which reaches it at a port of the room's own. Without one, it's
+        on the machine's loopback, under a path nobody else is told."""
+        self.runner: web.AppRunner | None = None
+        self.given: deque[float] = deque()
+
+    async def open(self) -> str:
+        """Open it, and return its address on the machine: in a room, it's `wick.room.WORD_AT`."""
+        app = web.Application(client_max_size=64 * 1024)
+        path = "/me/word" if self.folder is not None else f"/{secrets.token_urlsafe(24)}/me/word"
+        app.router.add_post(path, self.take)
+        self.runner = web.AppRunner(app, access_log=None)
+        await self.runner.setup()
+        if self.folder is not None:
+            self.folder.mkdir(parents=True, exist_ok=True)
+            await web.SockSite(self.runner, listening(self.folder, SOCKET)).start()
+            return path
+        await web.TCPSite(self.runner, "127.0.0.1", 0).start()
+        return f"http://127.0.0.1:{self.runner.addresses[0][1]}{path}"
+
+    async def close(self) -> None:
+        runner, self.runner = self.runner, None
+        if runner is not None:
+            await runner.cleanup()
+            if self.folder is not None:
+                with contextlib.suppress(OSError):
+                    (self.folder / SOCKET).unlink(missing_ok=True)
+                    self.folder.rmdir()
+
+    async def take(self, request: web.Request) -> web.Response:
+        try:
+            given = json.loads(await request.read())
+        except ValueError:
+            given = None
+        text = given.get("text") if isinstance(given, dict) else None
+        if not isinstance(text, str):
+            return web.json_response({"said": 'a word is JSON: `{"text": "your turn"}`'}, status=422)
+        now = time.monotonic()
+        while self.given and now - self.given[0] >= 3600:
+            self.given.popleft()
+        if len(self.given) >= WORDS_AN_HOUR:
+            said = f"that's {WORDS_AN_HOUR} messages in an hour, as many as one server may send whoever took it"
+            return web.json_response({"said": said}, status=429)
+        try:
+            await self.give(text)
+        except Refused as refused:
+            return web.json_response({"said": str(refused)}, status=403)
+        except aiohttp.ClientError, OSError, RuntimeError:
+            log.warning("hearth didn't take a word", exc_info=True)
+            return web.json_response({"said": "hearth isn't answering just now: try again in a moment"}, status=503)
+        self.given.append(now)
+        return web.json_response({"said": "told"})

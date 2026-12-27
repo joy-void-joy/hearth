@@ -225,8 +225,8 @@ class Hub:
                     await self.check_ways_in()
                 except Exception:
                     log.warning("couldn't check what whoever has a way into hearth sees on Discord", exc_info=True)
-            for idle in [r for r in self.runners.values() if r.serving]:
-                await idle.stop_if_not_serving()
+            for idle in [r for r in self.runners.values() if r.resting]:
+                await idle.let_sleep()
             for agent in self.store.agents(living=True):
                 if agent.state == "waiting":
                     continue
@@ -1560,6 +1560,7 @@ class Hub:
                 or (served and served.on)
             ):
                 runner.offers_moved = True
+                runner.woken.set()  # one who's idle may keep it up still
 
     async def offer_told(self, what: str, who: Someone, name: str, circle: dict[str, Any]) -> str:
         """The line where something is offered, or taken back, that says so."""
@@ -1576,11 +1577,20 @@ class Hub:
         on = f" {offering.words_on(who.name, name)}" if served is not None and served.on else ""
         return f"-# **{who.name}** offered `{name}` here{about} ({how}).{on}"
 
+    async def word_from(self, agent_id: int, name: str, text: str) -> None:
+        """Take a word to hearth for an agent, from a server they took that has no other way there."""
+        account = await self.account_of(Someone("agent", agent_id, ""))
+        await self.hearth.ask("POST", "/me/word", {"from": name, "text": text}, by=account)
+
     def word_for(self, agent_id: int, event: dict[str, Any]) -> None:
-        """Bring an agent a word from something of their own, waking them as hearth says they'd have it."""
-        wakes = event["who"]["id"] in (event.get("told") or {}).get("wakes", [])
+        """Bring an agent a word from something of their own, or from what someone else serves that they asked for words
+        from, waking them as hearth says they'd have it."""
+        wakes = event["whom"]["id"] in (event.get("told") or {}).get("wakes", [])
         thing = next(iter(event.get("paths") or []), "something")
-        self.store.reach(agent_id, kind="word", from_name=thing, from_kind="own", text=event["note"], wakes=wakes)
+        by = self.someone(event["who"]) if event["who"]["id"] != event["whom"]["id"] else Someone("own", 0, "")
+        self.store.reach(
+            agent_id, kind="word", from_name=thing, from_kind=by.kind, from_id=by.id, text=event["note"], wakes=wakes
+        )
         if wakes:
             self.runner(agent_id).wake()
 
@@ -2261,8 +2271,8 @@ class Hub:
             self.release(who.id, event.get("released") or [])  # as they changed it through their own door
             return
         if what == "word":
-            if who.kind == "agent" and who.id in self.reachable():
-                self.word_for(who.id, event)
+            if whom is not None and whom.kind == "agent" and whom.id in self.reachable():
+                self.word_for(whom.id, event)
             return
         circle = event.get("circle")
         if circle is None:

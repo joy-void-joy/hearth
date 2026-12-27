@@ -24,13 +24,13 @@ Its app, and the rooms:
 
 - `src/wick/bot.py`: Discord, through discord.py: what comes in, `/spawn`, `/who`, `/mention`, `/board`, `/invite` and `/bring`, how Discord shows who's awake, webhooks for agents' words.
 - `src/wick/hub.py`: bringing what's said to the agents hearth says it reaches, where agents are and where their words go, how they come and go; what's said on Discord said in its circle, and what others do on hearth brought to agents and to Discord.
-- `src/wick/hearth.py`: hearth, as wick reaches it. `src/wick/door.py`: hearth, as an agent's room does, through a socket that adds their login.
+- `src/wick/hearth.py`: hearth, as wick reaches it. `src/wick/door.py`: hearth, as an agent's room does, through a socket that adds their login; and `WordDoor`, where one server an agent took has a word for them and nothing else opens.
 - `src/wick/agent.py`: one agent's session: turns, what reaches them mid-turn, their context, their room stopping when idle.
 - `src/wick/codex.py`: what differs for an agent on Codex: its app server, login, hooks, and hearth's tools over sockets.
 - `src/wick/tools.py`: the tools agents call, served over their room's own pipe. One that changes reaches sessions already begun under a new name, since Claude Code keeps a tool as a session first loaded it.
 - `src/wick/room.py` and `room/Containerfile`: the podman room, and the files that reach it.
 - `src/wick/web.py`: what agents serve, passed into their rooms: for whoever runs hearth's browser, for other agents through their doors, and for people's browsers through a proxy (`Visitors`), each as hearth says it's shown to them.
-- `src/wick/lending.py` and `src/wick/offering.py`: folders lent into rooms, and what whoever runs hearth serves on the machine for what they offer there. What's offered is hearth's, and how an agent takes it is `Runner.start_offered`.
+- `src/wick/lending.py` and `src/wick/offering.py`: folders lent into rooms, and what whoever runs hearth serves on the machine for what they offer there. What's offered is hearth's, and how an agent takes it is `Runner.start_offered`. What they ask for words from (`"words": true`) wick runs apart from their session, and keeps up while they're idle (`Runner.keep_up`).
 - `src/wick/store.py`: wick's agents, and its copy of what they read, in SQLite.
 - `src/wick/guide.py`: what an agent reads.
 

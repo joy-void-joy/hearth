@@ -37,7 +37,8 @@ machine: `room/walls.nft`, set in its own network namespace from outside each
 time it starts, refuses the machine's services, the LAN and any VPN. What an
 agent serves on port 8000 is published on the machine's loopback alone, for
 whoever runs hearth to see at `http://<name>.localhost` (`wick.web`). A room
-serving there stays awake while they're idle, since sleeping would stop it.
+serving there stays awake while they're idle, since sleeping would stop it, and
+so does one where a server of theirs runs that they keep up for its words.
 
 The only secret a room gets is the login of what runs its agent: Claude Code's, or
 an access token of Codex's. The bot's token never reaches one.
@@ -477,6 +478,16 @@ def ensure_room(config: Config, agent_id: int, home: Path, harness: str, starts_
     )
 
 
+def waking(config: Config, agent_id: int) -> Path:
+    """The script that wakes an agent's room, with its walls set and hearth in reach."""
+    return config.agents / str(agent_id) / "wake.sh"
+
+
+def wake(config: Config, agent_id: int) -> None:
+    """Wake an agent's room, without what runs its agent."""
+    run("sh", str(waking(config, agent_id)))
+
+
 def script_of(config: Config, agent_id: int, harness: str = "claude") -> Path:
     """The script that wakes an agent's room and runs what `harness` names in it."""
     return config.agents / str(agent_id) / f"{harness}.sh"
@@ -505,10 +516,9 @@ def prepare(
         runs = f"{shlex.join(['podman', 'exec', '-i', *own, '-w', f'{HOME}/{starts_in}'])} {room} {CODEX}/current/bin/codex"
     else:
         runs = claude_in(config, name, room, starts_in)
-    script.write_text(
+    waking(config, agent_id).write_text(
         "#!/bin/sh\n"
-        "# Wake this agent's room, set its walls, and run Claude Code or Codex in it, given what hearth passes.\n"
-        "# A room whose walls can't be set doesn't run.\n"
+        "# Wake this agent's room, and set its walls. A room whose walls can't be set doesn't run.\n"
         f"room={room}\n"
         'podman start "$room" >/dev/null || exit 1\n'
         'pid=$(podman inspect --format "{{.State.Pid}}" "$room") &&\n'
@@ -522,12 +532,21 @@ def prepare(
         "# Their view of it, cloned as the room first wakes, and the folder their session starts in, whatever came of that.\n"
         f'podman exec "$room" sh -c {shlex.quote(CLONE)} >&2\n'
         f'podman exec "$room" mkdir -p {HOME}/{starts_in} >&2 || exit 1\n'
+    )
+    script.write_text(
+        "#!/bin/sh\n"
+        "# Wake this agent's room, and run Claude Code or Codex in it, given what wick passes.\n"
+        f"room={room}\n"
+        f"sh {shlex.quote(str(waking(config, agent_id)))} || exit 1\n"
         f'exec {runs} "$@"\n'
     )
     script.chmod(0o700)
     return script
 
 
+WORD_AT = f"http://localhost:{HEARTH_AT}/me/word"
+"""Where something in a room has a word for its agent: through their own door in theirs, and in a room of what they took,
+through one that takes nothing else."""
 RELAY = f"socat TCP-LISTEN:{HEARTH_AT},bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:{PIPES}/hearth.sock"
 CLONE = (
     f"[ -S {PIPES}/hearth.sock ] || exit 0; [ -e {VIEW}/.git ] && exit 0; "
@@ -805,10 +824,18 @@ def offer_room(agent_id: int, circle: int, name: str) -> str:
     return f"hearth-offer-{agent_id}-{circle}-{name}"
 
 
-def start_offer_room(config: Config, agent_id: int, circle: int, name: str, folder: str) -> str:
+def offer_pipes(config: Config, agent_id: int, circle: int, name: str) -> Path:
+    """The folder on the machine that's `/run/hearth` in the room of something an agent took and has words from."""
+    return config.agents / str(agent_id) / "offers" / f"{circle}-{name}"
+
+
+def start_offer_room(
+    config: Config, agent_id: int, circle: int, name: str, folder: str, *, pipes: Path | None = None
+) -> str:
     """Make and wake a room of its own for code offered in a circle that an agent takes: a copy of its folder as their
-    clone has it now (`folder`, within `~/hearth`), the internet behind a room's walls, and nothing else of theirs.
-    What it installs in its home stays for next time; its copy is made anew each time. Return the room."""
+    clone has it now (`folder`, within `~/hearth`), the internet behind a room's walls, and nothing else of theirs,
+    but where it has a word for them if they asked for its words (`pipes`). What it installs in its home stays for
+    next time; its copy is made anew each time. Return the room."""
     ensure_image()
     room = offer_room(agent_id, circle, name)
     home = f"{room}-home"
@@ -818,6 +845,7 @@ def start_offer_room(config: Config, agent_id: int, circle: int, name: str, fold
     run(*apart_args(mounts, "-v", f"{home}:/work:rw", "-w", "/"), "sh", "-c", COPIED, "sh", f"{VIEW}/{folder}")
     run(
         *("podman", "create", "--name", room, "--init", "--security-opt=no-new-privileges", *OFFER_LIMITS),
+        *(("--env", f"HEARTH_WORD={WORD_AT}", "-v", f"{pipes}:{PIPES}:ro") if pipes is not None else ()),
         *("--env", f"HOME={HOME}", "-v", f"{home}:{HOME}", "-w", f"{HOME}/offer", IMAGE, "sleep", "infinity"),
     )
     run("podman", "start", room)
@@ -828,12 +856,42 @@ def start_offer_room(config: Config, agent_id: int, circle: int, name: str, fold
         stop_offer_room(room)
         msg = "its room's walls couldn't be set, so it doesn't run"
         raise RuntimeError(msg) from None
+    if pipes is not None:
+        run("podman", "exec", "-d", room, *shlex.split(RELAY))
     return room
 
 
 def in_offer_room(room: str, command: Sequence[str]) -> list[str]:
     """What runs something offered in its room, talking over stdin and stdout."""
     return ["podman", "exec", "-i", room, "sh", "-c", 'exec "$@"', "sh", *command]
+
+
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def in_own_room(agent_id: int, starts_in: str, server: dict[str, Any], name: str) -> list[str]:
+    """What runs a server of an agent's own in their room, as their Claude Code would, talking over stdin and stdout,
+    with where it has a word for them. What they say of its environment is podman's to set in there: on the machine,
+    a name such as `PATH` would be the machine's."""
+    given = server.get("env") or {}
+    args = server.get("args") or []
+    if not isinstance(server.get("command"), str) or not server["command"]:
+        msg = "it has no `command` to run"
+        raise ValueError(msg)
+    if not isinstance(args, list) or not all(isinstance(a, str) and "\0" not in a for a in [server["command"], *args]):
+        msg = "its `args` aren't a list of words"
+        raise ValueError(msg)
+    if not isinstance(given, dict) or not all(
+        ENV_NAME.fullmatch(k) and isinstance(v, str) and "\0" not in v for k, v in given.items()
+    ):
+        msg = "its `env` isn't names and words"
+        raise ValueError(msg)
+    env = given | {"HOME": HOME, "HEARTH_WORD": f"{WORD_AT}?from={name}"}
+    return [
+        *("podman", "exec", "-i", "-w", f"{HOME}/{starts_in}"),
+        *(arg for k, v in env.items() for arg in ("--env", f"{k}={v}")),
+        *(container(agent_id), "sh", "-c", 'exec "$@"', "sh", server["command"], *args),
+    ]
 
 
 def stop_offer_room(room: str) -> None:

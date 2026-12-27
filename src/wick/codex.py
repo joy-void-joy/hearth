@@ -379,8 +379,8 @@ class CodexRunner(Runner):
         self.left_running: set[str] = set()
         """Those of them still running as a turn ended, so hearth tells them once they finish."""
 
-    async def start_offered(self, own: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
-        servers, unstarted = await super().start_offered(own)
+    async def start_offered(self, own: dict[str, Any], *, idle: bool = False) -> tuple[dict[str, Any], list[str]]:
+        servers, unstarted = await super().start_offered(own, idle=idle)
         kept: dict[str, Any] = {}
         for name, server in servers.items():
             found = server if server.get("type") == "sdk" else own_server(server)

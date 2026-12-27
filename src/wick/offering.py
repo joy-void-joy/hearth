@@ -24,6 +24,12 @@ shown to them; or code in a circle's folder, which they run as a copy of their
 own, as they last pulled it: in a room of its own (`wick.room.start_offer_room`),
 with its folder and the internet and nothing else of theirs, or in theirs, where
 they ask (`"in_my_room": true`).
+
+`"words": true` beside any of them, or beside a server of their own, asks for its
+words: it can bring them back with one (`HEARTH_WORD`, `wick.door.WordDoor`), and
+it's kept up while they're idle (`Running.kept`), since what's stopped has none.
+What another agent serves, that agent keeps up, and hearth takes its words for
+whoever asked (`words_from`).
 """
 
 from __future__ import annotations
@@ -33,12 +39,14 @@ import contextlib
 import json
 import logging
 import os
+import re
 import shlex
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
+import anyio
 from claude_agent_sdk import create_sdk_mcp_server, tool
 from claude_agent_sdk.types import McpSdkServerConfig
 from mcp import ClientSession, StdioServerParameters
@@ -50,6 +58,7 @@ from wick.hearth import Refused
 from wick.lending import shown
 
 if TYPE_CHECKING:
+    from wick.door import WordDoor
     from wick.hub import Hub
 
 log = logging.getLogger("wick.offering")
@@ -59,6 +68,9 @@ KEPT_FROM_IT = ("DISCORD_TOKEN", *CLAUDE_LOGINS)
 STARTS_WITHIN = 30.0
 """How long an offered server has to start, in seconds, before an agent's session goes on without it: one waiting for
 a sign-in would hold them up for good otherwise."""
+
+WORDED = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
+"""What something with a word for an agent may be called, as hearth has it."""
 
 
 def state_of(config: Config, name: str, account: int) -> Path:
@@ -181,6 +193,9 @@ class Running:
         env: Mapping[str, str] | None = None,
         *,
         after: Callable[[], None] | None = None,
+        words: WordDoor | None = None,
+        kept: bool = False,
+        in_their_room: bool = False,
     ) -> None:
         self.name = name
         self.command = tuple(command)
@@ -188,6 +203,19 @@ class Running:
         self.env = dict(env or {})
         self.after = after
         """What's done once it's stopped, outside the loop: its room taken away, if it had one."""
+        self.words = words
+        """Where it has a word for them, if that isn't their own room's door: open while it runs."""
+        self.kept = kept
+        """Whether it stays up while they're idle, as they asked by asking for its words."""
+        self.in_their_room = in_their_room
+        """Whether it runs in their own room, which stays awake for it then."""
+        self.what: tuple[Any, ...] = ()
+        """What it was started from: the same again, and it's the one still running that they have."""
+        self.on_gone: Callable[[Running], None] | None = None
+        """What's told once it stops by itself."""
+        self.gone = False
+        self.session: ClientSession | None = None
+        self.tools: Sequence[mcp_types.Tool] = ()
         self.stopping = asyncio.Event()
         self.task: asyncio.Task[None] | None = None
 
@@ -211,16 +239,36 @@ class Running:
         env = {k: v for k, v in os.environ.items() if k not in KEPT_FROM_IT} | self.env
         params = StdioServerParameters(command=command, args=args, cwd=self.cwd, env=env)
         try:
-            async with stdio_client(params) as (reading, writing), ClientSession(reading, writing) as session:
-                await session.initialize()
-                listed = await session.list_tools()
-                ready.set_result(self.carried(session, listed.tools))
-                await self.stopping.wait()
+            async with stdio_client(params) as (reading, writing), anyio.create_task_group() as passing:
+                heard, hears = anyio.create_memory_object_stream[Any](0)
+                passing.start_soon(self.pass_along, reading, heard)
+                async with ClientSession(hears, writing) as session:
+                    await session.initialize()
+                    self.session, self.tools = session, (await session.list_tools()).tools
+                    ready.set_result(self.carried(session, self.tools))
+                    await self.stopping.wait()
+                passing.cancel_scope.cancel()
         except Exception as error:
             if not ready.done():
                 ready.set_exception(error)
-            else:
-                log.warning("offered server %s stopped", self.name, exc_info=True)
+                return
+            log.warning("offered server %s stopped", self.name, exc_info=True)
+        if self.gone and self.on_gone is not None:
+            self.on_gone(self)
+
+    async def pass_along(self, reading: Any, heard: Any) -> None:
+        """Pass on what it says, until it has no more to say: that's how it shows that it stopped by itself."""
+        async with heard:
+            with contextlib.suppress(anyio.BrokenResourceError, anyio.ClosedResourceError):
+                async for each in reading:
+                    await heard.send(each)
+        self.gone = not self.stopping.is_set()
+        self.stopping.set()
+
+    def again(self) -> McpSdkServerConfig:
+        """Its tools, for a session that begins while it's running already."""
+        assert self.session is not None
+        return self.carried(self.session, self.tools)
 
     def carried(self, session: ClientSession, tools: Sequence[mcp_types.Tool]) -> McpSdkServerConfig:
         def carry(each: mcp_types.Tool) -> Any:
@@ -239,5 +287,8 @@ class Running:
         if self.task is not None:
             with contextlib.suppress(Exception, asyncio.CancelledError):
                 await asyncio.wait_for(self.task, timeout=10)
-        if self.after is not None:
-            await asyncio.to_thread(self.after)
+        if self.words is not None:
+            await self.words.close()
+        after, self.after = self.after, None
+        if after is not None:
+            await asyncio.to_thread(after)

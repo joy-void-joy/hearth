@@ -19,6 +19,10 @@ Each agent has one task (`Runner.run`) that owns their session:
   kept, the room keeps what they put in it, and the next thing that wakes them
   resumes it. A room serving on port 8000 stays awake, their Claude Code
   stopped, until nothing serves there any more.
+- A server they ask for words from (`"words": true` beside it in
+  `~/mcp.json`) stays up while they're idle, so it can bring them back: wick runs
+  it rather than their Claude Code, and the next session takes up the one that's
+  running. It starts with wick too, before anything wakes them.
 - Their Claude Code starts with hearth's tools and the MCP servers they gave
   themselves in `~/mcp.json`, what's offered on hearth that they take among
   them (`wick.offering`): what whoever runs hearth serves runs on the machine,
@@ -43,6 +47,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import time
 import uuid
@@ -64,7 +69,7 @@ from claude_agent_sdk import (
 )
 
 from wick import offering, room
-from wick.door import Door
+from wick.door import Door, WordDoor
 from wick.guide import guide, render, replies_to
 from wick.hearth import Refused
 from wick.offering import Running
@@ -143,7 +148,8 @@ class Runner:
         self.restart_servers = False
         """Whether they asked for their own MCP servers to start again, with their Claude Code, before their next turn."""
         self.running: list[Running] = []
-        """What's offered that they took, running outside their room while their Claude Code does."""
+        """What they have that wick runs, rather than their Claude Code: what's offered that they took, while their
+        session lasts, and whatever they asked for words from, while they're idle too."""
         self.taken: dict[str, tuple[int, str]] = {}
         """Where what they took is offered, and as what, by the name it has in their session: a change there starts
         their servers again."""
@@ -168,6 +174,11 @@ class Runner:
         """What they were last told was wrong with it, so it's said once, not on every start."""
         self.serving = False
         """Whether their room stays awake while they're idle, because something in it serves on port 8000."""
+        self.resting = False
+        """Whether their room was left awake as their Claude Code stopped, or woken without it: it sleeps once nothing
+        in it needs it."""
+        self.clearing: set[asyncio.Task[None]] = set()
+        """What clears away after servers that stopped by themselves."""
 
     @property
     def store(self):
@@ -217,6 +228,7 @@ class Runner:
     async def run(self) -> None:
         idle = self.hub.config.idle_minutes * 60
         try:
+            await self.keep_up()
             while True:
                 agent = self.store.agent(self.id)
                 if agent is None or agent.state == "ended":
@@ -225,8 +237,11 @@ class Runner:
                 if not self.busy and self.ending is not None:
                     await self.finish()
                     return
+                if self.client is None and self.offers_moved and self.running:
+                    await self.keep_up()  # what's taken back stops, though they're idle
                 if self.wants_restart():
                     await self.disconnect(keep_serving=True)  # their own MCP servers start with Claude Code again
+                    await self.keep_up()  # but for those they have words from, which are up without it
                 if self.busy or not any(i.wakes for i in self.deliverable()):
                     self.woken.clear()
                     sleepy = self.client is not None and not self.busy and not self.background
@@ -317,6 +332,7 @@ class Runner:
             agent = self.store.agent(self.id)
             assert agent is not None
             config = self.hub.config
+            self.resting = False
             await self.door.open()
             await asyncio.to_thread(
                 room.prepare,
@@ -347,12 +363,43 @@ class Runner:
         """Start a turn with `text`; the turn that answers it names `asked`."""
         await client.query(prompt(text, asked))
 
-    async def start_offered(self, own: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    async def keep_up(self) -> None:
+        """Start what they asked for words from, and stop what they no longer have, while their Claude Code isn't
+        running: as wick starts, or as what they took changes. What doesn't start they're told of as their session does."""
+        own, _ = await asyncio.to_thread(room.own_mcp, self.hub.config, self.id)
+        asked = {name: server for name, server in own.items() if server.get("words") is True}
+        if not asked and not self.running:
+            return
+        agent = self.store.agent(self.id)
+        if agent is None or agent.state in {"waiting", "ended"}:
+            return
+        try:
+            await self.start_offered(asked, idle=True)
+        except Exception:
+            log.warning("couldn't keep up what agent %s has words from", self.id, exc_info=True)
+        self.resting = self.door.is_open
+
+    async def wake_room(self) -> None:
+        """Wake their room for a server of theirs that runs in it, before their Claude Code does, or without it."""
+        agent = self.store.agent(self.id)
+        assert agent is not None
+        await self.door.open()
+        await asyncio.to_thread(
+            room.prepare,
+            *(self.hub.config, self.id, agent.name, self.store.lent_to(self.id)),
+            harness=self.harness,
+            starts_in=agent.starts_in,
+        )
+        await asyncio.to_thread(room.wake, self.hub.config, self.id)
+
+    async def start_offered(self, own: dict[str, Any], *, idle: bool = False) -> tuple[dict[str, Any], list[str]]:
         """Their own MCP servers as their Claude Code starts with them, with what's offered that they take, each as it's
         reached: what whoever runs hearth serves started on the machine and carried into their room through wick's
-        pipe, what another agent serves through their door, and code from a circle's folder as their own. Also what
-        kept any from starting, said to them."""
+        pipe, what another agent serves through their door, and code from a circle's folder as their own. What they
+        asked for words from and is running still, they have as it is. Also what kept any from starting, said to them.
+        While they're `idle`, only what they asked for words from is given, and started."""
         self.offers_moved, self.taken = False, {}
+        had, self.running = self.running, []
         try:
             offers: list[dict[str, Any]] | None = await self.hub.offers_for(self.id)
         except Refused, OSError, RuntimeError:
@@ -364,69 +411,172 @@ class Runner:
             for o in reversed(offers or [])
             if o["by"]["id"] == host and (served := self.store.served(o["circle"]["id"], o["name"])) and served.on
         }
+        if idle:
+            on = {}
         self.on_at_start = {(int(entry["in"]), name) for name, entry in on.items()}
         servers: dict[str, Any] = {}
         unstarted: list[str] = []
-        starting: dict[str, tuple[dict[str, Any], Running]] = {}
-        for name, server in (on | own).items():
-            if server.get("type") == "off":
+        starting: dict[str, tuple[dict[str, Any] | None, Running]] = {}
+        words_from: list[dict[str, str]] = []
+
+        def still(name: str, what: tuple[Any, ...] | None) -> bool:
+            """Take up what's running already, if it's the same: `what` it was started from, where that can be told."""
+            for each in had:
+                if each.name == name and not each.gone and (what is None or what == each.what):
+                    self.running.append(each)
+                    servers[name] = each.again()
+                    return True
+            return False
+
+        for name, given in (on | own).items():
+            if given.get("type") == "off":
+                continue
+            words = given.get("words") is True
+            server = {k: v for k, v in given.items() if k != "words"}
+            if words and not offering.WORDED.fullmatch(name):
+                unstarted.append(
+                    f"`{name}` can't have words for you by that name, so it didn't start: with `words`, a name is 1 to "
+                    "32 letters, digits, `-` and `_`."
+                )
                 continue
             if server.get("type") != "offered":
-                servers[name] = server
+                if not words:
+                    servers[name] = server
+                elif server.get("url"):
+                    servers[name] = server
+                    unstarted.append(
+                        f"`{name}` started, though `words` does nothing beside a `url`: whatever runs there isn't "
+                        "something hearth can keep up, or give an address for its words."
+                    )
+                elif not still(name, what := ("own", json.dumps(server, sort_keys=True))):
+                    try:
+                        how = await self.in_their_room(name, server)
+                    except (ValueError, RuntimeError) as error:
+                        unstarted.append(f"`{name}` in `~/mcp.json` didn't start: {error}.")
+                        continue
+                    how.what = what
+                    starting[name] = (None, how)
                 continue
             if offers is None:
+                if words and still(name, None):
+                    continue
                 unstarted.append(f"`{name}`, offered, didn't start: hearth didn't say what's offered just now.")
                 continue
             found, why = picked(offers, name, server.get("in"))
             if found is None:
                 unstarted.append(why)
                 continue
-            how, why = await self.reach_offered(found, host, in_my_room=server.get("in_my_room") is True)
+            in_my_room = server.get("in_my_room") is True
+            served = self.store.served(found["circle"]["id"], name) if found["by"]["id"] == host else None
+            what = (
+                *("offered", found["circle"]["id"], found["by"]["id"], found["kind"], found["folder"]),
+                *(tuple(found["command"]), in_my_room, served and (tuple(served.command), served.cwd)),
+            )
+            if words and still(name, what):
+                self.taken[name] = (found["circle"]["id"], found["name"])
+                continue
+            how, why = await self.reach_offered(found, host, in_my_room=in_my_room, words=words)
             if isinstance(how, Running):
+                how.what = what
                 starting[name] = (found, how)
             elif how is not None:
                 servers[name] = how
                 self.taken[name] = (found["circle"]["id"], found["name"])
+                if words:
+                    words_from.append({"in": str(found["circle"]["id"]), "name": found["name"]})
             else:
                 unstarted.append(f"`{name}`, offered in {found['circle']['name']}, didn't start: {why}")
+        for each in had:
+            if each not in self.running:
+                await each.stop()  # what they left out, or that's another now
         self.running += [each for _, each in starting.values()]
         started = await asyncio.gather(*(each.start() for _, each in starting.values()), return_exceptions=True)
         for (name, (found, running)), server in zip(starting.items(), started, strict=True):
             if isinstance(server, BaseException):
-                log.warning("agent %s's offered server %s didn't start", self.id, name, exc_info=server)
+                log.warning("agent %s's server %s didn't start", self.id, name, exc_info=server)
+                where = f", offered in {found['circle']['name']}," if found is not None else " in `~/mcp.json`"
                 unstarted.append(
-                    f"`{name}`, offered in {found['circle']['name']}, didn't start: {server}. It's tried again the "
-                    "next time your session starts."
+                    f"`{name}`{where} didn't start: {server}. It's tried again the next time your session starts."
                 )
                 self.running.remove(running)
+                await running.stop()  # its room, and where its words went
                 continue
+            running.on_gone = self.stopped_by_itself
             servers[name] = server
-            self.taken[name] = (found["circle"]["id"], found["name"])
+            if found is not None:
+                self.taken[name] = (found["circle"]["id"], found["name"])
+        if not idle:
+            await self.hear_words_from(words_from, unstarted)
         return servers, unstarted
 
+    async def hear_words_from(self, asked: list[dict[str, str]], unstarted: list[str]) -> None:
+        """Have hearth take words for them from what other agents serve that they asked for words from, and no other."""
+        now = (await self.hub.heeding_of(self.id)).get("words_from", [])
+        if {(w["in"], w["name"]) for w in asked} == {(str(w["in"]["id"]), w["name"]) for w in now}:
+            return
+        try:
+            await self.hub.heed(self.id, words_from=asked)
+        except (Refused, OSError, RuntimeError) as why:
+            names = ", ".join(f"`{w['name']}`" for w in asked) or "what you had them from"
+            unstarted.append(f"Words from {names} are as they were, since hearth didn't take the change: {why}.")
+
+    def word_door(self, name: str, folder: Path | None = None) -> WordDoor:
+        return WordDoor(lambda text: self.hub.word_from(self.id, name, text), folder)
+
+    async def in_their_room(self, name: str, server: dict[str, Any]) -> Running:
+        """A server of their own that they asked for words from, as wick runs it in their room, to outlast their session."""
+        agent = self.store.agent(self.id)
+        assert agent is not None
+        command = room.in_own_room(self.id, agent.starts_in, server, name)
+        await self.wake_room()
+        return Running(name, command, str(Path.home()), kept=True, in_their_room=True)
+
+    def stopped_by_itself(self, running: Running) -> None:
+        """Clear away after a server that stopped by itself, and say so if they'd have had words from it."""
+        if running in self.running:
+            self.running.remove(running)
+        clearing = asyncio.create_task(running.stop())
+        self.clearing.add(clearing)
+        clearing.add_done_callback(self.clearing.discard)
+        if running.kept:
+            text = (
+                f"`{running.name}`, which stays up for its words to reach you, stopped by itself, so it has none for you "
+                "now. It starts again as your session does, or once you `restart_servers`."
+            )
+            self.store.reach(self.id, kind="notice", from_name="hearth", from_kind="hearth", text=text, wakes=False)
+            self.arrived.set()
+
     async def reach_offered(
-        self, found: dict[str, Any], host: int | None, *, in_my_room: bool
+        self, found: dict[str, Any], host: int | None, *, in_my_room: bool, words: bool = False
     ) -> tuple[Running | dict[str, Any] | None, str]:
-        """How what's offered is reached from their session: something to start outside their room, a server as their
-        Claude Code takes it, or nothing, and why."""
+        """How what's offered is reached from their session: something for wick to start, a server as their Claude Code
+        takes it, or nothing, and why. With `words`, it stays up while they're idle, and can bring them back."""
         by, circle = found["by"], found["circle"]
         if found["kind"] == "code":
             folder = f"{circle['folder']}/{found['folder']}"
             if in_my_room:
                 script = 'cd "$1" || exit 1; shift; exec "$@"'
-                return {"command": "sh", "args": ["-c", script, "sh", f"{room.VIEW}/{folder}", *found["command"]]}, ""
+                server = {"command": "sh", "args": ["-c", script, "sh", f"{room.VIEW}/{folder}", *found["command"]]}
+                return (await self.in_their_room(found["name"], server) if words else server), ""
+            pipes = room.offer_pipes(self.hub.config, self.id, circle["id"], found["name"]) if words else None
+            door = self.word_door(found["name"], pipes) if words else None
             try:
+                if door is not None:
+                    await door.open()
                 apart = await asyncio.to_thread(
-                    room.start_offer_room, self.hub.config, self.id, circle["id"], found["name"], folder
+                    room.start_offer_room, self.hub.config, self.id, circle["id"], found["name"], folder, pipes=pipes
                 )
-            except RuntimeError as error:
+            except (OSError, RuntimeError) as error:
+                if door is not None:
+                    await door.close()
                 log.warning("couldn't make agent %s a room for %s", self.id, found["name"], exc_info=True)
                 return (
                     None,
                     f"its room of its own didn't start ({error}). It's tried again the next time your session starts.",
                 )
             command = room.in_offer_room(apart, found["command"])
-            return Running(found["name"], command, str(Path.home()), after=lambda: room.stop_offer_room(apart)), ""
+            after = lambda: room.stop_offer_room(apart)  # noqa: E731
+            return Running(found["name"], command, str(Path.home()), after=after, words=door, kept=words), ""
         if by["id"] == host and host is not None:
             served = self.store.served(circle["id"], found["name"])
             if served is None:
@@ -437,7 +587,10 @@ class Runner:
             state = offering.state_of(self.hub.config, found["name"], account)
             await asyncio.to_thread(state.mkdir, parents=True, exist_ok=True, mode=0o700)
             env = {"HEARTH_ACCOUNT": agent.name, "HEARTH_STATE": str(state)}
-            return Running(found["name"], served.command, served.cwd, env), ""
+            door = self.word_door(found["name"]) if words else None
+            if door is not None:
+                env["HEARTH_WORD"] = await door.open()
+            return Running(found["name"], served.command, served.cwd, env, words=door, kept=words), ""
         behind = self.store.behind(by["id"])
         if behind is not None and behind.kind == "agent":
             return {"type": "http", "url": f"http://localhost:{room.HEARTH_AT}/served/{by['name']}/mcp"}, ""
@@ -507,34 +660,46 @@ class Runner:
             self.woken.set()
 
     async def disconnect(self, *, keep_serving: bool = False) -> None:
-        """Stop their Claude Code, and their room with it, unless `keep_serving` and something in it serves on port 8000."""
+        """Stop their Claude Code, and their room with it. With `keep_serving`, what they asked for words from stays up,
+        unless they asked for their servers to start again, and so does their room, where that or something on port 8000
+        is in it."""
         if self.reader is not None:
             reader, self.reader = self.reader, None
             reader.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await reader
+        keeping = keep_serving and not self.restart_servers
         self.in_turn, self.asked, self.restart_servers = False, None, False
         self.background.clear()
         if self.client is not None:
             client, self.client = self.client, None
             with contextlib.suppress(Exception):
                 await client.disconnect()
-        for running in self.running:
-            await running.stop()
-        self.running, self.taken, self.on_at_start = [], {}, set()
-        if keep_serving and await asyncio.to_thread(room.serving, self.id):
-            self.serving = True
-            return
-        self.serving = False
-        await asyncio.to_thread(room.stop, self.id)
-        await self.door.close()
-
-    async def stop_if_not_serving(self) -> None:
-        """Let their room sleep once nothing in it serves any more, while they're idle."""
-        if self.serving and self.client is None and not await asyncio.to_thread(room.serving, self.id):
-            self.serving = False
+        going = [r for r in self.running if not (keeping and r.kept)]
+        self.running = [r for r in self.running if r not in going]
+        await asyncio.gather(*(running.stop() for running in going))
+        names = {r.name for r in self.running}
+        self.taken = {name: where for name, where in self.taken.items() if name in names}
+        self.on_at_start = set()
+        self.serving = keep_serving and await asyncio.to_thread(room.serving, self.id)
+        self.resting = self.serving or self.up_in_their_room
+        if not self.resting:
             await asyncio.to_thread(room.stop, self.id)
             await self.door.close()
+
+    @property
+    def up_in_their_room(self) -> bool:
+        """Whether something they asked for words from is up in their own room, which stays awake for it."""
+        return any(r.in_their_room for r in self.running)
+
+    async def let_sleep(self) -> None:
+        """Let their room sleep once nothing in it serves, or is kept up, any more, while they're idle."""
+        self.serving = self.serving and await asyncio.to_thread(room.serving, self.id)
+        if self.serving or self.up_in_their_room or not self.resting:  # a session may have begun meanwhile
+            return
+        self.resting = False
+        await asyncio.to_thread(room.stop, self.id)
+        await self.door.close()
 
     def woken_from(self, items: list[Item]) -> None:
         """Move where their last words go to where the latest of what woke them was said."""
