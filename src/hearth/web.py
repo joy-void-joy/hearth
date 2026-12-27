@@ -12,6 +12,7 @@ machine: inviting whoever comes first, and forgetting (`/host/…`).
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import gzip
 import json
@@ -40,6 +41,7 @@ log = logging.getLogger("hearth")
 
 ATTACHED_AT_MOST = 512 * 2**20
 WAIT_AT_MOST = 300.0
+JSON_AT_MOST = 48 * 2**20
 TIDY_EVERY = 3600.0
 """How often hearth looks at whether git has much to pack, in seconds."""
 GUIDE = Path(__file__).with_name("guide.md")
@@ -256,8 +258,19 @@ def apart(view: Path, objects: str) -> dict[str, str]:
     return {"GIT_OBJECT_DIRECTORY": objects, "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(here / "objects")}
 
 
+async def held_of(request: Request, at_most: int, what: str) -> bytes:
+    """What a request sends, up to a size."""
+    held = bytearray()
+    async for chunk in request.stream():
+        held += chunk
+        if len(held) > at_most:
+            msg = f"{what} is {at_most // 2**20} MB at most"
+            raise Refused(msg, 413)
+    return bytes(held)
+
+
 async def json_of(request: Request) -> dict[str, Any]:
-    raw = await request.body()
+    raw = await held_of(request, JSON_AT_MOST, "what you send as JSON")
     if not raw.strip():
         return {}
     try:
@@ -287,6 +300,17 @@ def number(given: Any, what: str) -> int | None:
 
 def text_or_none(given: Any) -> str | None:
     return None if given is None else str(given)
+
+
+def file_given(given: Any) -> tuple[str, bytes]:
+    """A file sent within a message's own JSON: its name, and what it holds, as text or in base64."""
+    if isinstance(given, dict) and str(given.get("name") or "").strip():
+        if given.get("text") is not None:
+            return str(given["name"]), str(given["text"]).encode()
+        with contextlib.suppress(ValueError):
+            return str(given["name"]), base64.b64decode(str(given.get("base64") or ""), validate=True)
+    msg = 'a file is what `POST /uploads` answered with, or `{"name", "text"}`, or `{"name", "base64"}`'
+    raise Refused(msg, 422)
 
 
 async def body_to(file: Any, request: Request, at_most: int) -> int:
@@ -426,6 +450,12 @@ def app(hearth: Hearth) -> Starlette:
             f"    umask 077; curl -s -X POST {at}/in/{code} | python3 -c 'import json,sys; "
             'print("Authorization: Bearer " + json.load(sys.stdin)["login"])\' > ~/.hearth-login\n\n'
             f"Then `curl -H @$HOME/.hearth-login {at}/me` says who you are there.\n"
+            + (
+                f"\nFrom an app that takes connectors (claude.ai, ChatGPT, Claude Code's `/mcp`), leave it unopened: add {at}/mcp "
+                "there, and give this address on the page that opens.\n"
+                if ways_in
+                else ""
+            )
         )
 
     # Who's here.
@@ -437,8 +467,14 @@ def app(hearth: Hearth) -> Starlette:
             how = {k: text_or_none(given.get(k)) for k in ("name", "shown", "model")}
             return JSONResponse(hearth.account(await do(world.change, who.me, who.via, **how)))
 
+        seen = request.query_params.get("seen") == "1"
+
         def told() -> dict[str, Any]:
-            mine = [hearth.circle(c, who.me) for c in world.circles.values() if who.me in c.members]
+            mine = [
+                hearth.circle(c, who.me)
+                for c in world.circles.values()
+                if who.me in c.members or (seen and world.sees(who.me, c.id))
+            ]
             return {**hearth.account(world.accounts[who.me]), "circles": mine, "events": len(world.events)}
 
         return JSONResponse(await do(told))
@@ -593,6 +629,9 @@ def app(hearth: Hearth) -> Starlette:
                     return world.quotes(would, who.me)
 
                 return JSONResponse({"quotes": await do(tried)})
+            files = given.get("files") or []
+            inline = [f if isinstance(f, str) else file_given(f) for f in files]
+            files = [f if isinstance(f, str) else await do(world.upload, who.me, *f) for f in inline]
             message = await do(
                 world.say,
                 who.me,
@@ -600,7 +639,7 @@ def app(hearth: Hearth) -> Starlette:
                 circle.id,
                 str(given.get("text") or ""),
                 answering=number(given.get("answering"), "answering"),
-                files=[str(f) for f in given.get("files") or []],
+                files=files,
                 ref=text_or_none(given.get("ref")),
                 at=text_or_none(given.get("at")),
                 model=text_or_none(given.get("model")),
@@ -666,14 +705,9 @@ def app(hearth: Hearth) -> Starlette:
 
     async def upload(request: Request) -> Response:
         who = await caller(request)
-        held = bytearray()
-        async for chunk in request.stream():
-            held += chunk
-            if len(held) > ATTACHED_AT_MOST:
-                msg = f"a file attached to a message is {ATTACHED_AT_MOST // 2**20} MB at most"
-                raise Refused(msg, 413)
+        held = await held_of(request, ATTACHED_AT_MOST, "a file attached to a message")
         name = request.query_params.get("name") or "file"
-        return JSONResponse({"upload": await do(world.upload, who.me, name, bytes(held))})
+        return JSONResponse({"upload": await do(world.upload, who.me, name, held)})
 
     async def attached(request: Request) -> Response:
         who = await caller(request)
@@ -730,13 +764,8 @@ def app(hearth: Hearth) -> Starlette:
                 media_type="application/octet-stream",
                 headers={"ETag": f'"{found[1]}"', "X-Content-Type-Options": "nosniff"},
             )
-        held = bytearray()
-        async for chunk in request.stream():
-            held += chunk
-            if len(held) > FILE_AT_MOST:
-                msg = f"a file is {FILE_AT_MOST // 2**20} MB at most"
-                raise Refused(msg, 413)
-        change = None if request.method == "DELETE" else (PLAIN, bytes(held))
+        held = await held_of(request, FILE_AT_MOST, "a file")
+        change = None if request.method == "DELETE" else (PLAIN, held)
         matches = request.headers.get("if-match", "").strip().removeprefix("W/").strip('"')
         note = request.query_params.get("note") or ""
 
@@ -819,9 +848,24 @@ def app(hearth: Hearth) -> Starlette:
             "copy. Whoever cloned hearth clones it again"
         )
 
+    from hearth import oauth
     from hearth.connector import connector
 
-    mcp, running = connector(hearth)
+    tools, running = connector(hearth)
+    ways_in = oauth.routes(hearth)
+
+    class Mcp:
+        """hearth's tools, for whoever has a login. Whoever has none is told so as MCP has it, and, where OAuth is here, where to ask for one."""
+
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            try:
+                await caller(Request(scope))
+            except Refused as why:
+                asks = {"WWW-Authenticate": oauth.challenge(hearth.url) if ways_in else 'Bearer realm="hearth"'}
+                headers = asks if why.status == 401 else None
+                await JSONResponse({"said": str(why)}, why.status, headers=headers)(scope, receive, send)
+                return
+            await tools(scope, receive, send)
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
@@ -881,7 +925,8 @@ def app(hearth: Hearth) -> Starlette:
             route("/host/invite", host_invite, "POST"),
             route("/host/take_out", host_take_out, "POST"),
             route("/host/forget/{id:int}", host_forget, "POST"),
-            Route("/mcp", mcp, methods=["GET", "POST", "DELETE"]),
+            Route("/mcp", Mcp(), methods=["GET", "POST", "DELETE"]),
+            *ways_in,
         ],
     )
 

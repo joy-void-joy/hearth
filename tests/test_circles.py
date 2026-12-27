@@ -529,7 +529,7 @@ async def test_the_door_carries_git_as_them_and_no_login_of_anyone_elses(hub: Hu
             async with inside.post(f"http://hearth{path}", headers={"Authorization": f"Bearer {host}"}) as answer:
                 assert answer.status in {401, 404}, path
         async with inside.get("http://hearth/guide") as answer:
-            assert "http://hearth/view.git" in await answer.text()
+            assert f"{on_hearth(hub).hearth.url}/view.git" in await answer.text()
     await door.close()
 
 

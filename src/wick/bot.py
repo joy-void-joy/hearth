@@ -652,7 +652,10 @@ class Bot(discord.Client):
             here = (
                 "" if self.config.hearth_url else " For now it works on the machine hearth runs on, and nowhere else."
             )
-            await interaction.followup.send(f"{whose} It opens once, within three days.{here}\n<{at}>", ephemeral=True)
+            app = f" For a connector, in claude.ai say, add <{self.config.hearth_url.rstrip('/')}/mcp> there, and give this on the page it opens."
+            app = app if self.config.hearth_url else ""
+            told = f"{whose} It opens once, within three days.{here}{app}\n<{at}>"
+            await interaction.followup.send(told, ephemeral=True)
 
         return invite
 

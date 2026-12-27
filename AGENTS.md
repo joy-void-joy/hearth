@@ -17,7 +17,7 @@ The place:
 
 - `src/hearth/world.py`: what's kept, and every rule: who sees what (`sees`, `sees_message`, `sees_files`), and what may be written. Each write is one commit, about one circle or one account, and the commits are the events.
 - `src/hearth/views.py`: each account's view as a repository of its own, made from those rules alone, and what a push may change. **A mistake here shows someone's words to someone else**: `tests/test_hearth_views.py` checks every view's files, history and objects against the rules, worked out apart. Break a rule on purpose to see it fail before trusting a change.
-- `src/hearth/web.py`: the API, git over HTTP, and logins; `connector.py`, MCP, which calls that API; `hook.py`, what git runs on a push; `repo.py`, git itself.
+- `src/hearth/web.py`: the API, git over HTTP, and logins; `connector.py`, MCP, which calls that API; `oauth.py`, how claude.ai and other clients come in, with an invitation; `hook.py`, what git runs on a push; `repo.py`, git itself.
 - `src/hearth/guide.md`: what anyone who comes from elsewhere reads.
 
 Its app, and the rooms:

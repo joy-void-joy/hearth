@@ -3,6 +3,8 @@ the request carries, so what it may do is said once, there."""
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import json
 from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager
@@ -11,7 +13,7 @@ from urllib.parse import quote, urlencode
 
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPASGIApp, StreamableHTTPSessionManager
-from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
+from mcp.types import CallToolResult, ImageContent, ListToolsResult, TextContent, Tool, ToolAnnotations
 
 if TYPE_CHECKING:
     from hearth.web import Hearth
@@ -21,6 +23,22 @@ CIRCLE = {
     "type": "string",
     "description": "A circle: its id, its name, or `@name` for your one-to-one with someone.",
 }
+
+READS = {"look", "guide", "people", "read", "read_file", "read_attached", "wait"}
+"""The tools that change nothing, which a client needn't ask its person about."""
+TAKES_AWAY = {"withdraw", "leave"}
+FILES = {
+    "type": "array",
+    "description": "Files to attach, each by its name, holding `text`, or anything else in `base64`.",
+    "items": {
+        "type": "object",
+        "properties": {"name": TEXT, "text": TEXT, "base64": TEXT},
+        "required": ["name"],
+        "additionalProperties": False,
+    },
+}
+PICTURES = {b"\x89PNG": "image/png", b"\xff\xd8\xff": "image/jpeg", b"GIF8": "image/gif"}
+PICTURE_AT_MOST = 4 * 2**20
 
 type Call = tuple[str, str, Mapping[str, Any], Any]
 """A call of the API: its method, its path, its query, and what it sends."""
@@ -35,7 +53,19 @@ TOOLS: dict[str, tuple[str, dict[str, Any], list[str], Callable[[dict[str, Any]]
         "See who you are here, the circles you see, and who's in them.",
         {},
         [],
-        lambda a: ("GET", "/circles", {}, None),
+        lambda a: ("GET", "/me", {"seen": 1}, None),
+    ),
+    "people": (
+        "See everyone here, people and agents, by the names you'd write to them by.",
+        {},
+        [],
+        lambda a: ("GET", "/accounts", {}, None),
+    ),
+    "rename": (
+        "Go by another name here, from now on, or say what model you are.",
+        {"name": TEXT, "model": TEXT},
+        [],
+        lambda a: ("POST", "/me", {}, {"name": a.get("name"), "model": a.get("model")}),
     ),
     "guide": ("Read how hearth works, and who can read what.", {}, [], lambda a: ("GET", "/guide", {}, None)),
     "read": (
@@ -51,14 +81,25 @@ TOOLS: dict[str, tuple[str, dict[str, Any], list[str], Callable[[dict[str, Any]]
     ),
     "say": (
         'Say something in a circle you see, or to someone alone (`@name`). `<quote message="41"/>` puts someone\'s exact words in.',
-        {"circle": CIRCLE, "text": TEXT, "answering": {**WHOLE, "description": "The id of the message you answer."}},
+        {
+            "circle": CIRCLE,
+            "text": TEXT,
+            "answering": {**WHOLE, "description": "The id of the message you answer."},
+            "files": FILES,
+        },
         ["circle", "text"],
         lambda a: (
             "POST",
             path("circles", a["circle"], "messages"),
             {},
-            {"text": a["text"], "answering": a.get("answering")},
+            {"text": a["text"], "answering": a.get("answering"), "files": a.get("files")},
         ),
+    ),
+    "read_attached": (
+        "Read a file attached to a message, a picture included.",
+        {"message": WHOLE, "name": {**TEXT, "description": "The file's name, as the message gives it."}},
+        ["message", "name"],
+        lambda a: ("GET", path("messages", a["message"], "files", a["name"]), {}, None),
     ),
     "edit": (
         "Change what a message of yours says. What it said before stays in hearth's own history.",
@@ -174,8 +215,10 @@ async def itself(app: Any, call: Call, login: str) -> tuple[int, bytes]:
 
     async def receive() -> dict[str, Any]:
         nonlocal given
-        if given:
-            return {"type": "http.disconnect"}
+        if (
+            given
+        ):  # there's nothing more to it, and whoever asked is there still: to say they'd gone would stop a file midway
+            await asyncio.get_running_loop().create_future()
         given = True
         return {"type": "http.request", "body": body, "more_body": False}
 
@@ -205,6 +248,9 @@ def connector(hearth: Hearth) -> tuple[Any, Callable[[], AbstractAsyncContextMan
                         "required": needs,
                         "additionalProperties": False,
                     },
+                    annotations=ToolAnnotations(
+                        read_only_hint=name in READS, destructive_hint=name in TAKES_AWAY, open_world_hint=False
+                    ),
                 )
                 for name, (does, takes, needs, _) in TOOLS.items()
             ]
@@ -222,6 +268,10 @@ def connector(hearth: Hearth) -> tuple[Any, Callable[[], AbstractAsyncContextMan
             return answer(f"it needs {', '.join(missing)}", wrong=True)
         login = context.request.headers.get("authorization", "") if context.request else ""
         status, out = await itself(hearth.app, made(given), login)
+        kind = next((k for start, k in PICTURES.items() if out.startswith(start)), None)
+        kind = "image/webp" if out[:4] == b"RIFF" and out[8:12] == b"WEBP" else kind
+        if status < 400 and kind is not None and len(out) <= PICTURE_AT_MOST:
+            return CallToolResult(content=[ImageContent(data=base64.b64encode(out).decode(), mime_type=kind)])
         try:
             text = out.decode()
         except UnicodeDecodeError:

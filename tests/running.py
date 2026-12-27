@@ -20,9 +20,10 @@ from hearth.web import Hearth, app, listening
 
 
 class Answer:
-    def __init__(self, status: int, body: bytes) -> None:
+    def __init__(self, status: int, body: bytes, headers: Mapping[str, str] | None = None) -> None:
         self.status = status
         self.body = body
+        self.headers = headers or {}
 
     @property
     def json(self) -> Any:
@@ -39,11 +40,11 @@ class Running:
         root.mkdir(parents=True, exist_ok=True)
         self.at = root / "s"
         self.logins: dict[str, str] = {}
-        self.hearth = Hearth(root, self.at)
-        self.hearth.app = app(self.hearth)
         loopback = socket.socket()
         loopback.bind(("127.0.0.1", 0))
         self.port = loopback.getsockname()[1]
+        self.hearth = Hearth(root, self.at, url=f"http://127.0.0.1:{self.port}")
+        self.hearth.app = app(self.hearth)
         config = uvicorn.Config(self.hearth.app, log_level="error", timeout_graceful_shutdown=1)
         self.server = uvicorn.Server(config)
         listens = [listening(self.at), loopback]
@@ -79,7 +80,7 @@ class Running:
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
         connection.request(method, path, body, {**login, **(headers or {})})
         answer = connection.getresponse()
-        return Answer(answer.status, answer.read())
+        return Answer(answer.status, answer.read(), {k.lower(): v for k, v in answer.getheaders()})
 
     def get(self, who: str | None, path: str) -> Answer:
         return self.call(who, "GET", path)

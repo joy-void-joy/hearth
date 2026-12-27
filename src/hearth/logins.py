@@ -2,35 +2,62 @@
 
 An invitation is a code that opens once, and answers with a login: so what's
 handed over, in a chat say, is worth nothing once it's been used.
+
+A client that comes in by OAuth, claude.ai's connector say, has a connection: a
+login that lasts a day, and a renewal it's exchanged for the next one with. Both
+end together, as every way in of that account's does.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
 import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from hearth.world import Refused, now
 
 INVITED_FOR = timedelta(days=3)
+CONNECTED_FOR = timedelta(days=1)
+"""How long a connection's login lasts, before its client renews it."""
+RENEWED_WITHIN = timedelta(days=180)
+STILL_GOOD = timedelta(minutes=1)
+"""How long what a renewal replaces goes on working, in case the answer never reached the client."""
+CLIENTS_WAIT = timedelta(days=1)
+"""How long a client that registered, and that nobody let in, is remembered."""
+CLIENTS_AT_MOST = 500
+"""How many of those are remembered at once: registering takes no login, so anyone may."""
+SECRET = re.compile(r"[\w-]{24,}")
+"""What could be a login, or an invitation's code."""
 
 
 def digest(secret: str) -> str:
     return hashlib.sha256(secret.encode()).hexdigest()
 
 
+def until(span: timedelta) -> str:
+    return (datetime.now(UTC) + span).isoformat(timespec="seconds")
+
+
+def past(kept: dict[str, Any]) -> bool:
+    return "until" in kept and datetime.fromisoformat(kept["until"]) < datetime.now(UTC)
+
+
 class Logins:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.lock = threading.Lock()
-        self.kept: dict[str, dict[str, dict[str, str | int]]] = {"logins": {}, "invited": {}}
+        self.kept: dict[str, dict[str, dict[str, Any]]] = {"logins": {}, "invited": {}, "renewals": {}, "clients": {}}
         if path.exists():
-            self.kept = json.loads(path.read_text())
+            self.kept |= json.loads(path.read_text())
 
     def _save(self) -> None:
+        for which in ("logins", "invited", "renewals"):
+            self.kept[which] = {k: v for k, v in self.kept[which].items() if not past(v)}
         fresh = self.path.with_suffix(".new")
         fresh.touch(mode=0o600)
         fresh.write_text(json.dumps(self.kept, indent=1))
@@ -46,18 +73,13 @@ class Logins:
 
     def whose(self, login: str) -> int | None:
         found = self.kept["logins"].get(digest(login))
-        return int(found["account"]) if found else None
-
-    def end(self, login: str) -> None:
-        with self.lock:
-            self.kept["logins"].pop(digest(login), None)
-            self._save()
+        return int(found["account"]) if found and not past(found) else None
 
     def end_all(self, account: int) -> int:
-        """End every login of an account, and every invitation to it. Return how many logins there were."""
+        """End every login of an account, connections included, and every invitation to it. Return how many logins there were."""
         with self.lock:
             many = 0
-            for which in ("logins", "invited"):
+            for which in ("logins", "invited", "renewals"):
                 theirs = [k for k, v in self.kept[which].items() if v["account"] == account]
                 many += len(theirs) if which == "logins" else 0
                 for each in theirs:
@@ -65,27 +87,106 @@ class Logins:
             self._save()
             return many
 
+    def without_logins(self, text: str) -> str:
+        """Words with any login or invitation of hearth's that's good still left out of them."""
+        with self.lock:
+            good = {k for which in ("logins", "invited", "renewals") for k in self.kept[which]}
+        return SECRET.sub(lambda found: "[a login, left out]" if digest(found[0]) in good else found[0], text)
+
+    # Invitations.
+
     def invite(self, account: int) -> str:
         """A code that opens once, for a login of an account's."""
         code = secrets.token_urlsafe(18)
-        until = (datetime.now(UTC) + INVITED_FOR).isoformat(timespec="seconds")
         with self.lock:
-            self.kept["invited"][digest(code)] = {"account": account, "until": until}
+            self.kept["invited"][digest(code)] = {"account": account, "until": until(INVITED_FOR)}
             self._save()
         return code
 
     def invited(self, code: str) -> int | None:
         """Whom a code is for, while it's good."""
         found = self.kept["invited"].get(digest(code))
-        if found is None or datetime.fromisoformat(str(found["until"])) < datetime.now(UTC):
-            return None
-        return int(found["account"])
+        return int(found["account"]) if found and not past(found) else None
 
-    def open(self, code: str) -> tuple[int, str]:
+    def claim(self, code: str) -> int:
+        """Whom a code is for, opening it: nothing opens it after."""
         with self.lock:
             account = self.invited(code)
             if account is None:
                 msg = "that invitation was opened already, or is past its three days: ask whoever sent it for another"
                 raise Refused(msg, 404)
             del self.kept["invited"][digest(code)]
+            self._save()
+        return account
+
+    def open(self, code: str) -> tuple[int, str]:
+        account = self.claim(code)
         return account, self.make(account, "from an invitation")
+
+    # Connections, by OAuth.
+
+    def connect(self, account: int, client: str, name: str, scopes: list[str]) -> tuple[str, str]:
+        """A connection for a client, as an account: its first login, and what renews it."""
+        with self.lock:
+            made = self._connected(account, client, name, scopes, secrets.token_hex(8))
+            self._save()
+        return made
+
+    def _connected(self, account: int, client: str, name: str, scopes: list[str], connection: str) -> tuple[str, str]:
+        login, renewal = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        of = {"account": account, "at": now(), "note": f"{name[:150]}, connected", "connection": connection}
+        of |= {"client": client, "scopes": scopes, "pair": secrets.token_hex(8)}
+        self.kept["logins"][digest(login)] = {**of, "until": until(CONNECTED_FOR)}
+        self.kept["renewals"][digest(renewal)] = {**of, "until": until(RENEWED_WITHIN)}
+        return login, renewal
+
+    def connection(self, secret: str) -> dict[str, Any] | None:
+        """What's kept of a connection, by its login or its renewal, while that's good."""
+        for which in ("logins", "renewals"):
+            found = self.kept[which].get(digest(secret))
+            if found is not None and "connection" in found and not past(found):
+                return {**found, "kind": which}
+        return None
+
+    def renew(self, renewal: str, scopes: list[str]) -> tuple[str, str] | None:
+        """The next login of a connection, and the next thing that renews it. The two they replace end a minute later, and
+        only those: a client that asks twice at once goes on with whichever answer it keeps."""
+        with self.lock:
+            found = self.kept["renewals"].get(digest(renewal))
+            if found is None or past(found):
+                return None
+            soon = until(STILL_GOOD)
+            for which in ("logins", "renewals"):
+                for each in self.kept[which].values():
+                    if each.get("pair") == found["pair"]:
+                        each["until"] = min(each["until"], soon)
+            name = found["note"].removesuffix(", connected")
+            made = self._connected(found["account"], found["client"], name, scopes, found["connection"])
+            self._save()
+            return made
+
+    def disconnect(self, secret: str) -> None:
+        """End a connection, by its login or its renewal."""
+        with self.lock:
+            found = self.connection(secret)
+            if found is None:
+                return
+            for which in ("logins", "renewals"):
+                for key in [k for k, v in self.kept[which].items() if v.get("connection") == found["connection"]]:
+                    del self.kept[which][key]
+            self._save()
+
+    # Clients that registered themselves.
+
+    def keep_client(self, client: str, told: str) -> None:
+        with self.lock:
+            used = {v.get("client") for which in ("logins", "renewals") for v in self.kept[which].values()}
+            waiting = {k: v for k, v in self.kept["clients"].items() if k not in used and not past(v)}
+            newest = sorted(waiting, key=lambda k: waiting[k]["until"])[-CLIENTS_AT_MOST + 1 :]
+            kept = {k: v for k, v in self.kept["clients"].items() if k in used or k in newest}
+            self.kept["clients"] = {**kept, client: {"told": told, "until": until(CLIENTS_WAIT)}}
+            self._save()
+
+    def client(self, client: str) -> str | None:
+        found = self.kept["clients"].get(client)
+        return str(found["told"]) if found else None
