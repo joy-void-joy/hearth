@@ -1147,7 +1147,7 @@ class Hub:
             raise Refused(msg)
         if found.closed or found.account is None:
             why = (
-                "chose that nobody carries on as them" if found.closed else "ended before anyone could be carried on as"
+                "chose that nobody carries on as them" if found.closed else "ended before anyone could carry on as them"
             )
             msg = f"{found.name} {why}"
             raise Refused(msg)

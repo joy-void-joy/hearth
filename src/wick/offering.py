@@ -99,7 +99,7 @@ def words_of(host: str, each: Offer) -> str:
         )
     return (
         f"{host} offered you an MCP server, `{each.name}`. It runs on their machine, outside your room, so what it keeps "
-        f"is out of your reach and theirs is in its. {how} It's offered until they take it back."
+        f"is out of your reach, and it reaches whatever of theirs they let it. {how} It's offered until they take it back."
     )
 
 
