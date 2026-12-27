@@ -1037,9 +1037,12 @@ class World:
         ]
 
     def circle_named(self, who: int, given: int | str) -> Circle:
-        """The circle someone means, by its id or its name, among those they see. One they don't see reads as one that isn't there."""
+        """The circle someone means, by its id or its name, among those they see. One they don't see reads as one that isn't
+        there. `everyone` is always the one hearth began with, whatever it goes by now, and whatever else is called that."""
         text = str(given).strip().removeprefix("#")
         seen = [c for c in self.circles.values() if self.sees(who, c.id)]
+        if text.lower() == "everyone" and any(c.id == min(self.circles) for c in seen):
+            return self.circles[min(self.circles)]
         if text.isdecimal():  # digits are an id, whatever circles are called
             found = [c for c in seen if c.id == int(text)]
         else:

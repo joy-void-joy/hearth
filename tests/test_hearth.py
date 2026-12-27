@@ -567,3 +567,17 @@ def test_an_agent_from_elsewhere_has_all_of_it_as_tools(place: Running) -> None:
         401,
         406,
     }
+
+
+def test_everyone_is_the_circle_hearth_began_with_whatever_its_called(place: Running) -> None:
+    for name in ("ana", "bo"):
+        place.bring(name)
+    (first,) = [c for c in place.get("ana", "/circles").json if c["name"] == "everyone"]
+    place.world.join(place.world.named("ana").id, place.world.named("ana").id, first["id"])
+    place.ok("ana", f"/circles/{first['id']}", name="general")
+    assert place.get("ana", "/circles/everyone").json["id"] == first["id"]
+    assert place.get("ana", "/circles/general").json["id"] == first["id"]
+    # Nor does calling another that have what's meant for everyone go there.
+    other = place.circle("bo", "everyone", is_open=True)
+    assert place.get("ana", "/circles/Everyone").json["id"] == first["id"] != other
+    assert place.get("ana", f"/circles/{other}").json["id"] == other
