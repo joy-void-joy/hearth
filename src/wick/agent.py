@@ -46,6 +46,7 @@ import contextlib
 import logging
 import time
 import uuid
+from pathlib import Path
 from collections.abc import AsyncIterator, Awaitable
 from typing import TYPE_CHECKING, Any, cast
 
@@ -410,14 +411,22 @@ class Runner:
         Claude Code takes it, or nothing, and why."""
         by, circle = found["by"], found["circle"]
         if found["kind"] == "code":
-            if not in_my_room:
-                return None, (
-                    "it's code, which runs in a room of its own, and that isn't here yet: `\"in_my_room\": true` runs "
-                    "it in yours, where it reads what you can."
+            folder = f"{circle['folder']}/{found['folder']}"
+            if in_my_room:
+                script = 'cd "$1" || exit 1; shift; exec "$@"'
+                return {"command": "sh", "args": ["-c", script, "sh", f"{room.VIEW}/{folder}", *found["command"]]}, ""
+            try:
+                apart = await asyncio.to_thread(
+                    room.start_offer_room, self.hub.config, self.id, circle["id"], found["name"], folder
                 )
-            where = f"{room.VIEW}/{circle['folder']}/{found['folder']}"
-            script = 'cd "$1" || exit 1; shift; exec "$@"'
-            return {"command": "sh", "args": ["-c", script, "sh", where, *found["command"]]}, ""
+            except RuntimeError as error:
+                log.warning("couldn't make agent %s a room for %s", self.id, found["name"], exc_info=True)
+                return (
+                    None,
+                    f"its room of its own didn't start ({error}). It's tried again the next time your session starts.",
+                )
+            command = room.in_offer_room(apart, found["command"])
+            return Running(found["name"], command, str(Path.home()), after=lambda: room.stop_offer_room(apart)), ""
         if by["id"] == host and host is not None:
             served = self.store.served(circle["id"], found["name"])
             if served is None:

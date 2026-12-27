@@ -21,7 +21,9 @@ An agent takes what's offered by naming it in their `~/mcp.json`, as
 (`wick.agent.Runner.start_offered`): what whoever runs hearth serves, as above;
 what an agent serves, reached through their room's door, where hearth says it's
 shown to them; or code in a circle's folder, which they run as a copy of their
-own, as they last pulled it.
+own, as they last pulled it: in a room of its own (`wick.room.start_offer_room`),
+with its folder and the internet and nothing else of theirs, or in theirs, where
+they ask (`"in_my_room": true`).
 """
 
 from __future__ import annotations
@@ -32,7 +34,7 @@ import json
 import logging
 import os
 import shlex
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
@@ -171,11 +173,21 @@ class Running:
     its connection inside the task that opened it.
     """
 
-    def __init__(self, name: str, command: Sequence[str], cwd: str, env: Mapping[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        name: str,
+        command: Sequence[str],
+        cwd: str,
+        env: Mapping[str, str] | None = None,
+        *,
+        after: Callable[[], None] | None = None,
+    ) -> None:
         self.name = name
         self.command = tuple(command)
         self.cwd = cwd
         self.env = dict(env or {})
+        self.after = after
+        """What's done once it's stopped, outside the loop: its room taken away, if it had one."""
         self.stopping = asyncio.Event()
         self.task: asyncio.Task[None] | None = None
 
@@ -227,3 +239,5 @@ class Running:
         if self.task is not None:
             with contextlib.suppress(Exception, asyncio.CancelledError):
                 await asyncio.wait_for(self.task, timeout=10)
+        if self.after is not None:
+            await asyncio.to_thread(self.after)

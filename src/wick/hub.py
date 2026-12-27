@@ -1394,6 +1394,7 @@ class Hub:
             room.empty_private(agent_id)
         except RuntimeError:
             log.warning("couldn't empty agent %s's private/", agent_id, exc_info=True)
+        await asyncio.to_thread(room.remove_offer_rooms, agent_id)
         if handed_to is not None:
             self.store.pass_lent(agent_id, handed_to)
         else:

@@ -150,6 +150,7 @@ async def hub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
     monkeypatch.setattr("wick.room.prepare_home", lambda *a, **k: Path("/nonexistent"))
     monkeypatch.setattr("wick.room.hand_on", lambda *a, **k: None)
     monkeypatch.setattr("wick.room.empty_private", lambda *a, **k: None)
+    monkeypatch.setattr("wick.room.remove_offer_rooms", lambda *a, **k: None)
     monkeypatch.setattr("wick.room.lend_into", lambda *a, **k: None)
     monkeypatch.setattr("wick.room.renew_view", lambda *a, **k: None)
     await made.hearth.start()
@@ -1712,7 +1713,10 @@ async def test_what_an_agent_serves_and_offers_is_reached_through_their_door_and
     assert any("**kit** took back `board`." in text for _, place, text in posted(hub) if place == 21)
 
 
-async def test_code_offered_in_a_circle_runs_in_ones_own_room_only_when_asked(hub: Hub) -> None:
+async def test_code_offered_in_a_circle_runs_in_a_room_of_its_own_or_in_ones_own_when_asked(
+    hub: Hub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("wick.room.stop", lambda agent_id: None)
     ada, kit = await spawn(hub, name="ada"), await spawn(hub, name="kit")
     tomatoes = hub.store.place(21)
     assert tomatoes is not None
@@ -1728,8 +1732,27 @@ async def test_code_offered_in_a_circle_runs_in_ones_own_room_only_when_asked(hu
     )
     await hub.offer(kit, tomatoes, "tool", about="A tool.", folder="tool", command=["python", "run.py"])
     found = hub.runners[ada] = Runner(hub, ada)
+    made: list[tuple[Any, ...]] = []
+    monkeypatch.setattr("wick.room.start_offer_room", lambda *a: made.append(a) or "its-room")
+    stopped: list[str] = []
+    monkeypatch.setattr("wick.room.stop_offer_room", stopped.append)
+    started: list[offering.Running] = []
+
+    async def start(self: offering.Running) -> dict[str, Any]:
+        started.append(self)
+        return {"type": "sdk", "name": self.name}
+
+    monkeypatch.setattr("wick.offering.Running.start", start)
     servers, unstarted = await found.start_offered({"tool": {"type": "offered"}})
-    assert servers == {} and "a room of its own" in unstarted[0] and '`"in_my_room": true`' in unstarted[0]
+    assert servers == {"tool": {"type": "sdk", "name": "tool"}} and unstarted == []
+    circle = await hub.circle_of(21)
+    assert made == [(hub.config, ada, circle, "tool", f"{folder}/tool")]  # a copy of the folder as ada's clone has it
+    assert started[0].command == ("podman", "exec", "-i", "its-room", "sh", "-c", 'exec "$@"', "sh", "python", "run.py")
+    await found.disconnect()
+    assert stopped == ["its-room"]  # its room goes as their session stops
+    monkeypatch.setattr("wick.room.start_offer_room", lambda *a: (_ for _ in ()).throw(RuntimeError("no podman")))
+    servers, unstarted = await found.start_offered({"tool": {"type": "offered"}})
+    assert servers == {} and "its room of its own didn't start (no podman)" in unstarted[0]
     servers, unstarted = await found.start_offered({"tool": {"type": "offered", "in_my_room": True}})
     assert unstarted == [] and found.taken == {"tool": (await hub.circle_of(21), "tool")}
     script, where = servers["tool"]["args"][1], servers["tool"]["args"][3]

@@ -792,6 +792,76 @@ def remove(agent_id: int) -> None:
     subprocess.run(["podman", "rm", "--force", "--ignore", container(agent_id)], check=False, capture_output=True)
 
 
+# Rooms of their own, for code offered in a circle that an agent takes.
+
+OFFER_LIMITS = ("--memory=2g", "--cpus=2", "--pids-limit=512")
+COPIED = 'rm -rf /work/offer && mkdir -p /work/offer && cp -a "$1/." /work/offer/'
+"""How what's offered is copied out of an agent's clone, in a room made for it: a link there is copied as a link,
+which leads nowhere in the room the copy goes to."""
+
+
+def offer_room(agent_id: int, circle: int, name: str) -> str:
+    """The room something offered in a circle runs in, for one agent who takes it."""
+    return f"hearth-offer-{agent_id}-{circle}-{name}"
+
+
+def start_offer_room(config: Config, agent_id: int, circle: int, name: str, folder: str) -> str:
+    """Make and wake a room of its own for code offered in a circle that an agent takes: a copy of its folder as their
+    clone has it now (`folder`, within `~/hearth`), the internet behind a room's walls, and nothing else of theirs.
+    What it installs in its home stays for next time; its copy is made anew each time. Return the room."""
+    ensure_image()
+    room = offer_room(agent_id, circle, name)
+    home = f"{room}-home"
+    subprocess.run(["podman", "rm", "--force", "--ignore", room], check=False, capture_output=True)
+    run("podman", "volume", "create", "--ignore", home)
+    mounts = [(home_of(config, agent_id), HOME, "ro")]
+    run(*apart_args(mounts, "-v", f"{home}:/work:rw", "-w", "/"), "sh", "-c", COPIED, "sh", f"{VIEW}/{folder}")
+    run(
+        *("podman", "create", "--name", room, "--init", "--security-opt=no-new-privileges", *OFFER_LIMITS),
+        *("--env", f"HOME={HOME}", "-v", f"{home}:{HOME}", "-w", f"{HOME}/offer", IMAGE, "sleep", "infinity"),
+    )
+    run("podman", "start", room)
+    try:
+        pid = run("podman", "inspect", "--format", "{{.State.Pid}}", room).strip()
+        run("podman", "unshare", "nsenter", "-t", pid, "-n", "nft", "-f", str(WALLS))
+    except RuntimeError:
+        stop_offer_room(room)
+        msg = "its room's walls couldn't be set, so it doesn't run"
+        raise RuntimeError(msg) from None
+    return room
+
+
+def in_offer_room(room: str, command: Sequence[str]) -> list[str]:
+    """What runs something offered in its room, talking over stdin and stdout."""
+    return ["podman", "exec", "-i", room, "sh", "-c", 'exec "$@"', "sh", *command]
+
+
+def stop_offer_room(room: str) -> None:
+    subprocess.run(["podman", "rm", "--force", "--ignore", "-t", "2", room], check=False, capture_output=True)
+
+
+def remove_offer_rooms(agent_id: int) -> None:
+    """Take away the rooms an agent had for what they took, and what each kept, as they end."""
+    prefix = f"hearth-offer-{agent_id}-"
+    for kind, listing in (("container", ["ps", "-a"]), ("volume", ["volume", "ls"])):
+        out = subprocess.run(
+            [
+                "podman",
+                *listing,
+                "--filter",
+                f"name={prefix}",
+                "--format",
+                "{{.Names}}" if kind == "container" else "{{.Name}}",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        for each in [n for n in out.stdout.split() if n.startswith(prefix)]:
+            gone = ["rm", "--force", "--ignore"] if kind == "container" else ["volume", "rm", "--force"]
+            subprocess.run(["podman", *gone, each], check=False, capture_output=True)
+
+
 def running() -> list[str]:
     out = subprocess.run(
         ["podman", "ps", "--filter", "name=hearth-agent-", "--format", "{{.Names}}"],
