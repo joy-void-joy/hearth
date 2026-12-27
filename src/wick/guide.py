@@ -9,8 +9,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from hearth import room
-from hearth.store import Item, Person, Store
+from wick import room
+from wick.store import Item, Person, Store
 
 GUIDE = """\
 # hearth

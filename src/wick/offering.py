@@ -7,7 +7,7 @@ a GPU or an account of theirs is reached. It's offered to one agent or several,
 or to every agent, those to come included, and they're told, without being
 woken. An agent who wants it names it in their own `~/mcp.json`, as
 `{"type": "offered"}`. It then starts with their Claude Code, a process of its
-own for them, and its tools reach them through hearth's pipe into their room,
+own for them, and its tools reach them through wick's pipe into their room,
 as hearth's own tools do. One offered `--on` starts without being named there,
 and `{"type": "off"}` under its name turns it off: what an agent carries is
 theirs to choose. Whoever carries on after an agent keeps what was offered to
@@ -33,16 +33,16 @@ from mcp import ClientSession, StdioServerParameters
 from mcp import types as mcp_types
 from mcp.client.stdio import stdio_client
 
-from hearth import lending, room
-from hearth.config import CLAUDE_LOGINS, Config
-from hearth.guide import host_name
-from hearth.lending import NAME, shown, tell, whom
-from hearth.store import Agent, Offer, Store
+from wick import lending, room
+from wick.config import CLAUDE_LOGINS, Config
+from wick.guide import host_name
+from wick.lending import NAME, shown, tell, whom
+from wick.store import Agent, Offer, Store
 
-log = logging.getLogger("hearth.offering")
+log = logging.getLogger("wick.offering")
 
 KEPT_FROM_IT = ("DISCORD_TOKEN", *CLAUDE_LOGINS)
-"""What of hearth's own environment an offered server never gets: the bot's token, and Claude Code's login."""
+"""What of wick's own environment an offered server never gets: the bot's token, and Claude Code's login."""
 STARTS_WITHIN = 30.0
 """How long an offered server has to start, in seconds, before an agent's session goes on without it: one waiting for
 a sign-in would hold them up for good otherwise."""
@@ -142,7 +142,7 @@ def listed(store: Store) -> str:
 
 
 def passed_on(result: Any) -> dict[str, Any]:
-    """An offered server's answer, as hearth's pipe carries it into a room: text and images as they came."""
+    """An offered server's answer, as wick's pipe carries it into a room: text and images as they came."""
     if not isinstance(result, mcp_types.CallToolResult):
         return {"content": [{"type": "text", "text": json.dumps(result.model_dump(mode="json"))}]}
     content: list[dict[str, Any]] = []
@@ -171,7 +171,7 @@ class Running:
         self.task: asyncio.Task[None] | None = None
 
     async def start(self) -> McpSdkServerConfig:
-        """Start it, and return its tools as a server hearth's pipe carries into their room. One that takes too long is stopped."""
+        """Start it, and return its tools as a server wick's pipe carries into their room. One that takes too long is stopped."""
         ready: asyncio.Future[McpSdkServerConfig] = asyncio.get_running_loop().create_future()
         self.task = asyncio.create_task(self.run(ready), name=f"offered-{self.offered.name}")
         try:

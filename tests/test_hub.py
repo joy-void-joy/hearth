@@ -17,13 +17,13 @@ from typing import Any
 import pytest
 from claude_agent_sdk import ResultMessage, SystemMessage, TaskNotificationMessage, TaskStartedMessage
 
-from hearth import lending, offering, room, tools
-from hearth.agent import Runner
-from hearth.bot import shown
-from hearth.config import Config
-from hearth.guide import guide, render
-from hearth.hub import Hub
-from hearth.store import Message, Person, Place, Someone, Store, now
+from wick import lending, offering, room, tools
+from wick.agent import Runner
+from wick.bot import shown
+from wick.config import Config
+from wick.guide import guide, render
+from wick.hub import Hub
+from wick.store import Message, Person, Place, Someone, Store, now
 
 ids = itertools.count(1000)
 
@@ -101,14 +101,14 @@ def hub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Hub:
     for person in (BEN, CLEO, LOU):
         store.keep_person(person)
     made = Hub(config, store, MadeUpDiscord())
-    monkeypatch.setattr("hearth.hub.Runner", Woken)
+    monkeypatch.setattr("wick.hub.Runner", Woken)
     monkeypatch.setattr(Hub, "runner", lambda self, agent_id: self.runners.setdefault(agent_id, Woken(self, agent_id)))
-    monkeypatch.setattr("hearth.room.prepare", lambda *a, **k: Path("/nonexistent"))
-    monkeypatch.setattr("hearth.room.prepare_home", lambda *a, **k: Path("/nonexistent"))
-    monkeypatch.setattr("hearth.room.hand_on", lambda *a, **k: None)
-    monkeypatch.setattr("hearth.room.empty_private", lambda *a, **k: None)
-    monkeypatch.setattr("hearth.room.lend_into", lambda *a, **k: None)
-    monkeypatch.setattr("hearth.room.keep_commons", lambda *a, **k: None)
+    monkeypatch.setattr("wick.room.prepare", lambda *a, **k: Path("/nonexistent"))
+    monkeypatch.setattr("wick.room.prepare_home", lambda *a, **k: Path("/nonexistent"))
+    monkeypatch.setattr("wick.room.hand_on", lambda *a, **k: None)
+    monkeypatch.setattr("wick.room.empty_private", lambda *a, **k: None)
+    monkeypatch.setattr("wick.room.lend_into", lambda *a, **k: None)
+    monkeypatch.setattr("wick.room.keep_commons", lambda *a, **k: None)
     return made
 
 
@@ -690,7 +690,7 @@ def test_a_successor_is_given_nothing_of_the_machines_through_a_link(tmp_path: P
 def test_a_fork_gets_their_session_and_nothing_of_the_machines_through_a_link(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("hearth.room.volume_path", lambda agent, kind: tmp_path / f"{agent}-{kind}")
+    monkeypatch.setattr("wick.room.volume_path", lambda agent, kind: tmp_path / f"{agent}-{kind}")
     theirs, fork = tmp_path / "1-claude" / "projects" / "commons", tmp_path / "2-claude"
     theirs.mkdir(parents=True)
     fork.mkdir()
@@ -735,7 +735,7 @@ def test_the_commons_refuses_a_force_push_and_hearths_copy_brings_back_what_was_
         git("push", "-q", "--force", "origin", "main", cwd=ada)
     assert "non-fast-forward" in refused.value.stderr
 
-    # Someone set on it can still write to the folder itself: hearth's copy is what holds.
+    # Someone set on it can still write to the folder itself: wick's copy is what holds.
     git("update-ref", "refs/heads/main", "HEAD~1", cwd=config.commons)
     git("branch", "-D", "hives", cwd=config.commons)
     room.keep_commons(config)
@@ -752,7 +752,7 @@ def test_the_commons_refuses_a_force_push_and_hearths_copy_brings_back_what_was_
 
 
 def guide_clone(ahead: int, changed: int) -> str:
-    from hearth.guide import clone_as_left
+    from wick.guide import clone_as_left
 
     return clone_as_left(predecessor="ada", ahead=ahead, changed=changed)
 
@@ -843,7 +843,7 @@ async def test_what_an_agent_serves_is_seen_at_their_name_on_localhost(
     from aiohttp import WSMsgType, web
     from aiohttp.test_utils import TestClient, TestServer
 
-    from hearth.web import Web
+    from wick.web import Web
 
     async def hello(request: web.Request) -> web.Response:
         return web.Response(text=f"hello from the room, {request.path}, as {request.host}")
@@ -863,7 +863,7 @@ async def test_what_an_agent_serves_is_seen_at_their_name_on_localhost(
         await spawn(hub, name="kit")
         hub.web_port = 80
         rooms = {ada: upstream.port}
-        monkeypatch.setattr("hearth.room.web_port", rooms.get)
+        monkeypatch.setattr("wick.room.web_port", rooms.get)
         async with TestClient(TestServer(Web(hub).app())) as browser:
             got = await browser.get("/garden?x=1", headers={"Host": "ada.localhost"})
             assert got.status == 200
@@ -1158,8 +1158,8 @@ def scripted(
     hub: Hub, agent_id: int, replies: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> tuple[Scripted, list[int]]:
     stopped: list[int] = []
-    monkeypatch.setattr("hearth.room.serving", lambda agent_id: False)
-    monkeypatch.setattr("hearth.room.stop", stopped.append)
+    monkeypatch.setattr("wick.room.serving", lambda agent_id: False)
+    monkeypatch.setattr("wick.room.stop", stopped.append)
     found = Scripted(hub, agent_id, MadeUpClaude(replies))
     hub.runners[agent_id] = found
     found.start()
@@ -1220,9 +1220,9 @@ class Unanswered(MadeUpClaude):
 
 
 def in_a_long_turn(hub: Hub, agent_id: int, monkeypatch: pytest.MonkeyPatch) -> tuple[Scripted, Unanswered, list[int]]:
-    monkeypatch.setattr("hearth.agent.TYPING_AGAIN", 0.01)
-    monkeypatch.setattr("hearth.room.serving", lambda agent_id: False)
-    monkeypatch.setattr("hearth.room.stop", lambda agent_id: None)
+    monkeypatch.setattr("wick.agent.TYPING_AGAIN", 0.01)
+    monkeypatch.setattr("wick.room.serving", lambda agent_id: False)
+    monkeypatch.setattr("wick.room.stop", lambda agent_id: None)
     claude = Unanswered([])
     found = Scripted(hub, agent_id, claude)
     hub.runners[agent_id] = found
@@ -1276,7 +1276,7 @@ async def test_typing_shows_while_their_room_is_still_starting(hub: Hub, monkeyp
 
 
 async def test_typing_stops_after_a_while_however_long_their_turn(hub: Hub, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("hearth.agent.TYPING_FOR", 0.1)
+    monkeypatch.setattr("wick.agent.TYPING_FOR", 0.1)
     ada = await spawn(hub, name="ada")
     found, _, typed = in_a_long_turn(hub, ada, monkeypatch)
     await hub.heard(said(21, "render the film"))
@@ -1508,10 +1508,10 @@ async def test_an_offered_server_runs_on_the_machine_keeps_its_secret_and_its_to
     captured: list[Any] = []
     real = offering.create_sdk_mcp_server
     monkeypatch.setattr(
-        "hearth.offering.create_sdk_mcp_server",
+        "wick.offering.create_sdk_mcp_server",
         lambda name, tools: captured.extend(tools) or real(name, tools=tools),
     )
-    monkeypatch.setattr("hearth.room.stop", lambda agent_id: None)
+    monkeypatch.setattr("wick.room.stop", lambda agent_id: None)
     found = Runner(hub, ada)
     own = {"oracle": {"type": "offered"}, "nope": {"type": "offered"}, "theirs": {"command": "x"}}
     servers, unstarted = await found.start_offered(own)
@@ -1543,7 +1543,7 @@ def oracle(folder: Path, name: str = "oracle") -> list[str]:
 async def test_a_server_offered_on_starts_without_being_taken_unless_they_turn_it_off(
     hub: Hub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("hearth.room.stop", lambda agent_id: None)
+    monkeypatch.setattr("wick.room.stop", lambda agent_id: None)
     ada = await spawn(hub, name="ada")
     told = offering.offer(hub.config, hub.store, "oracle", oracle(tmp_path), [], everyone=True, on=True)
     assert told.endswith("to every agent, those to come included, on unless they turn it off.")
@@ -1580,7 +1580,7 @@ def running_still(pid: Path) -> bool:
 async def test_an_offered_server_that_never_starts_is_left_out_and_holds_nobody_up(
     hub: Hub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("hearth.room.stop", lambda agent_id: None)
+    monkeypatch.setattr("wick.room.stop", lambda agent_id: None)
     ada = await spawn(hub, name="ada")
     waits = [
         sys.executable,
@@ -1589,7 +1589,7 @@ async def test_an_offered_server_that_never_starts_is_left_out_and_holds_nobody_
     ]
     offering.offer(hub.config, hub.store, "waits", waits, [], everyone=True, on=True)
     offering.offer(hub.config, hub.store, "oracle", oracle(tmp_path), [], everyone=True, on=True)
-    monkeypatch.setattr("hearth.offering.STARTS_WITHIN", 3.0)
+    monkeypatch.setattr("wick.offering.STARTS_WITHIN", 3.0)
     found = Runner(hub, ada)
     try:
         began = time.monotonic()
@@ -1608,7 +1608,7 @@ async def test_an_offered_server_that_never_starts_is_left_out_and_holds_nobody_
 async def test_whoever_arrives_later_is_told_whats_offered_and_lent_and_a_successor_what_they_inherit(
     hub: Hub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("hearth.room.clone_state", lambda clone: None)
+    monkeypatch.setattr("wick.room.clone_state", lambda clone: None)
     ada = await spawn(hub, name="ada")
     offering.offer(hub.config, hub.store, "notion", ["true"], [], everyone=True, on=True)
     offering.offer(hub.config, hub.store, "go", ["true"], ["ada"])
@@ -1628,10 +1628,10 @@ async def test_whoever_arrives_later_is_told_whats_offered_and_lent_and_a_succes
 
 
 def test_hearth_offer_takes_on_and_everyone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from hearth import cli
+    from wick import cli
 
     config = Config(data=tmp_path)
-    monkeypatch.setattr("hearth.config.load", lambda: config)
+    monkeypatch.setattr("wick.config.load", lambda: config)
     monkeypatch.setattr("sys.argv", ["hearth", "offer", "notion", "--everyone", "--on", "--", "npx", "-y", "--x", "y"])
     cli.main()
     (made,) = Store(config.db).offers()

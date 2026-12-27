@@ -33,16 +33,16 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
-from hearth import guide, offering, room, tools
-from hearth.agent import Runner
-from hearth.codex import CodexRunner
-from hearth.config import Config, harness_of
-from hearth.store import Agent, Message, Person, Place, Someone, Store, key, now
+from wick import guide, offering, room, tools
+from wick.agent import Runner
+from wick.codex import CodexRunner
+from wick.config import Config, harness_of
+from wick.store import Agent, Message, Person, Place, Someone, Store, key, now
 
-log = logging.getLogger("hearth.hub")
+log = logging.getLogger("wick.hub")
 
 KEEP_COMMONS_EVERY = 600
-"""How often hearth brings what's pushed to the commons into its own copy, in seconds."""
+"""How often wick brings what's pushed to the commons into its own copy, in seconds."""
 MENTION = re.compile(r"(?<![\w@])@([\w](?:[\w.-]{0,30}[\w-]))")
 STATUS_LIMIT = 128
 """How many characters Discord takes in a bot's status."""
@@ -127,7 +127,7 @@ class Hub:
         return CodexRunner(self, agent_id) if codex else Runner(self, agent_id)
 
     async def start(self) -> None:
-        """Carry on every agent who hasn't ended, as hearth starts: each wakes on what reached them meanwhile."""
+        """Carry on every agent who hasn't ended, as wick starts: each wakes on what reached them meanwhile."""
         for agent in self.store.agents(living=True):
             if agent.state == "waiting":
                 continue
@@ -141,12 +141,12 @@ class Hub:
         self.keeping = asyncio.create_task(self.keep_commons(), name="hearth-keep-commons")
 
     async def keep_commons(self) -> None:
-        """Bring what's pushed to the commons into hearth's own copy, now and every so often."""
+        """Bring what's pushed to the commons into wick's own copy, now and every so often."""
         while True:
             try:
                 await asyncio.to_thread(room.keep_commons, self.config)
             except RuntimeError, OSError:
-                log.warning("couldn't bring all of the commons into hearth's own copy", exc_info=True)
+                log.warning("couldn't bring all of the commons into wick's own copy", exc_info=True)
             await asyncio.sleep(KEEP_COMMONS_EVERY)
 
     async def tick(self) -> None:
@@ -182,7 +182,7 @@ class Hub:
         return found
 
     def web_url(self, name: str) -> str | None:
-        """Where whoever runs hearth sees what an agent serves, if hearth's web is listening."""
+        """Where whoever runs hearth sees what an agent serves, if wick's web is listening."""
         if self.web_port is None:
             return None
         return f"http://{name}.localhost" + ("" if self.web_port == 80 else f":{self.web_port}")
@@ -436,7 +436,7 @@ class Hub:
         return message_id
 
     async def say_as_person(self, person: Person, place: int, text: str) -> int:
-        """Post what someone wrote through hearth, under their own name: the first message they gave `/spawn`."""
+        """Post what someone wrote through wick, under their own name: the first message they gave `/spawn`."""
         message_id, _ = await self.discord.post_as(place, person.display, text, None, person.avatar)
         message = Message(
             id=message_id,
@@ -719,7 +719,7 @@ class Hub:
         return successor
 
     def chose_to_end(self, agent_id: int, why: str) -> None:
-        """Keep that an agent chose to end, so it holds even if hearth stops before their turn does."""
+        """Keep that an agent chose to end, so it holds even if wick stops before their turn does."""
         self.store.update_agent(agent_id, why=why)
         self.runner(agent_id).ending = why
 

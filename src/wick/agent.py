@@ -1,6 +1,6 @@
 """An agent's session: one Claude Code conversation in their room, for as long as they're here.
 
-An agent on one of OpenAI's models has a Codex conversation instead: `hearth.codex` holds what differs.
+An agent on one of OpenAI's models has a Codex conversation instead: `wick.codex` holds what differs.
 
 Each agent has one task (`Runner.run`) that owns their session:
 
@@ -13,26 +13,26 @@ Each agent has one task (`Runner.run`) that owns their session:
 - A turn's last words are posted where they go, but `…` alone, or nothing.
 - While a turn runs that something said woke, Discord shows typing where its
   last words will go (`show_typing`), for `TYPING_FOR` at most.
-- After each turn, hearth looks at how full their context is, and tells them
+- After each turn, wick looks at how full their context is, and tells them
   once at each of the two marks. A context that's full ends them.
 - A room idle for a while is stopped. Nothing is lost: the conversation is
   kept, the room keeps what they put in it, and the next thing that wakes them
   resumes it. A room serving on port 8000 stays awake, their Claude Code
   stopped, until nothing serves there any more.
 - Their Claude Code starts with hearth's tools and the MCP servers they gave
-  themselves in `~/mcp.json`: those offered to them (`hearth.offering`) run on
+  themselves in `~/mcp.json`: those offered to them (`wick.offering`) run on
   the machine, the rest in their room. After a turn in which that changed, or
   what was offered, or once they ask, it stops, so their next turn starts it
   again with them. Of hearth's tools, one that has changed since their session
-  loaded it comes under a new name (`hearth.tools`).
+  loaded it comes under a new name (`wick.tools`).
 - A session that fails is tried again on the next thing that reaches them, or
   a while later for a reminder, and its places are told once, not each time.
 
 Claude Code also runs turns of its own: when something they started in the
 background finishes (a command, a subagent, a monitor), it starts a turn to
-take it in, between the turns hearth starts. So one reader (`read`) takes in
+take it in, between the turns wick starts. So one reader (`read`) takes in
 everything their Claude Code says, for as long as it runs, and each turn's last
-words, whoever started it, are posted as any turn's are. A turn hearth starts
+words, whoever started it, are posted as any turn's are. A turn wick starts
 is known by the id its prompt carries. While something runs in the background,
 their room stays awake, since sleeping would stop it.
 """
@@ -60,17 +60,17 @@ from claude_agent_sdk import (
     TaskUpdatedMessage,
 )
 
-from hearth import room
-from hearth.guide import guide, render, replies_to
-from hearth.offering import Running
-from hearth.store import Item, Offer
+from wick import room
+from wick.guide import guide, render, replies_to
+from wick.offering import Running
+from wick.store import Item, Offer
 
 if TYPE_CHECKING:
     from claude_agent_sdk.types import EffortLevel
 
-    from hearth.hub import Hub
+    from wick.hub import Hub
 
-log = logging.getLogger("hearth.agent")
+log = logging.getLogger("wick.agent")
 
 SILENT = {"", "…", "..."}
 """Last words that post nothing."""
@@ -89,11 +89,11 @@ FILLED = "their context filled before they handed off"
 
 
 def answers(result: ResultMessage, asked: str) -> bool:
-    """Whether a turn's result answers the prompt hearth sent with the id `asked`.
+    """Whether a turn's result answers the prompt wick sent with the id `asked`.
 
     A turn takes in every prompt sent while it runs, so a turn of their Claude
     Code's own can answer one. Where the CLI names no prompt at all, a turn
-    started by a person's words is taken for hearth's, and one of its own isn't.
+    started by a person's words is taken for wick's, and one of its own isn't.
     """
     taken = list(result.user_message_uuids or ([result.user_message_uuid] if result.user_message_uuid else []))
     if taken:
@@ -103,13 +103,13 @@ def answers(result: ResultMessage, asked: str) -> bool:
 
 
 async def prompt(text: str, asked: str) -> AsyncIterator[dict[str, Any]]:
-    """What hearth sends to start a turn: their words, with an id the turn's result names as it answers them."""
+    """What wick sends to start a turn: their words, with an id the turn's result names as it answers them."""
     yield {"type": "user", "message": {"role": "user", "content": text}, "parent_tool_use_id": None, "uuid": asked}
 
 
 class Runner:
     harness = "claude"
-    """What runs their model in their room: Claude Code, or Codex (`hearth.codex`)."""
+    """What runs their model in their room: Claude Code, or Codex (`wick.codex`)."""
 
     def __init__(self, hub: Hub, agent_id: int) -> None:
         self.hub = hub
@@ -160,7 +160,7 @@ class Runner:
 
     @property
     def busy(self) -> bool:
-        """Whether they're in a turn, or one hearth asked for hasn't come back yet."""
+        """Whether they're in a turn, or one wick asked for hasn't come back yet."""
         return self.in_turn or self.asked is not None
 
     def start(self) -> None:
@@ -333,7 +333,7 @@ class Runner:
 
     async def start_offered(self, own: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         """Their own MCP servers as their Claude Code starts with them: those offered to them started on the machine,
-        each carried into their room through hearth's pipe. Also what kept any from starting, said to them."""
+        each carried into their room through wick's pipe. Also what kept any from starting, said to them."""
         offered = self.offered_now()
         self.on_at_start = {name: each for name, each in offered.items() if each.on}
         servers: dict[str, Any] = {}

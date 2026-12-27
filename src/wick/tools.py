@@ -24,14 +24,14 @@ from typing import TYPE_CHECKING, Any
 from claude_agent_sdk import SdkMcpTool, create_sdk_mcp_server, tool
 from claude_agent_sdk.types import McpSdkServerConfig
 
-from hearth import room
-from hearth.config import EFFORTS, harness_of
-from hearth.guide import escaped, files_shown, handle_of, written
-from hearth.store import Place, Someone
+from wick import room
+from wick.config import EFFORTS, harness_of
+from wick.guide import escaped, files_shown, handle_of, written
+from wick.store import Place, Someone
 
 if TYPE_CHECKING:
-    from hearth.agent import Runner
-    from hearth.hub import Hub
+    from wick.agent import Runner
+    from wick.hub import Hub
 
 NAME = re.compile(r"^[\w][\w.-]{1,31}$")
 REFUSED_IN_NAMES = ("discord", "clyde")

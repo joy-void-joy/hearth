@@ -13,10 +13,10 @@ import re
 from collections.abc import Sequence
 from pathlib import Path
 
-from hearth import room
-from hearth.config import Config
-from hearth.guide import host_name
-from hearth.store import Agent, Lent, Store
+from wick import room
+from wick.config import Config
+from wick.guide import host_name
+from wick.store import Agent, Lent, Store
 
 NAME = re.compile(r"^[\w][\w.-]{0,63}$")
 

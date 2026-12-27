@@ -1,21 +1,21 @@
 """An agent on one of OpenAI's models: one Codex conversation in their room, for as long as they're here.
 
 What an agent is, what reaches them and where their words go are the same as
-for one on Claude Code (`hearth.agent`). This holds what differs:
+for one on Claude Code (`wick.agent`). This holds what differs:
 
-- Codex runs in their room as its app server, which hearth talks with over its
+- Codex runs in their room as its app server, which wick talks with over its
   stdin and stdout, a line of JSON a message (`Codex`).
 - hearth's tools, and those of servers offered to them, don't come over that
   pipe: Codex would fix them for good as a session starts. They're MCP servers
   on sockets only that room sees (`Pipes`), which `socat` carries in the room.
 - What reaches them during a turn comes with their next tool call, as for
-  Claude Code, through Codex's own hook after each, which asks hearth over a
-  socket too. Codex runs no hook it hasn't recorded as trusted, so hearth
+  Claude Code, through Codex's own hook after each, which asks wick over a
+  socket too. Codex runs no hook it hasn't recorded as trusted, so wick
   records its own as each session starts.
 - Codex compacts a context at about nine tenths, whatever its settings say. Its
   hook before that refuses, which stops the turn, and that context counts as
   full. (Measured on Codex 0.179: at any effort, `persistent` included.)
-- Codex starts no turn as a command left running finishes, so hearth tells them.
+- Codex starts no turn as a command left running finishes, so wick tells them.
 - Its login is an access token of whoever runs hearth's own Codex login, lent as
   the session starts and kept only in Codex's memory. What renews it never
   reaches a room: their own Codex renews it, on the machine (`access`).
@@ -39,12 +39,12 @@ import anyio
 from mcp import types as mcp_types
 from mcp.shared.message import SessionMessage
 
-from hearth import room
-from hearth.agent import FILLED, Runner
-from hearth.config import Config
-from hearth.guide import guide, written
+from wick import room
+from wick.agent import FILLED, Runner
+from wick.config import Config
+from wick.guide import guide, written
 
-log = logging.getLogger("hearth.codex")
+log = logging.getLogger("wick.codex")
 
 LONGEST = 256 * 1024 * 1024
 """The longest line taken from a room, in bytes: a picture a tool gives is in one."""
@@ -60,7 +60,7 @@ class Refusal(Exception):
 
 
 class Codex:
-    """Codex's app server: what hearth asks of it, and what it says."""
+    """Codex's app server: what wick asks of it, and what it says."""
 
     def __init__(self, command: Sequence[str], *, renew: Callable[[], Awaitable[dict[str, Any]]] | None = None) -> None:
         self.command = list(command)
@@ -249,7 +249,7 @@ def their_effort() -> str | None:
 
 
 class Pipes:
-    """The sockets hearth listens on for one room, in a folder only that room sees."""
+    """The sockets wick listens on for one room, in a folder only that room sees."""
 
     def __init__(self, folder: Path) -> None:
         self.folder = folder
@@ -267,7 +267,7 @@ class Pipes:
             except ConnectionError:
                 pass
             except Exception:
-                log.warning("a socket of hearth's failed", exc_info=True)
+                log.warning("a socket of wick's failed", exc_info=True)
             finally:
                 writing.close()
 
@@ -333,7 +333,7 @@ def hooked(event: str, command: Sequence[str], **more: Any) -> list[str]:
 
 
 async def trust_hooks(codex: Codex) -> None:
-    """Have Codex record the hooks hearth gave it as trusted: it lists others, and runs none, until someone does."""
+    """Have Codex record the hooks wick gave it as trusted: it lists others, and runs none, until someone does."""
     listed = await codex.ask("hooks/list", cwds=[room.COMMONS])
     given = [h for each in listed["data"] for h in each["hooks"] if h.get("source") == "sessionFlags"]
     states = {h["key"]: {"trusted_hash": h["currentHash"]} for h in given if h.get("trustStatus") != "trusted"}
@@ -344,14 +344,14 @@ async def trust_hooks(codex: Codex) -> None:
 
 SETTINGS = {
     "web_search": "live",
-    # An agent's Codex takes instructions from hearth's guide, not from files in the commons, which any agent can push.
+    # An agent's Codex takes instructions from wick's guide, not from files in the commons, which any agent can push.
     "project_doc_max_bytes": 0,
     "skills": {"include_instructions": False},
     # None of the login's ChatGPT connectors, as none of Claude Code's; `notes/` rather than Codex's own memory; and
     # no goals, with which Codex starts turns by itself.
     "features": {"apps": False, "plugins": False, "memories": False, "goals": False},
 }
-"""What hearth needs of Codex, whatever an agent's own settings in their room say."""
+"""What wick needs of Codex, whatever an agent's own settings in their room say."""
 
 
 def text_of(words: str) -> list[dict[str, Any]]:

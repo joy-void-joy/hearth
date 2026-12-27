@@ -24,9 +24,9 @@ what makes that freedom safe to give. A room sees:
   and measured again on podman 6.2).
 - Claude Code itself, the machine's own binary, read-only in `/opt/claude`.
 
-An agent whose model runs on Codex (`hearth.codex`) has, in place of the last and
+An agent whose model runs on Codex (`wick.codex`) has, in place of the last and
 of `.claude`, the machine's own Codex in `/opt/codex`, a volume at
-`/home/agent/.codex` (`hearth-agent-<id>-codex`), and `/run/hearth`: sockets hearth
+`/home/agent/.codex` (`hearth-agent-<id>-codex`), and `/run/hearth`: sockets wick
 listens on for that room alone, which its tools and hooks come through, since Codex
 doesn't carry them over its own pipe.
 
@@ -34,7 +34,7 @@ On the network, a room reaches the public internet, and nothing around the
 machine: `room/walls.nft`, set in its own network namespace from outside each
 time it starts, refuses the machine's services, the LAN and any VPN. What an
 agent serves on port 8000 is published on the machine's loopback alone, for
-whoever runs hearth to see at `http://<name>.localhost` (`hearth.web`). A room
+whoever runs hearth to see at `http://<name>.localhost` (`wick.web`). A room
 serving there stays awake while they're idle, since sleeping would stop it.
 
 The only secret a room gets is the login of what runs its agent: Claude Code's, or
@@ -45,14 +45,14 @@ while they're idle and wakes (`podman start`) when something reaches them, so
 nothing in it is lost. Rootless podman's root is whoever runs hearth outside,
 so being root in a room reaches nothing more of the machine than they could.
 
-What an agent can write, hearth handles as they could have left it. A git
+What an agent can write, wick handles as they could have left it. A git
 repository's config and hooks name commands for git to run, and a link can point
 at anything, so on the machine either would reach through a room's walls. So git
 runs on such a repository, and a home or a session is copied, in a room made for
-that and gone after (`apart`); what hearth does read or write in a home itself, it
+that and gone after (`apart`); what wick does read or write in a home itself, it
 does without following links (`own_file`, `put_in`).
 
-hearth keeps its own copy of what's pushed to the commons (`keep_commons`), which
+wick keeps its own copy of what's pushed to the commons (`keep_commons`), which
 no room sees, since any agent can change the shared repository itself.
 
 The Agent SDK starts Claude Code as a program it's given (`cli_path`), talking
@@ -78,10 +78,10 @@ from contextlib import suppress
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from hearth.config import CLAUDE_LOGINS, Config
-from hearth.store import Lent
+from wick.config import CLAUDE_LOGINS, Config
+from wick.store import Lent
 
-log = logging.getLogger("hearth.room")
+log = logging.getLogger("wick.room")
 
 IMAGE = "hearth-room"
 RECIPE = Path(__file__).resolve().parents[2] / "room" / "Containerfile"
@@ -94,7 +94,7 @@ SHARED = "/srv/commons.git"
 CLAUDE = "/opt/claude"
 CODEX = "/opt/codex"
 PIPES = "/run/hearth"
-"""Where a room on Codex finds the sockets hearth listens on for it."""
+"""Where a room on Codex finds the sockets wick listens on for it."""
 OWN = {"claude": f"{HOME}/.claude", "codex": f"{HOME}/.codex"}
 """Claude Code's own folder in a room, or Codex's: their session, and the rest it keeps."""
 OWN_ENV = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME"}
@@ -105,7 +105,7 @@ LENT = "/lent"
 ATTACHMENTS = f"{HOME}/attachments"
 """Where the files people attach are put in each room they reach: `<message id>/<name>`."""
 KEEP_AT_MOST = 512 * 1024 * 1024
-"""The largest file hearth keeps a copy of. A larger one is only linked to, as Discord has it."""
+"""The largest file wick keeps a copy of. A larger one is only linked to, as Discord has it."""
 SHOWN_AT_MOST = 100_000
 """The largest text file shown whole in the message it came with, as a long paste on Discord becomes `message.txt`."""
 TEXT_SUFFIXES = {
@@ -160,7 +160,7 @@ SHARED_ENV = ("CLAUDE_CODE_", "CLAUDE_BASH_", "DISABLE_")
 """Their settings' variables rooms take, by how they begin: switches of Claude Code's, and never one named as a secret."""
 SECRETS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "AUTH", "CREDENTIAL")
 BENEATH = {"autoMemoryEnabled": False}
-"""hearth's own, where theirs say nothing: Claude Code's own memory is written for one assistant and "the user",
+"""wick's own, where theirs say nothing: Claude Code's own memory is written for one assistant and "the user",
 and `notes/` is where an agent's keep goes here."""
 OVER = {
     "cleanupPeriodDays": 36500,
@@ -169,7 +169,7 @@ OVER = {
     "idleCompaction": False,
     "disableClaudeAiConnectors": True,
 }
-"""What hearth needs, whatever theirs say: sessions kept (Claude Code deletes those a month old otherwise, and an agent
+"""What wick needs, whatever theirs say: sessions kept (Claude Code deletes those a month old otherwise, and an agent
 quiet that long couldn't be resumed), no compaction, and none of the login's claude.ai connectors."""
 OVER_ENV = {
     "CLAUDE_CODE_SILENT_TURN_REMINDER": "0",
@@ -177,11 +177,11 @@ OVER_ENV = {
     "DISABLE_AUTO_COMPACT": "1",
     "ENABLE_CLAUDEAI_MCP_SERVERS": "false",
 }
-"""Variables hearth needs, whatever theirs say: no reminder that "the user" hasn't heard from them after quiet turns,
+"""Variables wick needs, whatever theirs say: no reminder that "the user" hasn't heard from them after quiet turns,
 since saying nothing is theirs to choose; MCP calls never moved to the background, since `wait_inbox` waits as long
 as it's asked to; no compaction; no connectors. (Each found by lup, `adapters/claude/terminal.py`.)"""
 HEARTHS = re.compile(r"hearth(-\d+)?")
-"""The MCP servers hearth's own tools come from (`hearth.tools`), so no other's name."""
+"""The MCP servers hearth's own tools come from (`wick.tools`), so no other's name."""
 
 NOT_HERE = ("ScheduleWakeup", "CronCreate", "CronDelete", "CronList")
 """Claude Code's own tools that can't keep their word here: what they set lives in Claude Code's process, which
@@ -255,8 +255,8 @@ def put_in(home: Path, folders: Sequence[str], source: Path) -> None:
 
 
 def claude_settings() -> str:
-    """The settings every room's Claude Code starts with, as JSON: hearth's beneath, whoever runs hearth's own over them
-    where they're about how Claude Code behaves, and what hearth needs over all."""
+    """The settings every room's Claude Code starts with, as JSON: wick's beneath, whoever runs hearth's own over them
+    where they're about how Claude Code behaves, and what wick needs over all."""
     path = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "settings.json"
     try:
         theirs = json.loads(path.read_text())
@@ -320,7 +320,7 @@ def write_login(config: Config, secrets: dict[str, str]) -> None:
 
 
 def ensure_commons(config: Config) -> None:
-    """Make the repository every agent shares, bare, if there's none: from hearth's own copy if it has one, or with a
+    """Make the repository every agent shares, bare, if there's none: from wick's own copy if it has one, or with a
     first commit for their clones to start from. One that's there is left alone, whatever state it's in, since agents
     can write to it. It refuses a push that would drop commits, so nobody's work goes by accident."""
     if config.commons.exists():
@@ -356,7 +356,7 @@ def begin_commons(shared: Path) -> None:
 
 
 def keep_commons(config: Config) -> None:
-    """Bring what's pushed to the commons into hearth's own copy, which no room sees. Nothing leaves it: a branch deleted
+    """Bring what's pushed to the commons into wick's own copy, which no room sees. Nothing leaves it: a branch deleted
     from the commons stays, and one overwritten keeps what it was in its reflog, which git never cleans up here."""
     kept = config.commons_kept
     if not kept.exists():
@@ -437,7 +437,7 @@ def codex_package() -> Path:
 
 
 def ensure_codex(config: Config) -> None:
-    """Put the machine's Codex where rooms that run on it see it, as `/opt/codex/current`. Called as hearth starts, while
+    """Put the machine's Codex where rooms that run on it see it, as `/opt/codex/current`. Called as wick starts, while
     no room runs an older one."""
     source = codex_package()
     version = json.loads((source / "codex-package.json").read_text())["version"]
@@ -552,7 +552,7 @@ def claude_in(config: Config, name: str, room: str) -> str:
         # Claude Code runs without asking as root only in a sandbox, which a room is.
         *("--env", "IS_SANDBOX=1"),
         *("--env", "DISABLE_AUTOUPDATER=1"),
-        # What hearth needs of Claude Code whatever the settings say, set as it starts (`OVER_ENV`).
+        # What wick needs of Claude Code whatever the settings say, set as it starts (`OVER_ENV`).
         *(arg for k, v in OVER_ENV.items() for arg in ("--env", f"{k}={v}")),
         *("--env", "MCP_TOOL_TIMEOUT=86400000", "--env", f"HEARTH_AGENT={name}"),
         *("-w", COMMONS),
@@ -742,7 +742,7 @@ def lend_into(config: Config, agent_id: int, lent: Sequence[Lent]) -> None:
 
 
 def ensure_tools() -> None:
-    """What hearth needs of the machine beyond podman: nft and nsenter, to set rooms' walls."""
+    """What wick needs of the machine beyond podman: nft and nsenter, to set rooms' walls."""
     missing = [tool for tool in ("podman", "nft", "nsenter") if shutil.which(tool) is None]
     if missing:
         msg = f"hearth needs {', '.join(missing)} on this machine: rooms' walls are set with nft, through nsenter"
@@ -843,5 +843,5 @@ def text_of(attachment: dict[str, str]) -> str | None:
 
 
 def forget_files(config: Config, message_id: int) -> None:
-    """Delete hearth's copies of a message's files, as its words are taken back. What reached an agent stays theirs."""
+    """Delete wick's copies of a message's files, as its words are taken back. What reached an agent stays theirs."""
     shutil.rmtree(files_kept(config, message_id), ignore_errors=True)

@@ -1,15 +1,17 @@
-"""Where hearth keeps things, and what whoever runs it set.
+"""Where wick keeps things, and what whoever runs it set.
 
-- `~/.config/hearth/config.toml`: the servers hearth is for, the account of
-  whoever runs it, and how agents run. `hearth init` writes it.
-- `~/.config/hearth/secrets.env`: the bot's token, and the one way Claude Code
+- `~/.config/wick/config.toml`: the servers wick is for, the account of
+  whoever runs it, and how agents run. `wick init` writes it.
+- `~/.config/wick/secrets.env`: the bot's token, and the one way Claude Code
   in a room logs in. Only its owner reads it (mode 600). The bot's token
   never reaches a room: only the login does.
-- `~/.local/share/hearth/`: everything kept. `hearth.db` holds what was said,
-  each agent and each place; `agents/<id>/home` is an agent's home in their
-  room; `commons.git` is the repository every agent shares, each from a clone
-  in their home, and `commons-kept.git` hearth's own copy of what's pushed to
-  it; `claude/` is the Claude Code every room runs.
+- `~/.local/share/hearth/`: everything kept, under the name it had before
+  wick was its own package, since every room was made with folders of it
+  mounted. `hearth.db` holds what was said, each agent and each place;
+  `agents/<id>/home` is an agent's home in their room; `commons.git` is the
+  repository every agent shares, each from a clone in their home, and
+  `commons-kept.git` wick's own copy of what's pushed to it; `claude/` is the
+  Claude Code every room runs.
 """
 
 from __future__ import annotations
@@ -20,14 +22,14 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-CONFIG_DIR = Path(os.environ.get("HEARTH_CONFIG", "~/.config/hearth")).expanduser()
-DATA_DIR = Path(os.environ.get("HEARTH_DATA", "~/.local/share/hearth")).expanduser()
+CONFIG_DIR = Path(os.environ.get("WICK_CONFIG", "~/.config/wick")).expanduser()
+DATA_DIR = Path(os.environ.get("WICK_DATA", "~/.local/share/hearth")).expanduser()
 
 CLAUDE_LOGINS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")
 """What Claude Code in a room can log in with: a token from `claude setup-token` (a subscription), or an API key."""
 
 TEMPLATE = """\
-# The servers hearth is for, by id (Discord: right-click the server, Copy Server ID).
+# The servers wick is for, by id (Discord: right-click the server, Copy Server ID).
 # Nothing said anywhere else reaches an agent.
 servers = []
 
@@ -104,7 +106,7 @@ class Config:
 
     @property
     def commons_kept(self) -> Path:
-        """hearth's own copy of what's pushed to the commons, which no room sees."""
+        """wick's own copy of what's pushed to the commons, which no room sees."""
         return self.data / "commons-kept.git"
 
     @property
@@ -157,7 +159,7 @@ def secrets() -> dict[str, str]:
     """Read secrets.env, refusing it if anyone but its owner can read it."""
     path = CONFIG_DIR / "secrets.env"
     if not path.exists():
-        msg = f"{path} doesn't exist: `hearth init` writes it"
+        msg = f"{path} doesn't exist: `wick init` writes it"
         raise SystemExit(msg)
     if path.stat().st_mode & 0o077:
         msg = f"{path} can be read by others: chmod 600 it"

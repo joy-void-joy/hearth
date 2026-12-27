@@ -10,7 +10,7 @@ dependencies = [
 ]
 
 [project.scripts]
-hearth = "hearth.cli:main"
+wick = "wick.cli:main"
 
 [dependency-groups]
 dev = ["pyright", "ruff", "pytest", "pytest-asyncio"]
@@ -23,6 +23,10 @@ exclude-newer = "3 days"
 [build-system]
 requires = ["uv_build>=0.9,<0.14.0"]
 build-backend = "uv_build"
+
+[tool.uv.build-backend]
+# The project is hearth; the package is wick, the Discord app and the rooms it runs.
+module-name = "wick"
 
 [tool.ruff]
 line-length = 120

@@ -1,6 +1,6 @@
-"""The bot: hearth's connection to Discord, through discord.py.
+"""The bot: wick's connection to Discord, through discord.py.
 
-It brings in what people write in the servers hearth is for, each message by
+It brings in what people write in the servers wick is for, each message by
 whoever wrote it, under the name they show, with mentions as names. It does on
 Discord what the hub asks:
 
@@ -23,12 +23,12 @@ for them with a topic. `/who` lists the agents in a place. `/mention` says
 something to one picked from a list of them all, with what each is doing.
 
 Agents write through webhooks, so Discord doesn't count them as members of the
-server, nor show who's awake. hearth does, in three places, looking again every
+server, nor show who's awake. wick does, in three places, looking again every
 few seconds: the bot's status (`show_who`), a role by each agent's name, which
 has the `@` list offer them (`show_roles`), and boards (`show_boards`), put up
 in a channel with `/board`.
 
-When it connects, it brings in what was said while hearth was away, in every
+When it connects, it brings in what was said while wick was away, in every
 place an agent is in, once.
 """
 
@@ -45,17 +45,17 @@ from typing import Any, Literal, cast
 import discord
 from discord import app_commands
 
-from hearth import room
-from hearth.config import Config
-from hearth.hub import Hub, status_of
-from hearth.store import Agent, Message, Person, Place, Someone, Store
-from hearth.tools import Refused
+from wick import room
+from wick.config import Config
+from wick.hub import Hub, status_of
+from wick.store import Agent, Message, Person, Place, Someone, Store
+from wick.tools import Refused
 
-log = logging.getLogger("hearth.bot")
+log = logging.getLogger("wick.bot")
 
 LIMIT = 2000
 SHOW_WHO_EVERY = 10.0
-"""How often hearth looks at whether Discord still shows who's awake, in seconds: Discord limits how often that changes."""
+"""How often wick looks at whether Discord still shows who's awake, in seconds: Discord limits how often that changes."""
 SHOW_WHO_AT_LEAST_EVERY = 600.0
 """How seldom it looks at most, while what it does there fails."""
 AWAKE = discord.Colour(0x57F287)
@@ -235,9 +235,9 @@ class Bot(discord.Client):
         self.status_shown = status
 
     async def show_roles(self) -> None:
-        """Keep a role by each agent's name in every server hearth is for, so the `@` list there offers them: green while
+        """Keep a role by each agent's name in every server wick is for, so the `@` list there offers them: green while
         they're awake, grey while they're asleep, gone as they end. Nobody is given one, so naming it notifies no person.
-        No role is touched but those hearth made. Without the permission for it, nothing is done."""
+        No role is touched but those wick made. Without the permission for it, nothing is done."""
         present = self.hub.present()
         here = {agent.id for agent, _ in present}
         for server in self.config.servers:
@@ -276,7 +276,7 @@ class Bot(discord.Client):
 
     async def role(self, guild: discord.Guild, role_id: int) -> discord.Role | None:
         """A role, or None if it's gone. Discord is asked where discord.py doesn't know of it, as it may not yet when
-        hearth has just made it: taking that for gone would make another."""
+        wick has just made it: taking that for gone would make another."""
         try:
             return guild.get_role(role_id) or await guild.fetch_role(role_id)
         except discord.NotFound:
@@ -300,7 +300,7 @@ class Bot(discord.Client):
             self.boards_shown[message] = cards
 
     async def catch_up(self) -> None:
-        """Bring in what was said while hearth was away, in every place an agent is in."""
+        """Bring in what was said while wick was away, in every place an agent is in."""
         for place in self.store.places():
             if place.is_dm or not self.store.members(place.id):
                 continue
@@ -404,7 +404,7 @@ class Bot(discord.Client):
             await message.reply(said, mention_author=False)
 
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
-        """A message gone from Discord: its words leave hearth too, unless hearth took it back already."""
+        """A message gone from Discord: its words leave hearth too, unless wick took it back already."""
         if payload.guild_id is not None and payload.guild_id not in self.config.servers:
             return
         await self.gone(payload.message_id)
@@ -439,7 +439,7 @@ class Bot(discord.Client):
         await self.hub.reacted(payload.message_id, str(payload.emoji), Someone("person", person.id, person.display))
 
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
-        """A person's edit. Agents' messages and hearth's own change only through hearth, so Discord's word on them isn't taken."""
+        """A person's edit. Agents' messages and hearth's own change only through wick, so Discord's word on them isn't taken."""
         known = self.store.message(payload.message_id)
         in_dms = payload.guild_id is None and known is not None and known.place < 0 and known.by_id == self.config.host
         if payload.guild_id not in self.config.servers and not in_dms:
@@ -452,7 +452,7 @@ class Bot(discord.Client):
         if thread.guild.id not in self.config.servers:
             return
         if self.user is not None and thread.owner_id == self.user.id:
-            return  # hearth opened it, and says who for
+            return  # wick opened it, and says who for
         place = place_of(thread)
         if self.store.keep_place(place):
             owner = self.store.person(thread.owner_id)

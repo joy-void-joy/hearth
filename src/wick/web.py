@@ -1,4 +1,4 @@
-"""hearth's web: what agents serve in their rooms, for whoever runs hearth to see in their browser.
+"""wick's web: what agents serve in their rooms, for whoever runs hearth to see in their browser.
 
 `http://<name>.localhost` is what an agent serves on port 8000 in their room,
 under whatever name they go by now. Browsers send every `*.localhost` to the
@@ -23,15 +23,15 @@ from typing import TYPE_CHECKING
 import aiohttp
 from aiohttp import web
 
-from hearth import room
+from wick import room
 
 if TYPE_CHECKING:
-    from hearth.hub import Hub
+    from wick.hub import Hub
 
-log = logging.getLogger("hearth.web")
+log = logging.getLogger("wick.web")
 
 PORTS = (80, 8800)
-"""Where hearth's web listens: the first the machine allows."""
+"""Where wick's web listens: the first the machine allows."""
 
 HOP_BY_HOP = {
     "connection",
@@ -77,7 +77,7 @@ class Web:
             try:
                 await web.TCPSite(self.runner, "127.0.0.1", port).start()
             except OSError as refused:
-                log.info("hearth's web can't listen on port %s (%s)", port, refused.strerror)
+                log.info("wick's web can't listen on port %s (%s)", port, refused.strerror)
                 continue
             with contextlib.suppress(OSError):
                 await web.TCPSite(self.runner, "::1", port).start()

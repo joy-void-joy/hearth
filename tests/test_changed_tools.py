@@ -7,10 +7,10 @@ from typing import Any
 import pytest
 from test_hub import BEN, hub, runner, spawn  # noqa: F401 - `hub` is a fixture
 
-from hearth import room, tools
-from hearth.guide import guide
-from hearth.hub import Hub
-from hearth.store import Someone
+from wick import room, tools
+from wick.guide import guide
+from wick.hub import Hub
+from wick.store import Someone
 
 
 def served(hub: Hub, agent_id: int, monkeypatch: pytest.MonkeyPatch) -> dict[str, set[str]]:  # noqa: F811
@@ -79,7 +79,7 @@ async def test_a_fork_has_the_tools_as_the_session_it_starts_from_does(
     hub.store.update_agent(ada, session="s")
     monkeypatch.setitem(tools.MESSAGE, "description", "Said otherwise.")
     before = served(hub, ada, monkeypatch)
-    monkeypatch.setattr("hearth.room.fork_session", lambda *a, **k: True)
+    monkeypatch.setattr("wick.room.fork_session", lambda *a, **k: True)
     fork = await hub.spawn(
         by=Someone("person", BEN.id, BEN.display),
         place=21,

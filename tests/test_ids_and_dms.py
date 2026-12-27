@@ -10,9 +10,9 @@ import discord
 import pytest
 from test_hub import BEN, call, hub, posted, spawn, tools_of  # noqa: F401 - `hub` is a fixture
 
-from hearth.bot import Bot
-from hearth.hub import Hub
-from hearth.store import Message, now
+from wick.bot import Bot
+from wick.hub import Hub
+from wick.store import Message, now
 
 LONG = 1586560327422840903
 """An id as long as Discord's: read as JavaScript reads a number, it's another."""
@@ -119,7 +119,7 @@ async def test_what_couldnt_be_posted_to_the_host_is_said_so_listed_and_posted_a
     monkeypatch.setattr(bot, "change_presence", AsyncMock())
     running = asyncio.all_tasks()
     await bot.on_ready()
-    for task in asyncio.all_tasks() - running:  # what hearth keeps going while it's connected
+    for task in asyncio.all_tasks() - running:  # what wick keeps going while it's connected
         task.cancel()
     assert before_catching_up == []
     dms = [(place, text.split("\n")[1]) for _, place, text in posted(hub) if place < 0]

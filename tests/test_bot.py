@@ -10,9 +10,9 @@ import discord
 import pytest
 from test_hub import BEN, hub, messages, posted, spawn  # noqa: F401 - `hub` is a fixture
 
-from hearth.bot import ASLEEP, AWAKE, Bot, board_of, laid_out
-from hearth.hub import STATUS_LIMIT, Hub, status_of
-from hearth.tools import Refused
+from wick.bot import ASLEEP, AWAKE, Bot, board_of, laid_out
+from wick.hub import STATUS_LIMIT, Hub, status_of
+from wick.tools import Refused
 
 
 def wake(hub: Hub, agent_id: int) -> None:  # noqa: F811

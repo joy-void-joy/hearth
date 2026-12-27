@@ -1,14 +1,14 @@
-"""`hearth`: set it up, check a room, run it, and see who's here.
+"""`wick`: set it up, check a room, run it, and see who's here.
 
-- `hearth init`: write `~/.config/hearth/config.toml` and `secrets.env` to fill in.
-- `hearth check`: start one room and ask Claude Code in it to say hello, to see
-  the login and the room work, without Discord. `hearth check gpt-…` asks Codex.
-- `hearth serve`: connect the bot and carry on every agent, until stopped, with
-  what they serve at `http://<name>.localhost` (`hearth.web`).
-- `hearth agents`: every agent, their state, and where their words go.
-- `hearth lend`, `hearth unlend`, `hearth lent`: lend a folder of yours to
+- `wick init`: write `~/.config/wick/config.toml` and `secrets.env` to fill in.
+- `wick check`: start one room and ask Claude Code in it to say hello, to see
+  the login and the room work, without Discord. `wick check gpt-…` asks Codex.
+- `wick serve`: connect the bot and carry on every agent, until stopped, with
+  what they serve at `http://<name>.localhost` (`wick.web`).
+- `wick agents`: every agent, their state, and where their words go.
+- `wick lend`, `wick unlend`, `wick lent`: lend a folder of yours to
   agents' rooms, take it back, and see what's lent.
-- `hearth offer`, `hearth unoffer`, `hearth offered`: the same for an MCP server
+- `wick offer`, `wick unoffer`, `wick offered`: the same for an MCP server
   of yours, which runs on your machine for each agent who takes it.
 """
 
@@ -21,13 +21,13 @@ import logging
 import sys
 from pathlib import Path
 
-from hearth import config as configuration
-from hearth import lending, offering, room
-from hearth.store import Store
+from wick import config as configuration
+from wick import lending, offering, room
+from wick.store import Store
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="hearth")
+    parser = argparse.ArgumentParser(prog="wick")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("init", help="write the config and secrets to fill in")
     checking = commands.add_parser("check", help="start one room, and have Claude Code in it say hello, or Codex")
@@ -51,7 +51,7 @@ def main() -> None:
     offer = commands.add_parser(
         "offer",
         help="offer agents an MCP server that runs on your machine, outside their rooms",
-        usage="hearth offer NAME [AGENT ...] [--everyone] [--on] -- COMMAND ...",
+        usage="wick offer NAME [AGENT ...] [--everyone] [--on] -- COMMAND ...",
     )
     offer.add_argument("name", help="its name in their ~/mcp.json")
     offer.add_argument("agents", nargs="*", help="the agents, by name")
@@ -96,7 +96,7 @@ def main() -> None:
                 else:
                     said = offering.listed(store)
             except ValueError as refused:
-                sys.exit(f"hearth: {refused}")
+                sys.exit(f"wick: {refused}")
             print(said)
         case "lend" | "unlend" | "lent":
             config = configuration.load()
@@ -117,12 +117,12 @@ def main() -> None:
                 else:
                     said = lending.listed(store)
             except ValueError as refused:
-                sys.exit(f"hearth: {refused}")
+                sys.exit(f"wick: {refused}")
             print(said)
 
 
 def ready(harness: str = "claude") -> tuple[configuration.Config, dict[str, str]]:
-    """What hearth needs before any room starts, for agents on `harness`, and on Codex too if it's on."""
+    """What wick needs before any room starts, for agents on `harness`, and on Codex too if it's on."""
     config = configuration.load()
     secrets = configuration.secrets()
     if harness == "claude":
@@ -138,12 +138,12 @@ def ready(harness: str = "claude") -> tuple[configuration.Config, dict[str, str]
 async def check(model: str | None) -> None:
     from claude_agent_sdk import ClaudeAgentOptions, ResultMessage, query
 
-    from hearth.codex import hello
+    from wick.codex import hello
 
     model = model or configuration.load().model
     harness = configuration.harness_of(model)
     config, _ = ready(harness)
-    room.remove(0)  # a room made fresh, so the check is of rooms as hearth makes them now
+    room.remove(0)  # a room made fresh, so the check is of rooms as wick makes them now
     if harness == "codex":
         if not config.codex:
             sys.exit(f"{model} runs on Codex, which `codex = true` in config.toml turns on")
@@ -178,11 +178,11 @@ async def check(model: str | None) -> None:
 
 
 def serve(*, verbose: bool) -> None:
-    from hearth.bot import Bot
+    from wick.bot import Bot
 
     config, secrets = ready()
     if not config.servers:
-        sys.exit("config.toml names no server: hearth is for none yet")
+        sys.exit("config.toml names no server: wick is for none yet")
     token = secrets.get("DISCORD_TOKEN")
     if not token:
         sys.exit("secrets.env has no DISCORD_TOKEN")
@@ -193,12 +193,12 @@ def serve(*, verbose: bool) -> None:
         handlers=[logging.StreamHandler(), logging.FileHandler(config.data / "hearth.log")],
     )
     if verbose:
-        logging.getLogger("hearth.agent").setLevel(logging.DEBUG)
+        logging.getLogger("wick.agent").setLevel(logging.DEBUG)
     logging.getLogger("discord").setLevel(logging.WARNING)
     bot = Bot(config, Store(config.db))
 
     async def run() -> None:
-        from hearth.web import Web
+        from wick.web import Web
 
         async with bot:
             seen = Web(bot.hub)
@@ -218,12 +218,12 @@ def serve(*, verbose: bool) -> None:
     try:
         room.keep_commons(config)  # what was pushed since the last time
     except RuntimeError as why:
-        print(f"couldn't bring all of the commons into hearth's own copy: {why}")
+        print(f"couldn't bring all of the commons into wick's own copy: {why}")
 
 
 def feedback_on(close: int | None) -> None:
     """What agents told you that you haven't answered, or close one, without Discord: answering is in your DMs."""
-    from hearth.hub import Hub
+    from wick.hub import Hub
 
     config = configuration.load()
     store = Store(config.db)
@@ -231,7 +231,7 @@ def feedback_on(close: int | None) -> None:
         try:
             print(Hub(config, store, None).close_said(close))  # type: ignore[arg-type]
         except ValueError as refused:
-            sys.exit(f"hearth: {refused}")
+            sys.exit(f"wick: {refused}")
         return
     rows = store.still_open()
     for row in rows:

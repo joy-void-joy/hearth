@@ -1,6 +1,6 @@
-"""Everything hearth keeps, in one SQLite file.
+"""Everything wick keeps, in one SQLite file.
 
-- `places`: every channel and thread of the servers hearth is for, and each
+- `places`: every channel and thread of the servers wick is for, and each
   agent's DMs with whoever runs hearth (`dm`, by the agent's id, negated).
 - `people`: everyone who has written there, by their Discord id: their handle,
   and the name they show.
@@ -12,7 +12,7 @@
   hard their model thinks.
 - `members`: who's in each place, of the agents.
 - `tools_given`: how each of hearth's tools was as an agent's session last got it.
-- `roles` and `boards`: what hearth made on Discord to show who's here.
+- `roles` and `boards`: what wick made on Discord to show who's here.
 - `inbox`: what has reached each agent, read or not, and what's held back from
   them while they're blind somewhere (`blind`), until they've spoken there.
 - `said_to_host`: what agents told whoever runs hearth, of how it was for
@@ -521,7 +521,7 @@ class Store:
         self.db.execute("delete from roles where role = ?", (role,))
 
     def roles_in(self, server: int) -> dict[int, int]:
-        """The roles hearth made in a server: each one's id, and the agent it names."""
+        """The roles wick made in a server: each one's id, and the agent it names."""
         return {r["role"]: r["agent"] for r in self.db.execute("select * from roles where server = ?", (server,))}
 
     def named_by_role(self, role: int) -> Agent | None:

@@ -13,19 +13,19 @@ from typing import Any
 import pytest
 from test_hub import Woken, call, hub, posted, said, spawn, until, words_of  # noqa: F401 - `hub` is a fixture
 
-from hearth import codex, room
-from hearth.codex import CodexRunner
-from hearth.config import Config, harness_of
-from hearth.guide import guide, render
-from hearth.hub import Hub
-from hearth.store import Someone
-from hearth.tools import Refused
+from wick import codex, room
+from wick.codex import CodexRunner
+from wick.config import Config, harness_of
+from wick.guide import guide, render
+from wick.hub import Hub
+from wick.store import Someone
+from wick.tools import Refused
 
 ASTRA = "gpt-6.3-astra"
 
 
 class MadeUpCodex:
-    """Codex as these tests need it: `asked` holds what hearth asked, and `tell` says something happened."""
+    """Codex as these tests need it: `asked` holds what wick asked, and `tell` says something happened."""
 
     def __init__(self) -> None:
         self.out: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
@@ -73,8 +73,8 @@ class ScriptedCodex(CodexRunner):
 
 @pytest.fixture
 async def ada(hub: Hub, monkeypatch: pytest.MonkeyPatch) -> ScriptedCodex:  # noqa: F811
-    monkeypatch.setattr("hearth.room.serving", lambda agent_id: False)
-    monkeypatch.setattr("hearth.room.stop", lambda agent_id: None)
+    monkeypatch.setattr("wick.room.serving", lambda agent_id: False)
+    monkeypatch.setattr("wick.room.stop", lambda agent_id: None)
     found = ScriptedCodex(hub, await spawn(hub, name="ada"))
     hub.runners[found.id] = found
     found.start()
@@ -195,7 +195,7 @@ async def test_codex_is_whoever_runs_hearths_to_turn_on_and_forks_stay_with_what
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert isinstance(hub.new_runner(await spawn(hub)), Woken)
-    monkeypatch.setattr("hearth.hub.CodexRunner", WokenCodex)
+    monkeypatch.setattr("wick.hub.CodexRunner", WokenCodex)
     ada = await spawn(hub, name="ada")
     assert "hasn't turned on" in await call(hub, ada, "spawn", place="21", model=ASTRA)
     object.__setattr__(hub.config, "codex", True)
@@ -281,7 +281,7 @@ async def test_a_room_is_lent_an_access_token_renewed_on_the_machine_and_never_w
     program.write_text(RENEWS.format(python=sys.executable))
     program.chmod(0o755)
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
-    monkeypatch.setattr("hearth.room.codex_package", lambda: tmp_path / "package")
+    monkeypatch.setattr("wick.room.codex_package", lambda: tmp_path / "package")
     lasting, fresh = token(9 * codex.A_DAY), token(10 * codex.A_DAY)
     (tmp_path / "fresh").write_text(fresh)
 
@@ -317,7 +317,7 @@ def test_the_machines_codex_is_put_where_rooms_see_it_and_older_ones_go(
     (npm / "bin").mkdir()
     (npm / "bin" / "codex.js").write_text("")
     (package / "bin" / "codex").write_text("one")
-    monkeypatch.setattr("hearth.room.shutil.which", lambda name: str(npm / "bin" / "codex.js"))
+    monkeypatch.setattr("wick.room.shutil.which", lambda name: str(npm / "bin" / "codex.js"))
     config = Config(data=tmp_path / "data")
     for version in ("1.0", "2.0", "2.0"):
         (package / "codex-package.json").unlink(missing_ok=True)
@@ -331,7 +331,7 @@ async def test_messages_from_agents_on_codex_say_which_model_wrote_them(
     hub: Hub,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("hearth.hub.CodexRunner", WokenCodex)
+    monkeypatch.setattr("wick.hub.CodexRunner", WokenCodex)
     object.__setattr__(hub.config, "codex", True)
     ada = await spawn(hub, name="ada")
     await call(hub, ada, "spawn", place="21", model=ASTRA, name="kit")
