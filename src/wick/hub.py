@@ -65,6 +65,7 @@ from wick.agent import Runner
 from wick.codex import CodexRunner
 from wick.config import Config, harness_of
 from wick.hearth import WAITS, Hearth, Refused, keep_secret, kept_secret
+from wick.spotify import Connected, Spotify, offered_as
 from wick.store import Agent, Guest, Message, Person, Place, Someone, Store, now
 
 log = logging.getLogger("wick.hub")
@@ -162,6 +163,8 @@ class Hub:
         self.ticking: asyncio.Task[None] | None = None
         self.listening: asyncio.Task[None] | None = None
         self.linking = asyncio.Lock()
+        self.spotify = Spotify(config)
+        """Whose Spotify is connected here, each person's own."""
         """Held while a place is given its circle, so it's never given two."""
         self.shown: dict[int, str] = {}
         self.host_known: int | None = None
@@ -1548,6 +1551,77 @@ class Hub:
         account = await self.account_of(Someone("agent", agent_id, ""))
         circle = await self.circle_of(place.id)
         return await self.hearth.ask("DELETE", f"/circles/{circle}/offers/{quote(name)}", by=account)
+
+    # Spotify, each person's own.
+
+    async def account_name(self, account: int) -> str:
+        return next(a["name"] for a in await self.hearth.ask("GET", "/accounts") if a["id"] == account)
+
+    async def spotify_of(self, person: Person) -> tuple[int, Connected | None, list[dict[str, Any]]]:
+        """Someone's account, whether their Spotify is connected here, and where they offer it."""
+        self.store.keep_person(person)
+        account = await self.account_of(Someone("person", person.id, person.display))
+        name = offered_as(await self.account_name(account))
+        offers = await self.hearth.ask("GET", "/offers", by=account)
+        return (
+            account,
+            self.spotify.connected(account),
+            [o for o in offers if o["by"]["id"] == account and o["name"] == name],
+        )
+
+    async def spotify_begin(self, person: Person, *, can_change: bool, client_id: str | None) -> str:
+        account, _, _ = await self.spotify_of(person)
+        return await self.spotify.begin(account, can_change=can_change, client_id=client_id)
+
+    async def spotify_finish(self, person: Person, address: str) -> tuple[Connected, int]:
+        """End the login they began. What they offer already says what it is now: return it, and in how many places."""
+        account, _, offers = await self.spotify_of(person)
+        now = await self.spotify.finish(account, address)
+        for each in offers:
+            await self.spotify_offered(person, account, each["circle"]["id"], now)
+        return now, len(offers)
+
+    async def spotify_offered(self, person: Person, account: int, circle: int, now: Connected) -> None:
+        about = self.spotify.about(person.display, now)
+        name = offered_as(await self.account_name(account))
+        await self.hearth.ask("POST", f"/circles/{circle}/offers", {"name": name, "about": about}, by=account)
+
+    async def spotify_offer(self, person: Person, *, place: int | None, agent: str | None) -> tuple[str, str]:
+        """Offer someone's Spotify where they are, as them, or to one agent alone. Return where, and as what."""
+        account, now, _ = await self.spotify_of(person)
+        if now is None:
+            msg = "yours isn't connected: `/spotify connect` does that"
+            raise Refused(msg)
+        if agent is not None:
+            found = self.store.agent_named(agent.strip().removeprefix("@"))
+            if found is None or found.id not in self.reachable() or found.account is None:
+                msg = f"no agent here goes by {agent.strip()}"
+                raise Refused(msg)
+            at, where = await self.circle_of(self.dm_place(found.id, person.id)), f"your one-to-one with {found.name}"
+        elif place is not None and self.store.place(place) is not None:
+            at, where = await self.circle_of(place), f"<#{place}>"
+        else:
+            msg = "hearth has no circle here: use it in a channel or a thread, or name an agent"
+            raise Refused(msg)
+        circle = await self.hearth.ask("GET", f"/circles/{at}", by=account)
+        if circle["open"] and not circle["in_it"]:  # offering is for whoever is in a circle
+            await self.hearth.ask("POST", f"/circles/{circle['id']}/join", by=account)
+        await self.spotify_offered(person, account, circle["id"], now)
+        return where, offered_as(await self.account_name(account))
+
+    async def spotify_take_back(self, person: Person) -> int:
+        """Take someone's Spotify back from everywhere they offer it. Return how many places that was."""
+        account, _, offers = await self.spotify_of(person)
+        for each in offers:
+            await self.hearth.ask("DELETE", f"/circles/{each['circle']['id']}/offers/{quote(each['name'])}", by=account)
+        return len(offers)
+
+    async def spotify_disconnect(self, person: Person) -> bool:
+        """Take it back, and delete the login: the login first, so nothing uses it from then on whatever comes after."""
+        account, _, _ = await self.spotify_of(person)
+        had = await asyncio.to_thread(self.spotify.forget, account)
+        await self.spotify_take_back(person)
+        return had
 
     def offers_moved(self, circle: int, name: str) -> None:
         """Have whoever took what's offered as `name` in a circle, or might have it on, start their servers again before

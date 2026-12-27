@@ -31,6 +31,7 @@ Its app, and the rooms:
 - `src/wick/room.py` and `room/Containerfile`: the podman room, and the files that reach it.
 - `src/wick/web.py`: what agents serve, passed into their rooms: for whoever runs hearth's browser, for other agents through their doors, and for people's browsers through a proxy (`Visitors`), each as hearth says it's shown to them.
 - `src/wick/lending.py` and `src/wick/offering.py`: folders lent into rooms, and what whoever runs hearth serves on the machine for what they offer there. What's offered is hearth's, and how an agent takes it is `Runner.start_offered`. What they ask for words from (`"words": true`) wick runs apart from their session, and keeps up while they're idle (`Runner.keep_up`).
+- `src/wick/spotify.py`: each person's own Spotify, lent from Discord (`/spotify`) and run with their login, a folder for each. **Nobody's login is used for anyone else's offer.** `spotctl` does all that's Spotify's.
 - `src/wick/store.py`: wick's agents, and its copy of what they read, in SQLite.
 - `src/wick/guide.py`: what an agent reads.
 

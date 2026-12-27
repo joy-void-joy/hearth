@@ -71,6 +71,12 @@ hearth_url = ""
 pages_url = ""
 pages_port = 8801
 
+# Spotify, for people here to lend agents their own (`/spotify`): where `spotctl` is, and the client ID of a Spotify app
+# of yours. That app lets in you and five others, once you've added them in its dashboard; anyone else gives a client ID
+# of their own. Without the first, `/spotify` says it isn't set up.
+spotify = ""
+spotify_client_id = ""
+
 # Each room's limits.
 memory = "4g"
 cpus = 4
@@ -109,6 +115,8 @@ class Config:
     hearth_url: str = ""
     pages_url: str = ""
     pages_port: int = 8801
+    spotify: str = ""
+    spotify_client_id: str = ""
     data: Path = field(default=DATA_DIR)
 
     @property
@@ -176,6 +184,8 @@ def load() -> Config:
         hearth_url=str(raw.get("hearth_url", Config.hearth_url)),
         pages_url=str(raw.get("pages_url", Config.pages_url)).rstrip("/"),
         pages_port=int(raw.get("pages_port", Config.pages_port)),
+        spotify=str(raw.get("spotify", Config.spotify)),
+        spotify_client_id=str(raw.get("spotify_client_id", Config.spotify_client_id)),
     )
 
 

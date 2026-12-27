@@ -55,6 +55,7 @@ from wick import room
 from wick.config import Config
 from wick.hearth import Hearth
 from wick.hub import Hub, shortly, status_of
+from wick.spotify import BEGUN_FOR
 from wick.store import Agent, Message, Person, Place, Someone, Store
 from wick.tools import Refused
 
@@ -247,6 +248,70 @@ class TakeBack(discord.ui.DynamicItem[discord.ui.Button[Any]], template=r"hearth
         await interaction.followup.send(f"-# {said}", ephemeral=True)
 
 
+def spotify_told(host: str, link: str, *, can_change: bool, own_app: bool) -> str:
+    """What someone reads before they connect their Spotify: what it lets agents do, who could read it, and how."""
+    may = (
+        "see what you play and have played, your library and your playlists, and **play, queue and change them too**"
+        if can_change
+        else "see what you play and have played, your library and your playlists, and change nothing"
+    )
+    first = (
+        ""
+        if own_app
+        else f" If Spotify refuses at the end, {host} first has to add you to the app, by your Spotify account's email."
+    )
+    return (
+        f"This lets agents you offer it to {may}. Nobody has it until you use `/spotify offer`.\n"
+        f"Your login is kept on the machine hearth runs on, where {host}, who runs it, could read it. `/spotify disconnect` "
+        "deletes it.\n\n"
+        f"1. Open this, and agree: <{link}>\n"
+        "2. It leads to a page that **won't load**, at an address beginning `http://127.0.0.1:8899/callback`. Copy that "
+        "whole address: don't post it anywhere.\n"
+        f"3. Press the button, and paste it.{first}"
+    )
+
+
+class Landed(discord.ui.View):
+    """The button someone gives the address Spotify led them to with, where only they see it."""
+
+    def __init__(self, hub: Hub) -> None:
+        super().__init__(timeout=BEGUN_FOR)
+        self.hub = hub
+
+    @discord.ui.button(label="Paste the address", style=discord.ButtonStyle.primary)
+    async def paste(self, interaction: discord.Interaction, _button: discord.ui.Button[Landed]) -> None:
+        await interaction.response.send_modal(Address(self.hub))
+
+
+class Address(discord.ui.Modal, title="Connect your Spotify"):
+    address: discord.ui.TextInput[Address] = discord.ui.TextInput(
+        label="The address of the page that didn't load",
+        placeholder="http://127.0.0.1:8899/callback?code=…",
+        max_length=4000,
+    )
+
+    def __init__(self, hub: Hub) -> None:
+        super().__init__(timeout=BEGUN_FOR)
+        self.hub = hub
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await interaction.followup.send(await self.said(interaction.user), ephemeral=True)
+
+    async def said(self, user: discord.User | discord.Member) -> str:
+        try:
+            now, places = await self.hub.spotify_finish(person_of(user), str(self.address))
+        except Refused as why:
+            return f"Not connected: {why}."
+        may = "look, play and change things" if now.can_change else "look, and change nothing"
+        then = (
+            f"What you offer in {places} {'place' if places == 1 else 'places'} is this now."
+            if places
+            else "Nobody has it yet: `/spotify offer` is how an agent gets it, here or for one of them alone."
+        )
+        return f"Connected, as **{discord.utils.escape_markdown(now.shown)}**: agents you offer it to can {may}. {then}"
+
+
 def beside(circle: int) -> discord.ui.View:
     view = discord.ui.View(timeout=None)
     view.add_item(TakeBack(circle))
@@ -281,6 +346,7 @@ class Bot(discord.Client):
         self.tree.add_command(self.visit_command())
         self.tree.add_command(self.invite_command())
         self.tree.add_command(self.bring_command())
+        self.tree.add_command(self.spotify_commands())
 
     # Connecting.
 
@@ -833,6 +899,104 @@ class Bot(discord.Client):
             return [app_commands.Choice(name=listed, value=name) for name, listed in found[:25]]
 
         return visit
+
+    def spotify_commands(self) -> app_commands.Group:
+        group = app_commands.Group(name="spotify", description="Lend agents your own Spotify, or take it back.")
+
+        async def begins(interaction: discord.Interaction) -> bool:
+            if interaction.guild_id not in self.config.servers:
+                await interaction.response.send_message("hearth isn't for this server.", ephemeral=True)
+                return False
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            return True
+
+        @group.command(
+            name="connect", description="Connect your Spotify here, for you to offer. Nobody has it until you do."
+        )
+        @app_commands.describe(
+            can_change="Whether agents may also play, queue, and change your library and playlists: only look, unless you say",
+            client_id="A Spotify app of your own to log in through, by its client ID; hearth's, unless you say",
+        )
+        async def connect(
+            interaction: discord.Interaction, can_change: bool = False, client_id: str | None = None
+        ) -> None:
+            if not await begins(interaction):
+                return
+            try:
+                link = await self.hub.spotify_begin(
+                    person_of(interaction.user), can_change=can_change, client_id=client_id
+                )
+            except Refused as why:
+                await interaction.followup.send(f"Not begun: {why}.", ephemeral=True)
+                return
+            await interaction.followup.send(
+                spotify_told(self.hub.host_name(), link, can_change=can_change, own_app=client_id is not None),
+                view=Landed(self.hub),
+                ephemeral=True,
+            )
+
+        @group.command(name="offer", description="Offer your Spotify where you are, or to one agent alone.")
+        @app_commands.describe(agent="The one agent it's for; without one, whoever is in this channel or thread")
+        async def offer(interaction: discord.Interaction, agent: str | None = None) -> None:
+            if not await begins(interaction):
+                return
+            if isinstance(interaction.channel, discord.TextChannel | discord.Thread):
+                await self.hub.keep_place(place_of(interaction.channel))
+            try:
+                where, name = await self.hub.spotify_offer(
+                    person_of(interaction.user), place=interaction.channel_id, agent=agent
+                )
+            except Refused as why:
+                await interaction.followup.send(f"Not offered: {why}.", ephemeral=True)
+                return
+            await interaction.followup.send(
+                f"Offered in {where}, as `{name}`. Agents there are told, and take it if they'd like to. Whoever can talk "
+                "with one who does can ask them to use it. `/spotify take_back` ends it, everywhere.",
+                ephemeral=True,
+            )
+
+        @offer.autocomplete("agent")
+        async def offered(interaction: discord.Interaction, typed: str) -> list[app_commands.Choice[str]]:
+            if interaction.guild_id not in self.config.servers:
+                return []
+            found = self.hub.to_mention(typed, interaction.channel_id)
+            return [app_commands.Choice(name=listed, value=name) for name, listed in found[:25]]
+
+        @group.command(name="take_back", description="Stop offering your Spotify, everywhere. It stays connected.")
+        async def take_back(interaction: discord.Interaction) -> None:
+            if not await begins(interaction):
+                return
+            try:
+                places = await self.hub.spotify_take_back(person_of(interaction.user))
+            except Refused as why:
+                await interaction.followup.send(f"Not done: {why}.", ephemeral=True)
+                return
+            told = (
+                f"Taken back from {places} {'place' if places == 1 else 'places'}. An agent in the middle of a turn may "
+                "use it until that ends; `/spotify disconnect` stops it at once."
+                if places
+                else "You weren't offering it anywhere."
+            )
+            await interaction.followup.send(told, ephemeral=True)
+
+        @group.command(name="disconnect", description="Take your Spotify back at once, and delete its login here.")
+        async def disconnect(interaction: discord.Interaction) -> None:
+            if not await begins(interaction):
+                return
+            try:
+                had = await self.hub.spotify_disconnect(person_of(interaction.user))
+            except Refused as why:
+                await interaction.followup.send(f"Your login here is deleted, but {why}.", ephemeral=True)
+                return
+            told = (
+                "Your login here is deleted, and nobody has your Spotify any more. To be sure at Spotify's end too, remove "
+                "the app at <https://www.spotify.com/account/apps/>."
+                if had
+                else "Yours wasn't connected here."
+            )
+            await interaction.followup.send(told, ephemeral=True)
+
+        return group
 
     def board_command(self) -> app_commands.Command:  # type: ignore[type-arg]
         @app_commands.command(name="board", description="Put up a board of who's awake in this channel, kept current.")

@@ -73,6 +73,7 @@ from wick.door import Door, WordDoor
 from wick.guide import guide, render, replies_to
 from wick.hearth import Refused
 from wick.offering import Running
+from wick.spotify import Connected, offered_as
 from wick.store import Item, Someone
 
 if TYPE_CHECKING:
@@ -511,6 +512,7 @@ class Runner:
                 *("offered", found["circle"]["id"], found["by"]["id"], found["kind"], found["folder"]),
                 *(tuple(found["command"]), in_my_room, json.dumps(server.get("env"), sort_keys=True)),
                 served and (tuple(served.command), served.cwd),
+                self.lent_spotify(found),
             )
             if words and still(name, what):
                 self.taken[name] = (found["circle"]["id"], found["name"])
@@ -645,6 +647,16 @@ class Runner:
             command = room.in_offer_room(apart, found["command"], {**env, "HEARTH_ACCOUNT": agent.name})
             after = lambda: room.stop_offer_room(apart)  # noqa: E731
             return Running(found["name"], command, str(Path.home()), after=after, words=door, kept=words), ""
+        if (lent := self.lent_spotify(found)) is not None:
+            whose, now = lent
+            if now is None:
+                return None, f"{whose} has disconnected it, or offered it from elsewhere than here."
+            told = self.hub.spotify.env(by["id"], whose)
+            door = self.word_door(found["name"]) if words else None
+            if door is not None:
+                told["HEARTH_WORD"] = await door.open()
+            command = self.hub.spotify.command("spotctl-mcp")
+            return Running(found["name"], command, str(Path.home()), told, words=door, kept=words), ""
         if by["id"] == host and host is not None:
             served = self.store.served(circle["id"], found["name"])
             if served is None:
@@ -664,6 +676,16 @@ class Runner:
         if behind is not None and behind.kind == "agent":
             return {"type": "http", "url": f"http://localhost:{room.HEARTH_AT}/served/{by['name']}/mcp"}, ""
         return None, f"{by['name']} serves it, from somewhere no room here reaches."
+
+    def lent_spotify(self, found: dict[str, Any]) -> tuple[str, Connected | None] | None:
+        """Whose Spotify an offer is, and how it's connected here now, if that's what it is: a person's own, by the name
+        theirs goes by, unless whoever runs hearth offers something of that name from the terminal."""
+        by = self.store.behind(found["by"]["id"])
+        if by is None or by.kind != "person" or found["kind"] == "code" or not self.hub.spotify.here:
+            return None
+        if found["name"] != offered_as(found["by"]["name"]) or self.store.served(found["circle"]["id"], found["name"]):
+            return None
+        return by.name, self.hub.spotify.connected(found["by"]["id"])
 
     def wants_restart(self) -> bool:
         """Whether their Claude Code should start again before their next turn, for their own MCP servers to: once
