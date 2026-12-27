@@ -239,6 +239,9 @@ class Heeding:
     debounce: float = 0.0
     asleep_to_words: tuple[str, ...] = ()
     """What of their own, by what it calls itself, has words that reach them without waking them."""
+    words_from: tuple[tuple[int, str, int], ...] = ()
+    """What others serve and offer that may have a word for them, as they asked: each one's circle, its name, and who
+    offered it as they asked, so whoever offers something else by that name later has none for them."""
 
 
 @dataclass(frozen=True)
@@ -286,6 +289,18 @@ OWN = {"login", "files", "heeding", "kept", "word"}
 """The events that say something more."""
 GITS_OWN = re.compile(r"\.git([ .:\\].*)?|git~\d.*", re.DOTALL)
 """What some machine or other takes for git's own folder."""
+
+
+def a_word(text: str) -> str:
+    """What a word says, as it's kept, or why it won't do."""
+    said = text.replace("\0", "").strip()
+    if not said:
+        msg = "a word has something in it"
+        raise Refused(msg, 422)
+    if len(said) > WORD_AT_MOST:
+        msg = f"a word is {WORD_AT_MOST:,} characters at most, and this is {len(said):,}: put the rest in a file"
+        raise Refused(msg, 413)
+    return said
 
 
 def unseen(character: str) -> bool:
@@ -400,7 +415,8 @@ class World:
             elif rest == "heeding.json":
                 quiet = {int(k): v for k, v in data["quiet"].items()}
                 lists = {k: tuple(data.get(k, ())) for k in ("asleep_to", "asleep_in", "asleep_to_words")}
-                self._keep(Heeding(**{**data, "quiet": quiet, **lists}))
+                words_from = tuple((int(c), str(name), int(by)) for c, name, by in data.get("words_from", ()))
+                self._keep(Heeding(**{**data, "quiet": quiet, **lists, "words_from": words_from}))
             elif rest == "unsaid.json":
                 self._keep(Unsaid(who=data["who"], kept=tuple(data["kept"])))
             else:
@@ -775,8 +791,8 @@ class World:
     def reached(self, event: Event) -> set[int]:
         """Whom something reaches, rather than only being there for them to read: those in the circle where it's said,
         and whoever it names or answers, where they read it; whose message is reacted to; whoever is brought into a
-        circle, or asked about their words, or answered; whoever something of their own has a word for. Never whoever did
-        it, but for that word, nor anyone who has ended."""
+        circle, or asked about their words, or answered; whoever something of their own, or something they took, has a
+        word for. Never whoever did it, but for a word from their own, nor anyone who has ended."""
         if event.what == "word":
             whom = self.accounts.get(event.whom or 0)
             return {whom.id} if whom is not None and whom.ended is None else set()
@@ -815,8 +831,11 @@ class World:
             return False
         if event.what in {"opened", "brought", "may_quote", "let_quote"}:
             return True
-        if event.what == "word":
-            return event.paths[0] not in (self.heeding.get(who) or Heeding(who)).asleep_to_words
+        if event.what == "word":  # from what someone else serves, it's as theirs, though they asked for it to come
+            heeding = self.heeding.get(who) or Heeding(who)
+            if event.who != who and (event.who in heeding.asleep_to or event.who in heeding.quiet):
+                return False
+            return event.paths[0] not in heeding.asleep_to_words
         message = self.messages.get(event.message or 0)
         if message is None or event.what not in {"said", "edited"}:
             return False
@@ -837,6 +856,7 @@ class World:
         asleep_in: Sequence[int] | None = None,
         debounce: float | None = None,
         asleep_to_words: Sequence[str] | None = None,
+        words_from: Sequence[tuple[int, str]] | None = None,
     ) -> tuple[Heeding, list[int]]:
         """Change how what's told reaches someone: each part given says all of that part. Return how it is now, and
         what waited that comes now: the words of those no longer quieted, said while they were."""
@@ -859,6 +879,18 @@ class World:
                     msg = f"`{odd[0]}` isn't what anything with a word for you calls itself: {THING.pattern}"
                     raise Refused(msg, 422)
                 new = replace(new, asleep_to_words=tuple(sorted({str(w) for w in asleep_to_words})))
+            if words_from is not None:
+                asked = set()
+                for circle, name in words_from:
+                    offer = self.offered_in(circle).get(name) if self.sees_files(who, ("circle", circle)) else None
+                    if offer is None:
+                        msg = f"nothing is offered as {name} there"
+                        raise Refused(msg, 404)
+                    if offer.folder is not None:
+                        msg = f"{name} is code, which you run yourself: its words are yours, through `/me/word`"
+                        raise Refused(msg, 422)
+                    asked.add((circle, name, offer.by))
+                new = replace(new, words_from=tuple(sorted(asked)))
             if new == was:
                 return new, []
             lifted = [f"{a}:{n}" for a, n in was.quiet.items() if a not in new.quiet]
@@ -1306,19 +1338,36 @@ class World:
             if not THING.fullmatch(given):
                 msg = f"`{given}` won't do as what something with a word for you is called: {THING.pattern}"
                 raise Refused(msg, 422)
-            said = text.replace("\0", "").strip()
-            if not said:
-                msg = "a word has something in it"
-                raise Refused(msg, 422)
-            if len(said) > WORD_AT_MOST:
-                msg = (
-                    f"a word is {WORD_AT_MOST:,} characters at most, and this is {len(said):,}: put the rest in a file"
-                )
-                raise Refused(msg, 413)
+            said = a_word(text)
             if account.ended is not None:
                 msg = f"nobody is behind {account.name} now"
                 raise Refused(msg)
             return self._write("word", who=who, via=via, whom=who, note=said, paths=[given], records=[account])
+
+    def word_to(self, who: int, via: int, circle: int, name: str, text: str, *, to: int) -> Event:
+        """A word from something `who` serves and offers in a circle, for someone who took it and asked for its words
+        (`Heeding.words_from`). It's told to them alone, as a word from their own is, and says whose it is."""
+        with self.lock:
+            sees = circle in self.circles and self.sees_files(who, ("circle", circle))
+            offer = self.offered_in(circle).get(name) if sees else None
+            if offer is None:
+                msg = f"nothing is offered as {name} there"
+                raise Refused(msg, 404)
+            if offer.by != who:
+                msg = f"{name} is @{self.accounts[offer.by].name}'s, so its words are theirs to send"
+                raise Refused(msg)
+            said = a_word(text)
+            account = self.accounts[to]
+            asked = (circle, name, who) in (self.heeding.get(to) or Heeding(to)).words_from
+            if (
+                not asked
+                or offer.folder is not None
+                or account.ended is not None
+                or not self.sees_files(to, ("circle", circle))
+            ):
+                msg = f"@{account.name} hasn't asked for words from {name}: they come only to who does"
+                raise Refused(msg)
+            return self._write("word", who=who, via=via, whom=to, note=said, paths=[name], records=[account])
 
     def ask(self, who: int, via: int, given: int | str) -> None:
         """Ask those in a closed circle to be let in. Whether there is one by that name isn't said, nor shown by

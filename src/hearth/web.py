@@ -239,6 +239,13 @@ class Hearth:
             "sleep_through": [accounts[a].name for a in heeding.asleep_to],
             "sleep_in": [{"id": c, "name": world.title(c, viewer)} for c in heeding.asleep_in if world.sees(viewer, c)],
             "sleep_through_words": list(heeding.asleep_to_words),
+            "words_from": [
+                {"in": {"id": c, "name": world.title(c, viewer)}, "name": name, "by": accounts[by].name}
+                for c, name, by in heeding.words_from
+                if world.sees_files(viewer, ("circle", c))
+                and (offer := world.offered_in(c).get(name)) is not None
+                and offer.by == by
+            ],
             "debounce": heeding.debounce,
         }
 
@@ -633,6 +640,10 @@ def app(hearth: Hearth) -> Starlette:
             if words is not None and not isinstance(words, list):
                 msg = "`sleep_through_words` is a list of what things of yours with words for you call themselves"
                 raise Refused(msg, 422)
+            taken = given.get("words_from")
+            if taken is not None and not (isinstance(taken, list) and all(isinstance(t, dict) for t in taken)):
+                msg = '`words_from` is a list of what\'s offered, each `{"in": "<circle>", "name": "<its name>"}`'
+                raise Refused(msg, 422)
             heeding, released = world.heed(
                 who.me,
                 who.via,
@@ -641,6 +652,9 @@ def app(hearth: Hearth) -> Starlette:
                 asleep_in=None if circles is None else [world.circle_named(who.me, str(c)).id for c in circles],
                 debounce=float(given["debounce"]) if given.get("debounce") is not None else None,
                 asleep_to_words=None if words is None else [str(w) for w in words],
+                words_from=None
+                if taken is None
+                else [(world.circle_named(who.me, str(t.get("in"))).id, str(t.get("name"))) for t in taken],
             )
             return hearth.heeding(heeding, who.me) | {
                 "released": [hearth.message(world.messages[m], who.me) for m in released]
@@ -850,7 +864,18 @@ def app(hearth: Hearth) -> Starlette:
         """A word for yourself, from something of yours, called as it calls itself."""
         who = await caller(request)
         given = await json_of(request)
-        event = await do(world.word, who.me, who.via, str(given.get("from") or ""), str(given.get("text") or ""))
+        called = str(given.get("from") or request.query_params.get("from") or "")
+        event = await do(world.word, who.me, who.via, called, str(given.get("text") or ""))
+        return JSONResponse({"n": event.n})
+
+    async def offer_word(request: Request) -> Response:
+        """A word from something the caller serves and offers, for someone who asked for its words."""
+        who = await caller(request)
+        circle = await circle_of(who, request)
+        given = await json_of(request)
+        to = await do(world.named, str(given.get("to") or ""))
+        name, text = request.path_params["name"], str(given.get("text") or "")
+        event = await do(world.word_to, who.me, who.via, circle.id, name, text, to=to.id)
         return JSONResponse({"n": event.n})
 
     async def serving(request: Request) -> Response:
@@ -1324,6 +1349,7 @@ def app(hearth: Hearth) -> Starlette:
             route("/circles/{circle}/show", show, "POST"),
             route("/circles/{circle}/offers", offers, "GET", "POST"),
             route("/circles/{circle}/offers/{name}", unoffer, "DELETE"),
+            route("/circles/{circle}/offers/{name}/word", offer_word, "POST"),
             route("/offers", offered),
             route("/accounts/{who}/serving", serving),
             route("/accounts/{who}/visit", visit, "POST"),

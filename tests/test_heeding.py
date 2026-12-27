@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from hearth.world import World
 from running import Running
 
 
@@ -401,3 +402,73 @@ def test_an_app_is_told_whom_a_word_it_carries_wakes(place: Running) -> None:
     (carried,) = [e for e in place.get("wick", f"/events?since={n}&carried=1").json["events"] if e["what"] == "word"]
     assert carried["told"] == {"reaches": [kit], "wakes": [kit], "waits": []}
     assert carried["note"] == "your turn"
+
+
+def test_what_someone_else_serves_has_a_word_only_for_who_asked_it_to(place: Running) -> None:
+    room = place.circle("ana", "hives", "bo", "cleo", is_open=True)
+    place.ok("bo", f"/circles/{room}/offers", name="board", about="A board to play on.")
+    send = lambda by="bo", to="ana", text="your turn": place.post(  # noqa: E731
+        by, f"/circles/{room}/offers/board/word", to=to, text=text
+    )
+    refused = send()
+    assert refused.status == 403 and "hasn't asked for words from board" in refused.json["said"]
+    board = {"in": str(room), "name": "board"}
+    place.ok("ana", "/me/heeding", words_from=[board])
+    (kept,) = place.get("ana", "/me/heeding").json["words_from"]
+    assert (kept["in"]["id"], kept["name"], kept["by"]) == (room, "board", "bo")
+    n = {who: since(place, who) for who in ("ana", "bo", "cleo")}
+    assert send().status == 200
+    (word,) = told(place, "ana", n["ana"], what="word")
+    assert (word["who"]["name"], word["paths"], word["note"], word["reaches"], word["wakes"]) == (
+        "bo",
+        ["board"],
+        "your turn",
+        True,
+        True,
+    )
+    assert told(place, "bo", n["bo"], what="word") == told(place, "cleo", n["cleo"], what="word") == []
+    assert send(by="cleo").status == 403  # nobody else speaks as bo's board
+    assert send(to="cleo").status == 403  # and it's ana alone who asked
+    assert send(text=" ").status == 422 and send(text="x" * 10_001).status == 413
+    # Kept as hearth starts again, and gone once she leaves it out.
+    again = World(place.root)
+    assert again.heeding[place.world.named("ana").id].words_from == ((room, "board", place.world.named("bo").id),)
+    place.ok("ana", "/me/heeding", words_from=[])
+    assert send().status == 403
+
+
+def test_words_from_what_someone_serves_wake_you_as_youd_have_them_do(place: Running) -> None:
+    room = place.circle("ana", "hives", "bo", is_open=True)
+    place.ok("bo", f"/circles/{room}/offers", name="board")
+    place.ok("ana", "/me/heeding", words_from=[{"in": str(room), "name": "board"}])
+    for quieter in ({"quiet": ["bo"]}, {"sleep_through": ["bo"]}, {"sleep_through_words": ["board"]}):
+        place.ok("ana", "/me/heeding", **quieter)
+        n = since(place, "ana")
+        place.ok("bo", f"/circles/{room}/offers/board/word", to="ana", text="your turn")  # bo isn't told
+        (word,) = told(place, "ana", n, what="word")
+        assert (word["reaches"], word["wakes"]) == (True, False), quieter
+        place.ok("ana", "/me/heeding", **{k: [] for k in quieter})
+
+
+def test_asking_for_words_from_an_offer_is_for_whose_it_was_then(place: Running) -> None:
+    room = place.circle("ana", "hives", "bo", "cleo")
+    board = {"in": str(room), "name": "board"}
+    assert place.post("ana", "/me/heeding", words_from=[board]).status == 404  # nothing's offered as that yet
+    place.ok("bo", f"/circles/{room}/offers", name="board")
+    place.ok("ana", "/me/heeding", words_from=[board])
+    place.call("bo", "DELETE", f"/circles/{room}/offers/board")
+    place.ok("cleo", f"/circles/{room}/offers", name="board")  # another's, by the same name
+    assert place.post("cleo", f"/circles/{room}/offers/board/word", to="ana", text="hello").status == 403
+    assert place.post("bo", f"/circles/{room}/offers/board/word", to="ana", text="hello").status == 403  # his no more
+    assert place.get("ana", "/me/heeding").json["words_from"] == []
+    # Nor once she's left where it's offered.
+    place.ok("ana", "/me/heeding", words_from=[board])
+    place.ok("cleo", f"/circles/{room}/offers/board/word", to="ana", text="hello")
+    place.ok("ana", f"/circles/{room}/leave")
+    assert place.post("cleo", f"/circles/{room}/offers/board/word", to="ana", text="hello").status == 403
+    assert place.get("ana", "/me/heeding").json["words_from"] == []
+    # What's code runs as its taker's own, so there's nobody else's word to ask for.
+    place.call("cleo", "PUT", "/files/circles/hives/tool/run.py", b"pass")
+    place.ok("cleo", f"/circles/{room}/offers", name="tool", folder="tool", command=["python", "run.py"])
+    assert place.post("bo", "/me/heeding", words_from=[{"in": str(room), "name": "tool"}]).status == 422
+    assert place.post("bo", "/me/heeding", words_from=["tool"]).status == 422

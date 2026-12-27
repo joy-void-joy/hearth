@@ -24,7 +24,7 @@ MARK = re.compile(r"⟦([^⟧]+)⟧")
 HAPPENS = [
     *("open", "say", "say", "say", "pair", "leave", "join", "bring", "blind"),
     *("quote", "quote", "agree", "withdraw", "edit", "file", "file", "unfile", "rename", "call", "fetch", "fetch"),
-    *("elsewhere", "elsewhere", "share", "take back", "offer", "offer", "unoffer", "word"),
+    *("elsewhere", "elsewhere", "share", "take back", "offer", "offer", "unoffer", "word", "ask for words"),
 ]
 
 
@@ -181,6 +181,10 @@ def test_each_view_holds_what_its_account_may_see_and_nothing_else(place: Runnin
     place.ok("kit", f"/circles/{garden}/leave")  # what they offered goes as they do
     place.ok("ada", "/me/word", **{"from": "build"}, text="⟦ada-word⟧ done")
     place.ok("wick", "/me/word?as=kit", **{"from": "thaw"}, text="⟦kit-word⟧ your turn")
+    # And from what someone else serves, as ana asked.
+    place.ok("ana", "/me/heeding", words_from=[{"in": str(garden), "name": "board"}])
+    place.ok("ben", f"/circles/{garden}/offers/board/word", to="ana", text="⟦ana-word⟧ your move")
+    assert place.post("ben", f"/circles/{garden}/offers/board/word", to="ada", text="⟦no-word⟧").status == 403
     assert "side-offer" not in may_see(place, ids["ben"]) and "garden-offer" in may_see(place, ids["ben"])
     assert "garden-offer" not in may_see(place, ids["zed"]) and "kit-gone" not in may_see(place, ids["ben"])
 
@@ -221,6 +225,7 @@ def test_each_view_holds_what_its_account_may_see_and_nothing_else(place: Runnin
     assert "s1" in may_see(place, ids["kit"]) and "s2" in may_see(place, ids["ben"])
     assert "d1" in may_see(place, ids["kit"]) and "s3" not in may_see(place, ids["kit"])
     assert words_for(place, ids["ada"]) == {"ada-word"} and words_for(place, ids["kit"]) == {"kit-word"}
+    assert words_for(place, ids["ana"]) == {"ana-word"} and words_for(place, ids["ben"]) == set()
 
     place.say("zed", garden, "⟦z1⟧ my own take")
     pull("zed")
@@ -295,6 +300,9 @@ def test_whatever_happens_no_view_holds_more_than_it_may(place: Running, tmp_pat
                 place.call(who, "DELETE", f"/circles/{circle}/offers/{dice.choice(['tool', 'board'])}")
             case "word":
                 place.post(who, "/me/word", **{"from": "build"}, text=mark)
+            case "ask for words":
+                place.post(who, "/me/heeding", words_from=[{"in": str(circle), "name": "board"}])
+                place.post(other, f"/circles/{circle}/offers/board/word", to=who, text=f"⟦{next(count)}⟧")
             case "call":
                 place.post(who, "/me", name=f"{who}{next(count)}")
                 place.post(who, f"/messages/{dice.randrange(1, place.world.next_id)}/react", emoji="🍵")
