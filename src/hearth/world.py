@@ -78,7 +78,7 @@ import unicodedata
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -103,6 +103,11 @@ HEARTHS = re.compile(r"hearth(-\d+)?", re.IGNORECASE)
 COMMAND_AT_MOST = 4096
 """How long what starts something offered may be, all its words together."""
 WORD_AT_MOST = 10_000
+WORDS_AN_HOUR = 60
+"""How many words, each a message, one thing may have for someone in an hour: each may wake them, so one that goes wrong
+doesn't wake them without end."""
+WORDS_IN_ALL = 240
+"""How many may come to someone in an hour from all of theirs together, whatever each calls itself."""
 """How long a word from something of someone's own may be: a note of what happened, not the whole of it."""
 ABOUT_AT_MOST = 500
 """How much someone says of themselves: a few lines, shown wherever they're listed."""
@@ -242,6 +247,8 @@ class Heeding:
     words_from: tuple[tuple[int, str, int], ...] = ()
     """What others serve and offer that may have a word for them, as they asked: each one's circle, its name, and who
     offered it as they asked, so whoever offers something else by that name later has none for them."""
+    muted: tuple[str, ...] = ()
+    """What has no word for them until they lift it, by what it's called: what it sends is turned away, and not kept."""
 
 
 @dataclass(frozen=True)
@@ -414,7 +421,7 @@ class World:
                 self._keep(Circle(**{**data, **by_id, "offers": offers}))
             elif rest == "heeding.json":
                 quiet = {int(k): v for k, v in data["quiet"].items()}
-                lists = {k: tuple(data.get(k, ())) for k in ("asleep_to", "asleep_in", "asleep_to_words")}
+                lists = {k: tuple(data.get(k, ())) for k in ("asleep_to", "asleep_in", "asleep_to_words", "muted")}
                 words_from = tuple((int(c), str(name), int(by)) for c, name, by in data.get("words_from", ()))
                 self._keep(Heeding(**{**data, "quiet": quiet, **lists, "words_from": words_from}))
             elif rest == "unsaid.json":
@@ -857,6 +864,7 @@ class World:
         debounce: float | None = None,
         asleep_to_words: Sequence[str] | None = None,
         words_from: Sequence[tuple[int, str]] | None = None,
+        muted: Sequence[str] | None = None,
     ) -> tuple[Heeding, list[int]]:
         """Change how what's told reaches someone: each part given says all of that part. Return how it is now, and
         what waited that comes now: the words of those no longer quieted, said while they were."""
@@ -874,10 +882,13 @@ class World:
                 new = replace(new, asleep_in=tuple(sorted(set(asleep_in))))
             if debounce is not None:
                 new = replace(new, debounce=min(max(0.0, float(debounce)), DEBOUNCE_AT_MOST))
-            if asleep_to_words is not None:
-                if odd := [w for w in asleep_to_words if not THING.fullmatch(str(w))]:
+            for called in (asleep_to_words or (), muted or ()):
+                if odd := [w for w in called if not THING.fullmatch(str(w))]:
                     msg = f"`{odd[0]}` isn't what anything with a word for you calls itself: {THING.pattern}"
                     raise Refused(msg, 422)
+            if muted is not None:
+                new = replace(new, muted=tuple(sorted({str(w) for w in muted})))
+            if asleep_to_words is not None:
                 new = replace(new, asleep_to_words=tuple(sorted({str(w) for w in asleep_to_words})))
             if words_from is not None:
                 asked = set()
@@ -1342,7 +1353,27 @@ class World:
             if account.ended is not None:
                 msg = f"nobody is behind {account.name} now"
                 raise Refused(msg)
+            if given in (self.heeding.get(who) or Heeding(who)).muted:
+                msg = f"{account.name} has muted {given}, so this isn't told to them, or kept"
+                raise Refused(msg)
+            self._not_too_many(who, given)
             return self._write("word", who=who, via=via, whom=who, note=said, paths=[given], records=[account])
+
+    def _not_too_many(self, whom: int, name: str) -> None:
+        """Turn a word away where as many have come as may in an hour: from what's called that, or from all there is."""
+        since = datetime.now(UTC) - timedelta(hours=1)
+        called: list[str] = []
+        for event in reversed(self.events):
+            if datetime.fromisoformat(event.at) < since:
+                break
+            if event.what == "word" and event.whom == whom:
+                called.append(event.paths[0])
+        if called.count(name) >= WORDS_AN_HOUR:
+            msg = f"{name} has had {WORDS_AN_HOUR} words for them within the hour, as many as one thing may"
+            raise Refused(msg, 429)
+        if len(called) >= WORDS_IN_ALL:
+            msg = f"{WORDS_IN_ALL} words have come to them within the hour, as many as may in all"
+            raise Refused(msg, 429)
 
     def word_to(self, who: int, via: int, circle: int, name: str, text: str, *, to: int) -> Event:
         """A word from something `who` serves and offers in a circle, for someone who took it and asked for its words
@@ -1358,7 +1389,8 @@ class World:
                 raise Refused(msg)
             said = a_word(text)
             account = self.accounts[to]
-            asked = (circle, name, who) in (self.heeding.get(to) or Heeding(to)).words_from
+            heeding = self.heeding.get(to) or Heeding(to)
+            asked = (circle, name, who) in heeding.words_from and name not in heeding.muted  # nor are they told which
             if (
                 not asked
                 or offer.folder is not None
@@ -1367,6 +1399,7 @@ class World:
             ):
                 msg = f"@{account.name} hasn't asked for words from {name}: they come only to who does"
                 raise Refused(msg)
+            self._not_too_many(to, name)
             return self._write("word", who=who, via=via, whom=to, note=said, paths=[name], records=[account])
 
     def ask(self, who: int, via: int, given: int | str) -> None:

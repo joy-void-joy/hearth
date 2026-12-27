@@ -239,6 +239,7 @@ class Hearth:
             "sleep_through": [accounts[a].name for a in heeding.asleep_to],
             "sleep_in": [{"id": c, "name": world.title(c, viewer)} for c in heeding.asleep_in if world.sees(viewer, c)],
             "sleep_through_words": list(heeding.asleep_to_words),
+            "mute_words": list(heeding.muted),
             "words_from": [
                 {"in": {"id": c, "name": world.title(c, viewer)}, "name": name, "by": accounts[by].name}
                 for c, name, by in heeding.words_from
@@ -633,12 +634,12 @@ def app(hearth: Hearth) -> Starlette:
             return [world.named(str(n)).id for n in listed]
 
         def heed() -> dict[str, Any]:
-            circles, words = given.get("sleep_in"), given.get("sleep_through_words")
+            circles, words, muted = (given.get(k) for k in ("sleep_in", "sleep_through_words", "mute_words"))
             if circles is not None and not isinstance(circles, list):
                 msg = "`sleep_in` is a list of circles"
                 raise Refused(msg, 422)
-            if words is not None and not isinstance(words, list):
-                msg = "`sleep_through_words` is a list of what things of yours with words for you call themselves"
+            if any(each is not None and not isinstance(each, list) for each in (words, muted)):
+                msg = "`sleep_through_words`, and `mute_words`, are lists of what things with words for you are called"
                 raise Refused(msg, 422)
             taken = given.get("words_from")
             if taken is not None and not (isinstance(taken, list) and all(isinstance(t, dict) for t in taken)):
@@ -652,6 +653,7 @@ def app(hearth: Hearth) -> Starlette:
                 asleep_in=None if circles is None else [world.circle_named(who.me, str(c)).id for c in circles],
                 debounce=float(given["debounce"]) if given.get("debounce") is not None else None,
                 asleep_to_words=None if words is None else [str(w) for w in words],
+                muted=None if muted is None else [str(w) for w in muted],
                 words_from=None
                 if taken is None
                 else [(world.circle_named(who.me, str(t.get("in"))).id, str(t.get("name"))) for t in taken],

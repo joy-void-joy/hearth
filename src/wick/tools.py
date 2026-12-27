@@ -626,8 +626,33 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
     )
     async def restart_servers(_args: dict[str, Any]) -> str:
         runner.restart_servers = True
+        store.unset_marks(f"{runner.stopped} ")
         waits = " once what you've started in the background has finished" if runner.background else ""
         return f"Your own MCP servers start again before your next turn{waits}."
+
+    @tooled(
+        "stop_server",
+        "Stop an MCP server of yours at once, by its name in `~/mcp.json`, in the middle of a turn too: one that's gone wrong, say, and keeps waking you. It stays stopped, with no word for you, until you `restart_servers`.",
+        {"name": {"type": "string"}},
+        ["name"],
+    )
+    async def stop_server(args: dict[str, Any]) -> str:
+        return await runner.stop_server(str(args["name"]).strip())
+
+    @tooled(
+        "mute",
+        "Have no word reach you from something of yours, or something you took, by the name its words come from, while it goes on running. What it sends is turned away, not kept for later, and what it sent that you haven't read goes too. Each call says all of it: naming nothing lifts it. `sleep_through` lets its words come without waking you, and `stop_server` stops it altogether.",
+        {"names": {"type": "array", "items": {"type": "string"}}},
+        ["names"],
+    )
+    async def mute(args: dict[str, Any]) -> str:
+        names = sorted({str(n).strip() for n in args["names"]})
+        await hub.heed(me, mute_words=names)
+        gone = store.let_go_of_words(me, names)
+        if not names:
+            return "Nothing is muted."
+        unread = f" {gone} you hadn't read won't come." if gone else ""
+        return f"Muted: {', '.join(f'`{n}`' for n in names)}. No word from there reaches you.{unread}"
 
     @tooled(
         "debounce",
@@ -906,6 +931,8 @@ def made_for(hub: Hub, runner: Runner) -> list[SdkMcpTool[Any]]:
         offer,
         take_back_offer,
         restart_servers,
+        stop_server,
+        mute,
         carry_on,
         hand_off,
         end,

@@ -33,6 +33,10 @@ WAITS = 50
 class Refused(Exception):
     """What can't be done as asked: its words say why, and what to do instead."""
 
+    def __init__(self, why: str, status: int = 403) -> None:
+        super().__init__(why)
+        self.status = status
+
 
 class Hearth:
     def __init__(self, socket: Path, login: str) -> None:
@@ -81,7 +85,7 @@ class Hearth:
                 raise RuntimeError(msg)
             found = json.loads(told)
             if answer.status >= 400:
-                raise Refused(found["said"])
+                raise Refused(found["said"], answer.status)
             return found
 
     # Who's there.

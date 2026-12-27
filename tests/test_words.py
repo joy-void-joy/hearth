@@ -17,7 +17,8 @@ from claude_agent_sdk import create_sdk_mcp_server
 from test_hub import account, hub, items, on_hearth, spawn, until  # noqa: F401
 
 from hearth.repo import PLAIN
-from wick import offering, room
+from hearth.world import WORDS_AN_HOUR, WORDS_IN_ALL
+from wick import offering, room, tools
 from wick.agent import Runner
 from wick.door import SOCKET, WordDoor
 from wick.guide import guide, render
@@ -199,16 +200,15 @@ async def test_one_that_stops_by_itself_is_cleared_away_and_they_know(ada: Agent
     assert up(ada.pids[-1]) and len(ada.pids) == 2
 
 
-async def test_where_a_server_has_a_word_takes_nothing_else(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_where_a_server_has_a_word_takes_nothing_else(tmp_path: Path) -> None:
     given: list[str] = []
 
     async def give(text: str) -> None:
-        if text == "no":
-            msg = "nobody is behind ada now"
-            raise Refused(msg)
+        if text in {"no", "too many"}:
+            msg = "not this one"
+            raise Refused(msg, 403 if text == "no" else 429)
         given.append(text)
 
-    monkeypatch.setattr("wick.door.WORDS_AN_HOUR", 3)
     door = WordDoor(give)
     at = await door.open()
     base = at.split("/", 3)
@@ -225,8 +225,9 @@ async def test_where_a_server_has_a_word_takes_nothing_else(tmp_path: Path, monk
         assert await post(at, method="GET") == 405
         assert await post(at, {"words": "x"}) == await post(at, ["x"]) == await post(at, {"text": 3}) == 422
         assert await post(at, {"text": "no"}) == 403
-        assert [await post(at, {"text": str(n)}) for n in range(5)] == [200, 200, 200, 429, 429]
-    assert given == ["0", "1", "2"]
+        assert await post(at, {"text": "too many"}) == 429
+        assert await post(at, {"text": "yes"}) == 200
+    assert given == ["yes"]
     await door.close()
     folder = tmp_path / "a-room"
     inside = WordDoor(give, folder)
@@ -366,4 +367,66 @@ async def test_a_word_says_nobody_else_is_behind_something_of_their_own(ada: Age
 def test_the_guide_says_how_to_ask_for_words_and_that_servers_stop_otherwise() -> None:
     said = guide(host=None, warn_at=2, last_warning_at=1)
     assert "Your servers stop as you go idle" in said and '`"words": true`' in said and "HEARTH_WORD" in said
-    assert '`{"text": "your turn"}`' in said and "60 such messages an hour" in said
+    assert (
+        '`{"text": "your turn"}`' in said
+        and f"{WORDS_AN_HOUR} words an hour" in said
+        and f"together {WORDS_IN_ALL}" in said
+    )
+
+
+async def test_they_stop_one_at_once_and_it_stays_stopped_until_they_ask_for_it_again(ada: Agent) -> None:
+    await offering.offer(ada.hub, "talker", "general", ada.command)
+    call = {t.name: t.handler for t in tools.made_for(ada.hub, ada.runner)}
+    await ada.begins(talker=OFFERED)
+    ada.runner.in_turn = True  # in the middle of a turn, with something else running
+    ada.runner.background.add("a build")
+    for n in range(3):
+        await ada.says(f"again {n}")
+    await ada.hub.catch_events()
+    said = (await call["stop_server"]({"name": "talker"}))["content"][0]["text"]
+    assert not up(ada.pids[0]) and ada.runner.running == []
+    assert "`talker` is stopped." in said and "3 of its messages you hadn't read won't come" in said
+    assert ada.words() == []
+    ada.runner.in_turn = False
+    ada.runner.background.clear()
+    ada.runner.client = None
+    await ada.runner.keep_up()  # nor does it come back as wick starts, or their next session does
+    _, unstarted = await ada.begins(talker=OFFERED)
+    assert len(ada.pids) == 1 and "`talker` stays stopped, as you asked" in unstarted[0]
+    await call["restart_servers"]({})
+    assert (await ada.begins(talker=OFFERED))[1] == [] and up(ada.pids[1])
+    refused = await call["stop_server"]({"name": "tolker"})
+    assert refused["is_error"] and "yours are `talker`" in refused["content"][0]["text"]
+
+
+async def test_what_they_mute_goes_on_running_and_has_no_word_for_them(ada: Agent) -> None:
+    await offering.offer(ada.hub, "talker", "general", ada.command)
+    call = {t.name: t.handler for t in tools.made_for(ada.hub, ada.runner)}
+    await ada.begins(talker=OFFERED)
+    await ada.says("one")
+    await ada.hub.word_from(ada.id, "build", "done")
+    await ada.hub.catch_events()
+    said = (await call["mute"]({"names": ["talker"]}))["content"][0]["text"]
+    assert "Muted: `talker`" in said and "1 you hadn't read won't come" in said
+    assert "Error" in await ada.says("two")  # turned away, and it knows
+    await ada.hub.catch_events()
+    assert ada.words() == [("build", "done", True)] and up(ada.pids[0])  # and what isn't muted still has
+    await call["mute"]({"names": []})
+    await ada.says("three")
+    await ada.hub.catch_events()
+    assert ada.words()[-1] == ("talker", "three", True)
+
+
+async def test_stopping_what_someone_else_serves_ends_its_words(ada: Agent) -> None:
+    hub = ada.hub  # noqa: F811
+    kit = await spawn(hub, name="kit")
+    tomatoes = hub.store.place(21)
+    assert tomatoes is not None
+    await hub.offer(kit, tomatoes, "board", about="", folder=None, command=[])
+    await ada.begins(board=OFFERED)
+    assert len((await hub.heeding_of(ada.id))["words_from"]) == 1
+    said = await ada.runner.stop_server("board")
+    assert "out of your session from your next turn on" in said and ada.runner.wants_restart()
+    assert (await hub.heeding_of(ada.id))["words_from"] == []
+    _, unstarted = await ada.begins(board=OFFERED)
+    assert "stays stopped" in unstarted[0] and (await hub.heeding_of(ada.id))["words_from"] == []

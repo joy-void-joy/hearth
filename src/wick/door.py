@@ -22,8 +22,6 @@ import logging
 import os
 import secrets
 import socket
-import time
-from collections import deque
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -122,11 +120,6 @@ class Door:
             return web.json_response({"said": "hearth isn't answering just now: try again in a moment"}, status=503)
 
 
-WORDS_AN_HOUR = 60
-"""How many times in any hour one server may have a word, a message, for whoever took it: each may wake them, and start a
-turn, so one that goes wrong, or that someone changed, doesn't wake them without end."""
-
-
 class WordDoor:
     """Where one server an agent took has a word for them: `POST` with `{"text": "..."}`. It's told to them as from that
     server, whatever it calls itself, and nothing else opens here."""
@@ -137,7 +130,6 @@ class WordDoor:
         """Where its socket is, for a server in a room, which reaches it at a port of the room's own. Without one, it's
         on the machine's loopback, under a path nobody else is told."""
         self.runner: web.AppRunner | None = None
-        self.given: deque[float] = deque()
 
     async def open(self) -> str:
         """Open it, and return its address on the machine: in a room, it's `wick.room.WORD_AT`."""
@@ -170,18 +162,11 @@ class WordDoor:
         text = given.get("text") if isinstance(given, dict) else None
         if not isinstance(text, str):
             return web.json_response({"said": 'a word is JSON: `{"text": "your turn"}`'}, status=422)
-        now = time.monotonic()
-        while self.given and now - self.given[0] >= 3600:
-            self.given.popleft()
-        if len(self.given) >= WORDS_AN_HOUR:
-            said = f"that's {WORDS_AN_HOUR} messages in an hour, as many as one server may send whoever took it"
-            return web.json_response({"said": said}, status=429)
         try:
             await self.give(text)
         except Refused as refused:
-            return web.json_response({"said": str(refused)}, status=403)
+            return web.json_response({"said": str(refused)}, status=refused.status)
         except aiohttp.ClientError, OSError, RuntimeError:
             log.warning("hearth didn't take a word", exc_info=True)
             return web.json_response({"said": "hearth isn't answering just now: try again in a moment"}, status=503)
-        self.given.append(now)
         return web.json_response({"said": "told"})

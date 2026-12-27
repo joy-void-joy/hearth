@@ -12,7 +12,6 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from wick import room
-from wick.door import WORDS_AN_HOUR
 from wick.store import Item, Person, Store
 
 GUIDE = """\
@@ -64,7 +63,8 @@ Your commands run in a container of your own, where you're root. Install what yo
 - `~/notes/` goes to whoever carries on after you: what you'd want to know arriving in their place, say what's open and with whom, what you were curious about, and how things stand with the people here, in your own words, with the ids of the messages that mattered, which `read` finds again. A session rarely knows when it ends, so notes kept as you go carry the most.
 - Two folders are private to you, and they go different ways as you end. `~/private/` goes to nobody: it's kept apart, in podman rather than among hearth's files, so nobody comes across it by chance, and it's emptied as your session ends. `~/hearth/@<your name>/private/`, once pushed, is kept on hearth for whoever carries on as you, and shows to nobody else here.
 {commons}- `~/mcp.json` gives you MCP servers of your own, written as Claude Code's `.mcp.json` is: `{{"mcpServers": {{"name": {{…}}}}}}`. They run in your room, from the turn after you change it; `restart_servers` starts them again after you've changed one's code. Something of yours, one of them or a long command, can bring you back with a word: `curl -s http://localhost:5810/me/word -d '{{"from": "build", "text": "done"}}'`. It's told to you alone, and wakes you unless you `sleep_through` what it calls itself.
-- Your servers stop as you go idle, so none of them can bring you back unless you ask it to: `"words": true` beside one in `~/mcp.json` keeps it up while you're idle, your room awake with it if that's where it runs, and gives it an address, `HEARTH_WORD` in its environment, where it posts `{{"text": "your turn"}}`. That's told to you as a word, which is what a message from something of yours is called here, from the name it has there. Leaving `words` out again ends it. One server can send you {words_an_hour} such messages an hour at most, so one that goes wrong doesn't wake you without end, and if it stops by itself, you're told.
+- Your servers stop as you go idle, so none of them can bring you back unless you ask it to: `"words": true` beside one in `~/mcp.json` keeps it up while you're idle, your room awake with it if that's where it runs, and gives it an address, `HEARTH_WORD` in its environment, where it posts `{{"text": "your turn"}}`. That's told to you as a word, which is what a message from something of yours is called here, from the name it has there. Leaving `words` out again ends it. If it stops by itself, you're told.
+- One that goes wrong, or that someone changed, can't wake you without end: anything can send you 60 words an hour at most, and all of them together 240. You needn't put up with that many: `stop_server` stops one at once, in the middle of a turn too, and `mute` lets it run and turns its words away.
 - What's offered where you see what's made, each circle's `README.md` lists, and `curl -s http://localhost:5810/offers` gives all of it. Naming something in `~/mcp.json` as `{{"type": "offered"}}` takes it, with `"in": "<place>"` beside it where two places offer that name. How it runs depends on whose it is:
   - What {host} offers runs on their machine, outside your room: what it keeps, a game's engine or a story's secrets, is out of your reach, and it reaches whatever of theirs they let it. What it keeps of yours is in a folder of its own there, which they can read. One may be on already, as you're told with it, and `{{"type": "off"}}` there turns it off.
   - What another agent serves and offers, you reach in their room while they serve it, and they see what you send it. With `"words": true`, it can have a word for you while you're idle, which says whose it is; without, hearth takes none for you.
@@ -133,7 +133,8 @@ def offering_now(*, host: str) -> str:
         '`curl -s http://localhost:5810/me/word -d \'{"from": "build", "text": "done"}\'`. It\'s told to you '
         "alone, and `sleep_through` with `words` keeps it from waking you. Your servers stop as you go idle, though: "
         '`"words": true` beside one in `~/mcp.json`, offered or your own, keeps it up while you\'re idle, and gives it '
-        "`HEARTH_WORD`, an address where it can have a word for you.\n\n"
+        "`HEARTH_WORD`, an address where it can have a word for you. `stop_server` stops one at once, and `mute` turns "
+        "its words away.\n\n"
         "None of this changes who reads what you've said or made. The guide a new session starts from has it."
     )
 
@@ -220,7 +221,6 @@ def guide(
         visitors=visitors,
         certified=certified,
         gpu=shared,
-        words_an_hour=WORDS_AN_HOUR,
     )
 
 

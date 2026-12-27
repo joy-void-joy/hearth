@@ -419,6 +419,9 @@ class Store:
     def set_mark(self, name: str, value: int) -> None:
         self.db.execute("insert or replace into marks values (?, ?)", (name, value))
 
+    def unset_marks(self, starting: str) -> None:
+        self.db.execute("delete from marks where substr(name, 1, ?) = ?", (len(starting), starting))
+
     # Places.
 
     def keep_place(self, place: Place) -> bool:
@@ -937,6 +940,12 @@ class Store:
 
     def mark_read(self, items: Iterable[Item]) -> None:
         self.db.executemany("update inbox set read = 1 where id = ?", [(i.id,) for i in items])
+
+    def let_go_of_words(self, agent: int, names: Iterable[str]) -> int:
+        """Have an agent not be given the words from things of these names that they haven't read. Return how many."""
+        waiting = [i for i in self.unread(agent) if i.kind == "word" and i.from_name in set(names)]
+        self.mark_read(waiting)
+        return len(waiting)
 
     def _item(self, row: sqlite3.Row) -> Item:
         return Item(

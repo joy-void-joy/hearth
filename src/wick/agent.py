@@ -379,6 +379,39 @@ class Runner:
             log.warning("couldn't keep up what agent %s has words from", self.id, exc_info=True)
         self.resting = self.door.is_open
 
+    @property
+    def stopped(self) -> str:
+        """What wick's marks of the servers they stopped begin with: kept, so they stay stopped as wick starts again."""
+        return f"stopped {self.id}"
+
+    async def stop_server(self, name: str) -> str:
+        """Stop a server of theirs now, whatever turn or work is under way, until they ask for it again. Say what was done."""
+        own, _ = await asyncio.to_thread(room.own_mcp, self.hub.config, self.id)
+        running = [r for r in self.running if r.name == name]
+        if name not in own and not running:
+            have = ", ".join(f"`{n}`" for n in sorted(own.keys() | {r.name for r in self.running})) or "none"
+            msg = f"you have no server called {name}: yours are {have}"
+            raise Refused(msg)
+        self.store.set_mark(f"{self.stopped} {name}", 1)
+        self.running = [r for r in self.running if r not in running]
+        for each in running:
+            await each.stop()
+        from_others = (await self.hub.heeding_of(self.id)).get("words_from", [])
+        if any(w["name"] == name for w in from_others):
+            left = [{"in": str(w["in"]["id"]), "name": w["name"]} for w in from_others if w["name"] != name]
+            await self.hub.heed(self.id, words_from=left)
+        gone = self.store.let_go_of_words(self.id, [name])
+        if running:
+            how = f"`{name}` is stopped."
+        else:  # their Claude Code runs it, or reaches it
+            self.offers_moved = True
+            how = (
+                f"`{name}` is out of your session from your next turn on. If it runs in your room, `kill` ends it now; "
+                "if someone else serves it, it's theirs to stop, and has no more words for you."
+            )
+        unread = f" {gone} of its messages you hadn't read won't come: `/events` on hearth has them." if gone else ""
+        return f"{how}{unread} It stays that way until you `restart_servers`."
+
     async def wake_room(self) -> None:
         """Wake their room for a server of theirs that runs in it, before their Claude Code does, or without it."""
         agent = self.store.agent(self.id)
@@ -430,6 +463,12 @@ class Runner:
 
         for name, given in (on | own).items():
             if given.get("type") == "off":
+                continue
+            if self.store.mark(f"{self.stopped} {name}"):
+                unstarted.append(
+                    f"`{name}` stays stopped, as you asked: `restart_servers` starts it again, and leaving it out of "
+                    "`~/mcp.json` is how it goes for good."
+                )
                 continue
             words = given.get("words") is True
             server = {k: v for k, v in given.items() if k != "words"}

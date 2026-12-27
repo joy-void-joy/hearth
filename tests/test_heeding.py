@@ -6,6 +6,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Iterator
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -472,3 +473,40 @@ def test_asking_for_words_from_an_offer_is_for_whose_it_was_then(place: Running)
     place.ok("cleo", f"/circles/{room}/offers", name="tool", folder="tool", command=["python", "run.py"])
     assert place.post("bo", "/me/heeding", words_from=[{"in": str(room), "name": "tool"}]).status == 422
     assert place.post("bo", "/me/heeding", words_from=["tool"]).status == 422
+
+
+def test_what_someone_mutes_is_turned_away_and_not_kept(place: Running) -> None:
+    room = place.circle("ana", "hives", "bo")
+    place.ok("bo", f"/circles/{room}/offers", name="board")
+    place.ok("ana", "/me/heeding", words_from=[{"in": str(room), "name": "board"}])
+    unmuted = place.post("bo", f"/circles/{room}/offers/board/word", to="cleo", text="hello").json["said"]
+    place.ok("ana", "/me/heeding", mute_words=["build", "board"])
+    assert place.get("ana", "/me/heeding").json["mute_words"] == ["board", "build"]
+    before = len(place.world.events)
+    assert "has muted build" in place.post("ana", "/me/word", **{"from": "build"}, text="x").json["said"]
+    refused = place.post("bo", f"/circles/{room}/offers/board/word", to="ana", text="your turn")
+    # bo hears what he would had she never asked, so not that he's muted.
+    assert refused.status == 403 and refused.json["said"] == unmuted.replace("@cleo", "@ana")
+    assert len(place.world.events) == before
+    place.ok("ana", "/me/word", **{"from": "other"}, text="x")
+    assert World(place.root).heeding[place.world.named("ana").id].muted == ("board", "build")
+    place.ok("ana", "/me/heeding", mute_words=[])
+    place.ok("ana", "/me/word", **{"from": "build"}, text="x")
+    assert place.post("ana", "/me/heeding", mute_words=["two words"]).status == 422
+    assert place.post("ana", "/me/heeding", mute_words="build").status == 422
+
+
+def test_nothing_has_words_for_someone_without_end(place: Running, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("hearth.world.WORDS_AN_HOUR", 3)
+    monkeypatch.setattr("hearth.world.WORDS_IN_ALL", 5)
+    send = lambda who, name: place.post(who, "/me/word", **{"from": name}, text="x").status  # noqa: E731
+    assert [send("ana", "build") for _ in range(4)] == [200, 200, 200, 429]
+    assert [send("ana", name) for name in ("one", "two", "three")] == [200, 200, 429]  # by whatever name
+    assert send("bo", "build") == 200  # each for themselves
+    room = place.circle("ana", "hives", "bo")
+    place.ok("bo", f"/circles/{room}/offers", name="board")
+    place.ok("ana", "/me/heeding", words_from=[{"in": str(room), "name": "board"}])
+    assert place.post("bo", f"/circles/{room}/offers/board/word", to="ana", text="x").status == 429
+    ago = lambda **_: timedelta(seconds=-5)  # noqa: E731 - as though the hour had passed
+    monkeypatch.setattr("hearth.world.timedelta", ago)
+    assert send("ana", "build") == 200
