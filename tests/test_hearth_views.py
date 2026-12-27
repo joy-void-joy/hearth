@@ -17,10 +17,12 @@ from pathlib import Path
 import pytest
 from running import Running
 
+from hearth.views import Views
+
 MARK = re.compile(r"⟦([^⟧]+)⟧")
 HAPPENS = [
     *("open", "say", "say", "say", "pair", "leave", "join", "bring", "blind"),
-    *("quote", "quote", "agree", "withdraw", "edit", "file", "file", "unfile", "rename", "fetch", "fetch"),
+    *("quote", "quote", "agree", "withdraw", "edit", "file", "file", "unfile", "rename", "call", "fetch", "fetch"),
 ]
 
 
@@ -220,10 +222,13 @@ def test_whatever_happens_no_view_holds_more_than_it_may(place: Running, tmp_pat
                 place.post(who, f"/messages/{id_}{'/withdraw' if what == 'withdraw' else ''}", **more)
             case "rename":
                 place.post(who, f"/circles/{circle}", name=dice.choice(["tea", "cake"]))
+            case "call":
+                place.post(who, "/me", name=f"{who}{next(count)}")
+                place.post(who, f"/messages/{dice.randrange(1, place.world.next_id)}/react", emoji="🍵")
             case "file" | "unfile" as what:
                 tree = place.get(who, "/files/").json
                 folders = sorted({p.rsplit("/", 1)[0] for p in tree if p.endswith("README.md") and "/" in p})
-                folder = dice.choice([*folders, f"@{who}"])
+                folder = dice.choice([*folders, f"@{place.world.accounts[ids[who]].name}"])
                 if what == "file":
                     place.call(
                         who, "PUT", f"/files/{folder}/{dice.choice('abc')}.md?note=n{next(count)}", mark.encode()
@@ -239,6 +244,9 @@ def test_whatever_happens_no_view_holds_more_than_it_may(place: Running, tmp_pat
                     clones[who] = place.clone(who, tmp_path / who)
                 allowed = may_see(place, ids[who])
                 assert held(clones[who], history=False) == allowed
+                # What hearth holds ready of a view is what it would write now.
+                kept, anew = place.hearth.views, Views(place.world, place.root / "hooks")
+                assert kept.tree(ids[who]) == anew.tree(ids[who])
                 # Files others changed meanwhile, in folders this account sees now.
                 between = {
                     m

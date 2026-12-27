@@ -351,6 +351,10 @@ class Item:
         return key(self.from_kind, self.from_id)
 
 
+WORDS = "('message', 'edited')"
+"""The kinds of what reaches agents that hold a message's words."""
+
+
 class Store:
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -362,6 +366,14 @@ class Store:
         """What was kept before hearth was in git, as it was then."""
         self._move_over()
         self.db.executescript(SCHEMA + MARKS)
+        for table in (
+            "messages",
+            *(["messages_before"] if self._has_before() else []),
+        ):  # taken back before wick did this
+            self.db.execute(
+                f"update inbox set text = '' where kind in {WORDS} and text != '' "
+                f"and message in (select id from {table} where withdrawn is not null)"
+            )
 
     def _move_over(self) -> None:
         """Make room, in what was kept before hearth was in git, for what's kept now, once: a copy of the file first.
@@ -661,7 +673,17 @@ class Store:
                 copy.execute("pragma secure_delete=on")
                 gone = "update messages set text = '', attachments = '[]', withdrawn = ? where id = ?"
                 copy.execute(gone, (said, message_id))
+                copy.execute(f"update inbox set text = '' where message = ? and kind in {WORDS}", (message_id,))
         return True
+
+    def unreach(self, message_id: int) -> set[int]:
+        """Take a message's words out of what reached anyone: whoever hasn't read them won't. Return who that is."""
+        these = f"message = ? and kind in {WORDS}"
+        unread = self.db.execute(f"select distinct agent from inbox where {these} and read = 0", (message_id,))
+        agents = {r["agent"] for r in unread.fetchall()}
+        self.db.execute(f"delete from inbox where {these} and read = 0", (message_id,))
+        self.db.execute(f"update inbox set text = '' where {these}", (message_id,))
+        return agents
 
     def message(self, message_id: int) -> Message | None:
         row = self.db.execute(f"select * from {self._kept_in(message_id)} where id = ?", (message_id,)).fetchone()

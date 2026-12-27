@@ -103,7 +103,7 @@ async def running(data: Path, port: int, url: str) -> None:
     at = socket_of(data)
     hearth = Hearth(data, at, url=url or (f"http://127.0.0.1:{port}" if port else ""))
     hearth.app = app(hearth)
-    hearth.world.repo.git("gc", "--auto", "--quiet")
+    hearth.world.tidy()
     listens = [listening(at)]
     if port:
         loopback = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

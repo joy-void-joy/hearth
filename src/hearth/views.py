@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import threading
 import unicodedata
 from collections import defaultdict
@@ -39,7 +40,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from hearth.repo import PLAIN, PROGRAM, Change, Entry, Repo, blob_id
+from hearth.repo import PLAIN, PROGRAM, Change, Entry, GitFailed, Repo, blob_id
 from hearth.world import FILE_AT_MOST, Event, Message, Refused, Scope, World, good_path, now
 
 NOBODY = "0" * 40
@@ -91,9 +92,28 @@ class Views:
     def lock(self, who: int) -> threading.RLock:
         return self._locks[who]
 
+    def settings(self) -> dict[str, str]:
+        """How git serves a view, as its environment says it. It's said each time, and never kept in a view: a view whose
+        settings named a folder that has moved would take a push in and never ask hearth."""
+        how = {
+            "core.hooksPath": str(self.hooks),
+            "receive.denyNonFastForwards": "true",
+            "receive.denyDeletes": "true",
+            "receive.fsckObjects": "true",
+            "receive.maxInputSize": str(8 * FILE_AT_MOST),
+            "http.receivepack": "true",
+        }
+        said = {"GIT_CONFIG_COUNT": str(len(how))}
+        for n, (key, value) in enumerate(how.items()):
+            said |= {f"GIT_CONFIG_KEY_{n}": key, f"GIT_CONFIG_VALUE_{n}": value}
+        return said
+
     def changed(self, event: Event) -> None:
-        """Let go of what's written of a day, as something said that day changes."""
-        if event.message is not None and (message := self.world.messages.get(event.message)) is not None:
+        """Let go of what's written of a day, as something said that day changes; or of every day, as someone goes by
+        another name."""
+        if event.what == "renamed":
+            self._days.clear()
+        elif event.message is not None and (message := self.world.messages.get(event.message)) is not None:
             self._days.pop((message.circle, message.at[:10]), None)
 
     # What's where.
@@ -257,16 +277,7 @@ class Views:
 
     def repo(self, who: int) -> Repo:
         repo = Repo(self.root / f"{who}.git")
-        repo.ensure(
-            {
-                "core.hooksPath": str(self.hooks),
-                "receive.denyNonFastForwards": "true",
-                "receive.denyDeletes": "true",
-                "receive.fsckObjects": "true",
-                "receive.maxInputSize": str(8 * FILE_AT_MOST),
-                "http.receivepack": "true",
-            }
-        )
+        repo.ensure()
         return repo
 
     def _as_fetched(self, who: int) -> tuple[int, dict[str, Scope], set[Scope]]:
@@ -352,16 +363,31 @@ class Views:
         told = ", ".join(f"{n} in {folder}" for folder, n in said.items())
         return f"Said since: {told}" if told else "What's new"
 
+    def kept(self) -> set[int]:
+        """Whose views there are."""
+        return {int(p.name.removesuffix(".git")) for p in self.root.glob("*.git")}
+
+    def let_go(self, who: int) -> None:
+        """Let go of someone's view, history and all, to be made again from what they see as it's next fetched."""
+        with self.lock(who):
+            (self.root / f"{who}.json").unlink(missing_ok=True)
+            kept = self.root / f"{who}.git"
+            if kept.exists():
+                shutil.rmtree(kept)
+
     def forget(self) -> None:
         """Let go of every view, to be made again as each is next fetched."""
-        for who in {int(p.name.removesuffix(".git")) for p in self.root.glob("*.git")}:
-            with self.lock(who):
-                (self.root / f"{who}.json").unlink(missing_ok=True)
-                kept = self.root / f"{who}.git"
-                for each in sorted(kept.rglob("*"), key=lambda p: len(p.parts), reverse=True):
-                    each.unlink() if each.is_file() or each.is_symlink() else each.rmdir()
-                kept.rmdir()
+        for who in self.kept():
+            self.let_go(who)
         self._days.clear()
+
+    def tidy(self) -> None:
+        """Have git pack what it keeps loose in each view, once there's enough of it."""
+        for who in self.kept():
+            with self.lock(who):
+                repo = Repo(self.root / f"{who}.git")
+                if repo.exists:
+                    repo.git("gc", "--auto", "--quiet")
 
     # What someone changes.
 
@@ -391,7 +417,12 @@ class Views:
         if old == NOBODY:
             msg = "clone hearth first, then push from the clone"
             raise Refused(msg, 409)
-        if repo.git("merge-base", old, new, env=env).decode().strip() != old:
+        try:
+            shared = repo.git("merge-base", old, new, env=env).decode().strip()
+        except GitFailed:  # they have none: hearth made this view again since it was cloned
+            msg = "this clone is of a view hearth has made again since: clone hearth anew, and bring your changes there"
+            raise Refused(msg, 409) from None
+        if shared != old:
             msg = "this doesn't build on hearth as you last fetched it: `git pull`, then push again"
             raise Refused(msg, 409)
         changed = repo.changed(old, new, env=env)

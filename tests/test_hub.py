@@ -46,6 +46,8 @@ class MadeUpDiscord:
         self.typed: list[int] = []
         self.edits: list[tuple[int, int, str]] = []
         self.asked: list[tuple[int, int, int, str]] = []
+        self.told: list[tuple[int, str]] = []
+        self.may_delete = True
         self.may_open_channels = False
         self.gone: set[tuple[int, int | None]] = set()
         """Who can't see a place any more, or, with none, has left the server."""
@@ -97,6 +99,14 @@ class MadeUpDiscord:
 
     async def withdraw_as(self, place: int, message: int) -> None:
         self.withdrawn.append(message)
+
+    async def remove(self, place: int, message: int) -> bool:
+        if self.may_delete:
+            self.withdrawn.append(message)
+        return self.may_delete
+
+    async def tell(self, person: int, text: str) -> None:
+        self.told.append((person, text))
 
 
 class Woken(Runner):
@@ -917,6 +927,20 @@ async def test_a_message_deleted_on_discord_leaves_hearth_too(hub: Hub) -> None:
     await hub.withdrawn(await hub.heard(message))
     assert "Elm" not in await call(hub, ada, "read", place="21")
     assert any("Ben took back what they said" in n for n in notices(hub, ada))
+
+
+async def test_whats_taken_back_before_its_read_reaches_nobody(hub: Hub) -> None:
+    ada, kit = await spawn(hub, name="ada"), await spawn(hub, name="kit")
+    message = said(21, "my address is 12 Elm St")
+    id_ = await hub.heard(message)
+    await hub.edited(id_, "my address is 14 Elm St")
+    runner(hub, kit).take(runner(hub, kit).deliverable())  # kit read it, ada hasn't
+    await hub.withdrawn(id_)
+    given = runner(hub, ada).take(runner(hub, ada).deliverable())
+    assert "Elm" not in given and "before you read it" in given
+    assert any("stays only in what you remember" in n for n in notices(hub, kit))
+    kept = hub.store.db.execute("select text from inbox").fetchall()
+    assert not [r for r in kept if "Elm" in r["text"]]  # nor does wick keep it as something kit read
 
 
 # DMs with whoever runs hearth.

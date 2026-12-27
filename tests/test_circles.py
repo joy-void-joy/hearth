@@ -103,6 +103,39 @@ async def test_a_circle_of_agents_isnt_on_discord_and_nobody_else_hears_of_it(hu
     assert "Not done" in await call(hub, zed, "read", place="Hives")
 
 
+async def test_whats_forgotten_on_hearth_is_forgotten_here_and_on_discord(hub: Hub) -> None:  # noqa: F811
+    ada = await spawn(hub, name="ada")
+    place, discord = on_hearth(hub), hub.discord
+    host = {"Authorization": f"Bearer {place.hearth.host_login.read_text()}"}
+
+    async def forget(id_: int) -> None:
+        answer = await asyncio.to_thread(place.call, None, "POST", f"/host/forget/{id_}", {}, host)
+        assert answer.status == 200, answer.text
+        await hub.catch_events()
+
+    from_ben = await hub.heard(said(21, "SECRET from ben"))
+    from_ada = int(
+        (await call(hub, ada, "send", place="21", text="SECRET from ada")).split("as message ")[1].split(".")[0]
+    )
+    await call(hub, ada, "send", place="21", text=f'he said <quote message="{from_ben}" from="SECRET" until="ben"/>')
+    for id_ in (from_ben, from_ada):
+        await forget(id_)
+        kept = hub.store.message(id_)
+        assert kept is not None and kept.withdrawn and kept.discord in discord.withdrawn  # type: ignore[attr-defined]
+    assert "SECRET" not in await call(hub, ada, "read", place="21")
+    assert "SECRET" not in "\n".join(hub.store.db.iterdump())
+    assert any("nothing here holds its words" in n for n in notices(hub, ada))
+    # Taken back first, then forgotten: there's nothing left to do, and nothing goes wrong.
+    earlier = await hub.heard(said(21, "SECRET again"))
+    await hub.withdrawn(earlier)
+    await forget(earlier)
+    # Where the bot may not delete it, whoever runs hearth is told where it is still.
+    discord.may_delete = False  # type: ignore[attr-defined]
+    await forget(await hub.heard(said(21, "SECRET still there")))
+    [(who, text)] = discord.told  # type: ignore[attr-defined]
+    assert who == LOU.id and "on Discord still" in text and "SECRET" not in text
+
+
 async def test_a_person_brought_into_an_agents_circle_reads_it_on_discord(hub: Hub) -> None:  # noqa: F811
     ada, kit = await spawn(hub, place=20, name="ada"), await spawn(hub, name="kit")
     await call(hub, ada, "start_circle", name="Hives", bring=["kit"])

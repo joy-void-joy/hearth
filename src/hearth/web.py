@@ -40,6 +40,8 @@ log = logging.getLogger("hearth")
 
 ATTACHED_AT_MOST = 512 * 2**20
 WAIT_AT_MOST = 300.0
+TIDY_EVERY = 3600.0
+"""How often hearth looks at whether git has much to pack, in seconds."""
 GUIDE = Path(__file__).with_name("guide.md")
 
 
@@ -84,6 +86,16 @@ class Hearth:
         self.loop: asyncio.AbstractEventLoop | None = None
         self.app: Any = None
         """hearth over HTTP, which its own tools call too."""
+
+    async def keep_tidy(self) -> None:
+        """Have git pack what it keeps loose, looking again every so often, for as long as hearth runs."""
+        while True:
+            await asyncio.sleep(TIDY_EVERY)
+            for tidy in (self.world.tidy, self.views.tidy):
+                try:
+                    await asyncio.to_thread(tidy)
+                except Exception:
+                    log.warning("couldn't pack what git keeps", exc_info=True)
 
     def heard(self, event: Event) -> None:
         self.views.changed(event)
@@ -170,6 +182,10 @@ class Hearth:
             "via": event.via,
             "whom": self.account(whom) if whom else None,
         }
+        if event.what == "forgot":
+            told["forgot"] = event.message
+            if not world.sees(viewer, event.circle or 0):
+                return told  # nor where it was
         where = event.circle if asked is None else asked
         if where is not None:
             circle: dict[str, Any] = {"id": where}
@@ -317,6 +333,7 @@ async def git_http(hearth: Hearth, who: int, repo: Path, request: Request, rest:
                 "REMOTE_USER": str(who),
                 "HEARTH_PUSH": word,
                 "HEARTH_SOCKET": str(hearth.socket),
+                **hearth.views.settings(),
             }
         )
         hearth.pushing[word] = who
@@ -490,7 +507,11 @@ def app(hearth: Hearth) -> Starlette:
 
     async def account_back(request: Request) -> Response:
         who, account = await theirs(request)
-        return JSONResponse(hearth.account(await do(world.back, account.id, who.via)))
+        back = await do(world.back, account.id, who.via)
+        # What the one before them pulled is in their view's history, words taken back since with it. (Never while the
+        # world is held: a fetch holds a view first, then the world.)
+        await asyncio.to_thread(hearth.views.let_go, account.id)
+        return JSONResponse(hearth.account(back))
 
     # Circles.
 
@@ -792,8 +813,11 @@ def app(hearth: Hearth) -> Starlette:
     async def host_forget(request: Request) -> Response:
         host(request)
         await do(world.forget, request.path_params["id"])
-        await do(hearth.views.forget)
-        return said("forgotten: it's in no view and no history of hearth's. Whoever cloned hearth clones it again")
+        await asyncio.to_thread(hearth.views.forget)
+        return said(
+            "forgotten: it's in no view and no history of hearth's, and whatever app carried it is told to let go of its "
+            "copy. Whoever cloned hearth clones it again"
+        )
 
     from hearth.connector import connector
 
@@ -802,8 +826,10 @@ def app(hearth: Hearth) -> Starlette:
     @contextlib.asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
         hearth.loop = asyncio.get_running_loop()
+        tidying = asyncio.create_task(hearth.keep_tidy(), name="hearth-tidies")
         async with running():
             yield
+        tidying.cancel()
         hearth.loop = None
 
     def answered(does: Callable[[Request], Awaitable[Response]]) -> Callable[[Request], Awaitable[Response]]:

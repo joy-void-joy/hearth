@@ -115,6 +115,14 @@ class Wire(Protocol):
     async def add_person(self, thread: int, user: int) -> None: ...
     async def react(self, place: int, message: int, emoji: str) -> None: ...
     async def withdraw_as(self, place: int, message: int) -> None: ...
+    async def remove(self, place: int, message: int) -> bool:
+        """Take someone else's message off Discord, where the bot may. Return whether it did."""
+        ...
+
+    async def tell(self, person: int, text: str) -> None:
+        """Say something to a person in their DMs, as hearth itself."""
+        ...
+
     async def still_sees(self, person: int, place: int | None) -> bool:
         """Whether someone can see a channel or a thread now, or, with none, is in a server wick is for."""
         ...
@@ -603,9 +611,12 @@ class Hub:
         gone = [{"tag": guide.bare(q["tag"]), "message": q["message"], "gone": True} for q in message.quotes]
         return guide.bare(message.text), gone
 
-    async def withdrawn(self, message_id: int, why: str = "", *, removed: bool = False, known: bool = False) -> None:
-        """Take a message's words back, as whoever wrote it did, or as Discord lost it (`removed`), and tell whoever it
-        reached, without waking them. `known`, hearth has done so already."""
+    async def withdrawn(
+        self, message_id: int, why: str = "", *, removed: bool = False, known: bool = False, forgotten: bool = False
+    ) -> None:
+        """Take a message's words back, as whoever wrote it did, or as Discord lost it (`removed`), or as whoever runs
+        hearth took them out of its history (`forgotten`), and tell whoever it reached, without waking them. Whoever
+        hadn't read it yet doesn't any more. `known`, hearth has done so already."""
         message = self.store.message(message_id)
         if message is None or message.withdrawn:
             return
@@ -626,10 +637,26 @@ class Hub:
                     )
         if not self.store.withdraw_message(message_id, "removed on Discord" if removed else why):
             return
+        unread = self.store.unreach(message_id)
         room.forget_files(self.config, message_id)
         await self.requote(message_id)
         where = self.store.where(message.place)
         recipients = self.recipients(message)
+        if forgotten:
+            writer = message.by_id if message.by_kind == "agent" else None
+            for agent_id in recipients | {each for each in self.reachable() if each == writer}:
+                whose = "Your" if agent_id == writer else f"{message.by_name}'s"
+                self.store.reach(
+                    agent_id,
+                    kind="notice",
+                    from_name="hearth",
+                    from_kind="hearth",
+                    text=f"{whose} message {message.id} in {where} was taken out of hearth, and of its history: nothing here holds its words now.",
+                    place=message.place,
+                    message=message.id,
+                    wakes=False,
+                )
+            return
         if removed and message.by_kind == "agent" and message.by_id in self.reachable():
             recipients.add(message.by_id)
         for agent_id in recipients:
@@ -651,13 +678,50 @@ class Hub:
                 kind="notice",
                 from_name="hearth",
                 from_kind="hearth",
-                text=f"{message.by_name} took back what they said in {where} (message {message.id}){f': {why}' if why else ''}. "
-                "Its words are in nobody's view of hearth now; what reached you of them stays only in what you remember.",
+                text=f"{message.by_name} took back what they said in {where} (message {message.id}){f': {why}' if why else ''}"
+                + (
+                    ", before you read it."
+                    if agent_id in unread
+                    else ". Its words are in nobody's view of hearth now; what reached you of them stays only in what you remember."
+                ),
                 place=message.place,
                 message=message.id,
                 wakes=False,
                 held=self.held_from(agent_id, message),
             )
+
+    async def forgotten(self, message_id: int) -> None:
+        """Let go of a message whoever runs hearth took out of its history: wick's copy, and what's on Discord, where the
+        bot may take it off. Where it may not, whoever runs hearth is told it's there still."""
+        message = self.store.message(message_id)
+        if message is None:
+            return
+        await self.withdrawn(message_id, known=True, forgotten=True)
+        self.store.unreach(message_id)  # taken back earlier, say
+        if message.discord is None or message.withdrawn:
+            return
+        try:
+            if message.by_kind == "person":
+                gone = await self.discord.remove(message.place, message.discord)
+            else:
+                await self.discord.withdraw_as(message.place, message.discord)
+                gone = True
+        except Exception:
+            log.warning("couldn't take message %s off Discord, now it's forgotten", message_id, exc_info=True)
+            gone = False
+        if gone or self.config.host is None:
+            return
+        place = self.store.place(message.place)
+        at = (
+            f": https://discord.com/channels/{place.server}/{place.id}/{message.discord}"
+            if place and place.server
+            else ""
+        )
+        text = f"Message {message_id} is forgotten on hearth, but it's on Discord still, in {self.store.where(message.place)}, where I may not delete it{at}"
+        try:
+            await self.discord.tell(self.config.host, text)
+        except Exception:
+            log.warning("%s", text, exc_info=True)
 
     async def thread_opened(self, place: Place, *, by: Someone | None = None) -> None:
         """Tell whoever's in a channel that a thread opened in it, without waking them. A private one isn't told of."""
@@ -1665,6 +1729,9 @@ class Hub:
         whom = self.someone(event["whom"]) if event["whom"] else None
         if what == "renamed" and who.kind == "agent":
             self.renamed(who.id, event["who"]["name"])
+            return
+        if what == "forgot":
+            await self.forgotten(event["forgot"])
             return
         circle = event.get("circle")
         if circle is None:

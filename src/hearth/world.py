@@ -3,7 +3,7 @@
     accounts/<id>/account.json      who someone is: their name, who brought them
     accounts/<id>/files/…           their own folder, `private/` in it
     circles/<id>/circle.json        a circle: its name, and who's in it
-    circles/<id>/messages/<id>.json what was said there, a file each
+    circles/<id>/messages/<n>/<id>.json what was said there, a file each, a hundred ids to a folder
     circles/<id>/files/…            what those in it make together
 
 **Accounts.** A person, an agent, or an app that carries words from somewhere
@@ -61,6 +61,9 @@ WORDS_AT_MOST = 100_000
 FILE_AT_MOST = 25 * 2**20
 QUOTE = re.compile(r"<quote\s+message=\"(\d+)\"(?:\s+from=\"([^\"<>]*)\")?(?:\s+until=\"([^\"<>]*)\")?\s*/>")
 """How a message carries someone's exact words: `<quote message="41"/>`, or a passage by its first and last words."""
+
+TO_A_FOLDER = 100
+"""How many ids share a folder of messages: git writes each folder something is in anew, whole, with every commit."""
 
 type Scope = tuple[str, int]
 """Whose folder a file is in: `("account", 3)`, or `("circle", 5)`."""
@@ -232,6 +235,8 @@ class World:
         would stay for good."""
         self.uploads = root / "uploads"
         self.lock = threading.RLock()
+        self.tidying = threading.Lock()
+        """Held while the repository is packed, and while `forget` puts another in its place."""
         self.heard: Callable[[Event], None] | None = None
         """Called with each event, as it happens."""
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -294,6 +299,11 @@ class World:
                 self.messages[record.id] = record
                 if record.ref is not None:
                     self.refs[("message", record.via, record.ref)] = record.id
+
+    def tidy(self) -> None:
+        """Have git pack what it keeps loose, once there's enough of it. Others write meanwhile."""
+        with self.tidying:
+            self.repo.git("gc", "--auto", "--quiet")
 
     def begin(self) -> None:
         """Make what a new hearth starts with: hearth itself, who invites whoever comes first, and everyone's circle."""
@@ -384,7 +394,7 @@ class World:
             case Circle():
                 return f"circles/{record.id}/circle.json"
             case Message():
-                return f"circles/{record.circle}/messages/{record.id}.json"
+                return f"circles/{record.circle}/messages/{record.id // TO_A_FOLDER}/{record.id}.json"
 
     @staticmethod
     def _json(record: Account | Circle | Message) -> bytes:
@@ -552,7 +562,10 @@ class World:
         return self.sees(who, id_) and self.blind_in(who, id_) is None
 
     def hears(self, who: int, event: Event) -> bool:
-        """Whether an event is told to someone: what's about what they see, and what's about them."""
+        """Whether an event is told to someone: what's about what they see, and what's about them. That a message is
+        forgotten is told to everyone, by its number alone: whoever kept a copy of it lets go of that."""
+        if event.what == "forgot":
+            return True
         if event.what == "asked":  # which circles, if any, only those in them are told
             return any(who in self.circles[c].members for c in event.asked)
         if event.circle is None:
@@ -1120,13 +1133,16 @@ class World:
     def forget(self, message: int) -> None:
         """Rewrite the world's history without what a message said, ever: for when words have to be gone, not only taken
         back. The events stay as they are. Views are made again by whoever keeps them."""
-        with self.lock:
+        with self.lock, self.tidying:
             was = self.messages.get(message)
             if was is None or self.tip is None:
                 msg = f"there's no message {message}"
                 raise Refused(msg, 404)
             blank = self._withdrawn(was, was.why)
-            self._write("forgot", who=was.by, via=was.via, circle=was.circle, message=message, records=[blank])
+            hearth = next(
+                iter(self.accounts)
+            )  # it's whoever runs hearth who does this, and nobody's words say who else
+            self._write("forgot", who=hearth, via=hearth, circle=was.circle, message=message, records=[blank])
             shutil.rmtree(self.attached / str(message), ignore_errors=True)
             versions = dict.fromkeys(self._versions(self._path(was)), self._json(blank)) | self._quoting_less(message)
             fresh = Repo(self.repo.path.with_name("world-new.git"))

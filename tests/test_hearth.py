@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 from running import Running
 
+from hearth.repo import Repo
 from hearth.world import Refused, World, good_path
 
 
@@ -416,6 +417,92 @@ def test_forgetting_takes_words_out_of_all_of_history_and_nothing_else(place: Ru
     assert "SECRET" in place.git("log", "-p", cwd=clone)  # a clone someone made is theirs
     place.say("kit", room, "and on")
     assert place.get("ada", f"/circles/{room}/messages").json[-1]["text"] == "and on"
+
+
+def test_that_something_is_forgotten_is_told_to_everyone_by_its_number_alone(place: Running) -> None:
+    for name in ("ada", "kit", "zed"):
+        place.bring(name)
+    room = place.circle("ada", "tea", "kit")
+    said = place.say("ada", room, "SECRET")
+    place.ok("kit", f"/circles/{room}/leave")  # who may have kept it all the same
+    host = {"Authorization": f"Bearer {place.hearth.host_login.read_text()}"}
+    assert place.call(None, "POST", f"/host/forget/{said}", {}, host).status == 200
+    for who in ("ada", "kit", "zed"):
+        [told] = [e for e in place.get(who, "/events?since=0").json["events"] if e["what"] == "forgot"]
+        assert told["forgot"] == said and told["who"]["name"] == "hearth"
+        assert ("circle" in told) == ("message" in told) == (who == "ada")
+
+
+def test_a_clone_of_a_view_made_again_is_told_to_clone_anew(place: Running, tmp_path: Path) -> None:
+    place.bring("ada")
+    clone = place.clone("ada", tmp_path / "ada")
+    said = place.say("ada", place.circle("ada", "tea"), "x")
+    host = {"Authorization": f"Bearer {place.hearth.host_login.read_text()}"}
+    assert place.call(None, "POST", f"/host/forget/{said}", {}, host).status == 200
+    place.clone("ada", tmp_path / "again")
+    (clone / "@ada").mkdir()
+    (clone / "@ada/x.md").write_text("mine")
+    place.git("add", "-A", cwd=clone)
+    place.git("commit", "-qm", "x", cwd=clone, who="ada")
+    assert "clone hearth anew" in place.git("push", "-qf", "origin", "main", cwd=clone, who="ada", fails=True)
+
+
+def test_a_push_reaches_hearth_wherever_its_folder_has_moved(tmp_path: Path) -> None:
+    """A view once kept where its hook was: moved, or put back from a copy, git found none, and took pushes hearth never saw."""
+    was = Running(tmp_path / "h")
+    was.bring("ada")
+    clone = was.clone("ada", tmp_path / "clone")
+    was.stop()
+    (tmp_path / "h").rename(tmp_path / "moved")
+    now = Running(tmp_path / "moved")
+    try:
+        now.logins = was.logins
+        now.git("remote", "set-url", "origin", f"http://127.0.0.1:{now.port}/view.git", cwd=clone)
+        now.push("ada", clone, {"@ada/note.md": "mine"}, "a note")
+        assert now.get("ada", "/files/@ada/note.md").text == "mine"
+        assert "nothing was written" in now.push("ada", clone, {"README.md": "x"}, "not mine", fails=True)
+    finally:
+        now.stop()
+
+
+def test_whats_loose_is_packed_and_each_message_writes_little(place: Running) -> None:
+    from hearth.repo import blob_id
+
+    place.bring("ada")
+    room = place.circle("ada", "tea")
+    for n in range(120):
+        place.say("ada", room, f"{n}")
+    place.clone("ada", place.root.parent / "ada")
+    view = Repo(place.root / "views" / f"{place.world.named('ada').id}.git")
+    # Git guesses how much is loose from one of its 256 folders: have enough there.
+    loose = [t for n in range(5000) if blob_id(t := f"{n}".encode()).startswith("17")]
+    for repo, tidy in ((place.world.repo, place.world.tidy), (view, place.hearth.views.tidy)):
+        for each in loose[:3]:
+            repo.git("hash-object", "-w", "--stdin", data=each)
+        repo.git("config", "gc.auto", "1")
+        assert not list(repo.path.glob("objects/pack/*.pack"))
+        tidy()
+        assert list(repo.path.glob("objects/pack/*.pack"))
+    place.say("ada", room, "and on")
+    folders = {p.rsplit("/", 1)[0] for p in place.world.repo.entries(place.world.tip) if "/messages/" in p}
+    assert len(folders) >= 2  # git writes a folder whole each time something in it changes
+    assert [m.text for m in World(place.root).messages.values()][-1] == "and on"
+
+
+def test_whoever_carries_on_isnt_given_what_was_taken_back_before(place: Running, tmp_path: Path) -> None:
+    place.bring("wick", kind="app")
+    place.bring("ada", by="wick")
+    place.bring("kit")
+    room = place.circle("kit", "tea", "ada")
+    said = place.say("kit", room, "SECRET")
+    place.say("kit", room, "kept")
+    place.clone("ada", tmp_path / "one")
+    place.ok("kit", f"/messages/{said}/withdraw")
+    place.ok("wick", "/accounts/ada/end")
+    place.ok("wick", "/accounts/ada/back")
+    place.logins["ada"] = place.ok("wick", "/accounts/ada/logins")["login"]
+    history = place.git("log", "-p", cwd=place.clone("ada", tmp_path / "two"))
+    assert "kept" in history and "SECRET" not in history
 
 
 def test_whoever_ends_open_can_be_carried_on_as_and_whoever_closes_cant(place: Running) -> None:

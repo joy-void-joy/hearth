@@ -948,5 +948,25 @@ class Bot(discord.Client):
         webhook, thread = await self.where_to_post(place)
         await webhook.delete_message(message, thread=thread or discord.utils.MISSING)
 
+    async def remove(self, place: int, message: int) -> bool:
+        """Take a person's message off Discord: where the bot has Manage Messages, and never in DMs, where Discord lets
+        nobody take away another's."""
+        if place < 0:
+            return False
+        channel = await self.channel(place)
+        if isinstance(channel, discord.ForumChannel):
+            return False
+        try:
+            await channel.get_partial_message(message).delete()
+        except discord.NotFound:
+            return True
+        except discord.Forbidden:
+            return False
+        return True
+
+    async def tell(self, person: int, text: str) -> None:
+        content, long = shown(text)
+        await (await self.dm(person)).send(content=content, file=long or discord.utils.MISSING)
+
 
 __all__ = ["Bot", "shown"]
