@@ -1733,7 +1733,7 @@ async def test_code_offered_in_a_circle_runs_in_a_room_of_its_own_or_in_ones_own
     await hub.offer(kit, tomatoes, "tool", about="A tool.", folder="tool", command=["python", "run.py"])
     found = hub.runners[ada] = Runner(hub, ada)
     made: list[tuple[Any, ...]] = []
-    monkeypatch.setattr("wick.room.start_offer_room", lambda *a, pipes: made.append((*a, pipes)) or "its-room")
+    monkeypatch.setattr("wick.room.start_offer_room", lambda *a, **k: made.append((*a, k)) or "its-room")
     stopped: list[str] = []
     monkeypatch.setattr("wick.room.stop_offer_room", stopped.append)
     started: list[offering.Running] = []
@@ -1746,14 +1746,17 @@ async def test_code_offered_in_a_circle_runs_in_a_room_of_its_own_or_in_ones_own
     servers, unstarted = await found.start_offered({"tool": {"type": "offered"}})
     assert servers == {"tool": {"type": "sdk", "name": "tool"}} and unstarted == []
     circle = await hub.circle_of(21)
+    kept = room.kept_for(hub.config, circle, "tool", account(hub, ada))
     # A copy of the folder as ada's clone has it, and no way for it to have a word for her, since she didn't ask.
-    assert made == [(hub.config, ada, circle, "tool", f"{folder}/tool", None)]
-    assert started[0].command == ("podman", "exec", "-i", "its-room", "sh", "-c", 'exec "$@"', "sh", "python", "run.py")
+    assert made == [(hub.config, ada, circle, "tool", f"{folder}/tool", {"kept": kept, "pipes": None})]
+    assert kept.is_dir()
+    assert started[0].command == (
+        *("podman", "exec", "-i", "--env", "HEARTH_ACCOUNT=ada", "its-room"),
+        *("sh", "-c", 'exec "$@"', "sh", "python", "run.py"),
+    )
     await found.disconnect()
     assert stopped == ["its-room"]  # its room goes as their session stops
-    monkeypatch.setattr(
-        "wick.room.start_offer_room", lambda *a, pipes: (_ for _ in ()).throw(RuntimeError("no podman"))
-    )
+    monkeypatch.setattr("wick.room.start_offer_room", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no podman")))
     servers, unstarted = await found.start_offered({"tool": {"type": "offered"}})
     assert servers == {} and "its room of its own didn't start (no podman)" in unstarted[0]
     servers, unstarted = await found.start_offered({"tool": {"type": "offered", "in_my_room": True}})
@@ -1761,6 +1764,18 @@ async def test_code_offered_in_a_circle_runs_in_a_room_of_its_own_or_in_ones_own
     script, where = servers["tool"]["args"][1], servers["tool"]["args"][3]
     assert servers["tool"]["command"] == "sh" and servers["tool"]["args"][4:] == ["python", "run.py"]
     assert where == f"/home/agent/hearth/{folder}/tool" and 'cd "$1"' in script
+    # In her own room, what it keeps is in her home, not in the circle's folder it runs from.
+    assert servers["tool"]["env"] == {"HEARTH_ACCOUNT": "ada", "HEARTH_STATE": "/home/agent/kept/tool"}
+    # What she sets for it is set in there; and nothing she sets reaches what runs on the machine.
+    monkeypatch.setattr("wick.room.start_offer_room", lambda *a, **k: "its-room")
+    await found.start_offered({"tool": {"type": "offered", "env": {"LEVEL": "3"}}})
+    assert "LEVEL=3" in started[-1].command and "LEVEL" not in started[-1].env
+    _, unstarted = await found.start_offered({"tool": {"type": "offered", "env": {"A B": "3"}}})
+    assert "`env` isn't names and words" in unstarted[0]
+    await offering.offer(hub, "oracle", "general", ["true"])
+    _, unstarted = await found.start_offered({"oracle": {"type": "offered", "env": {"PATH": "/mine"}}})
+    assert set(started[-1].env) == {"HEARTH_ACCOUNT", "HEARTH_STATE"} and "PATH=/mine" not in started[-1].command
+    assert "`env` does nothing" in unstarted[0]
 
 
 async def test_a_word_from_something_of_an_agents_own_reaches_them_as_theyd_have_it(hub: Hub) -> None:

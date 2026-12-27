@@ -75,7 +75,7 @@ import re
 import shlex
 import shutil
 import subprocess
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -813,7 +813,6 @@ def remove(agent_id: int) -> None:
 
 # Rooms of their own, for code offered in a circle that an agent takes.
 
-OFFER_LIMITS = ("--memory=2g", "--cpus=2", "--pids-limit=512")
 COPIED = 'rm -rf /work/offer && mkdir -p /work/offer && cp -a "$1/." /work/offer/'
 """How what's offered is copied out of an agent's clone, in a room made for it: a link there is copied as a link,
 which leads nowhere in the room the copy goes to."""
@@ -829,13 +828,24 @@ def offer_pipes(config: Config, agent_id: int, circle: int, name: str) -> Path:
     return config.agents / str(agent_id) / "offers" / f"{circle}-{name}"
 
 
+KEPT = "/kept"
+"""Where what someone took keeps what's theirs, in a room of its own (`HEARTH_STATE`)."""
+
+
+def kept_for(config: Config, circle: int, name: str, account: int) -> Path:
+    """The folder on the machine that's `/kept` in a room of what's offered as `name` in a circle: an account's, so
+    whoever carries on as them has it."""
+    return config.data / "kept" / str(circle) / name / str(account)
+
+
 def start_offer_room(
-    config: Config, agent_id: int, circle: int, name: str, folder: str, *, pipes: Path | None = None
+    config: Config, agent_id: int, circle: int, name: str, folder: str, *, kept: Path, pipes: Path | None = None
 ) -> str:
     """Make and wake a room of its own for code offered in a circle that an agent takes: a copy of its folder as their
     clone has it now (`folder`, within `~/hearth`), the internet behind a room's walls, and nothing else of theirs,
-    but where it has a word for them if they asked for its words (`pipes`). What it installs in its home stays for
-    next time; its copy is made anew each time. Return the room."""
+    but where it has a word for them if they asked for its words (`pipes`), and what it keeps of theirs (`kept`). What
+    it installs in its home stays for next time; its copy is made anew each time. It has the machine's GPUs where
+    agents' rooms do. Return the room."""
     ensure_image()
     room = offer_room(agent_id, circle, name)
     home = f"{room}-home"
@@ -844,8 +854,11 @@ def start_offer_room(
     mounts = [(home_of(config, agent_id), HOME, "ro")]
     run(*apart_args(mounts, "-v", f"{home}:/work:rw", "-w", "/"), "sh", "-c", COPIED, "sh", f"{VIEW}/{folder}")
     run(
-        *("podman", "create", "--name", room, "--init", "--security-opt=no-new-privileges", *OFFER_LIMITS),
+        *("podman", "create", "--name", room, "--init", "--security-opt=no-new-privileges"),
+        *(f"--memory={config.memory}", f"--cpus={config.cpus}", "--pids-limit=512"),
         *(("--env", f"HEARTH_WORD={WORD_AT}", "-v", f"{pipes}:{PIPES}:ro") if pipes is not None else ()),
+        *("--env", f"HEARTH_STATE={KEPT}", "-v", f"{kept}:{KEPT}"),
+        *(("--device", "nvidia.com/gpu=all") if config.gpu else ()),
         *("--env", f"HOME={HOME}", "-v", f"{home}:{HOME}", "-w", f"{HOME}/offer", IMAGE, "sleep", "infinity"),
     )
     run("podman", "start", room)
@@ -861,19 +874,34 @@ def start_offer_room(
     return room
 
 
-def in_offer_room(room: str, command: Sequence[str]) -> list[str]:
-    """What runs something offered in its room, talking over stdin and stdout."""
-    return ["podman", "exec", "-i", room, "sh", "-c", 'exec "$@"', "sh", *command]
-
-
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def set_in(env: Mapping[str, str]) -> list[str]:
+    """What has podman set these in a room. An agent chooses some of them, so none is ever set on the machine, where a
+    name such as `PATH` would be the machine's."""
+    return [arg for k, v in env.items() for arg in ("--env", f"{k}={v}")]
+
+
+def own_env(server: Mapping[str, Any]) -> dict[str, str]:
+    """What an agent sets in the environment of a server, beside it in `~/mcp.json`, or why it won't do."""
+    given = server.get("env") or {}
+    if not isinstance(given, dict) or not all(
+        ENV_NAME.fullmatch(k) and isinstance(v, str) and "\0" not in v for k, v in given.items()
+    ):
+        msg = "its `env` isn't names and words"
+        raise ValueError(msg)
+    return given
+
+
+def in_offer_room(room: str, command: Sequence[str], env: Mapping[str, str]) -> list[str]:
+    """What runs something offered in its room, talking over stdin and stdout, with what's set in its environment."""
+    return ["podman", "exec", "-i", *set_in(env), room, "sh", "-c", 'exec "$@"', "sh", *command]
 
 
 def in_own_room(agent_id: int, starts_in: str, server: dict[str, Any], name: str) -> list[str]:
     """What runs a server of an agent's own in their room, as their Claude Code would, talking over stdin and stdout,
-    with where it has a word for them. What they say of its environment is podman's to set in there: on the machine,
-    a name such as `PATH` would be the machine's."""
-    given = server.get("env") or {}
+    with where it has a word for them."""
     args = server.get("args") or []
     if not isinstance(server.get("command"), str) or not server["command"]:
         msg = "it has no `command` to run"
@@ -881,15 +909,10 @@ def in_own_room(agent_id: int, starts_in: str, server: dict[str, Any], name: str
     if not isinstance(args, list) or not all(isinstance(a, str) and "\0" not in a for a in [server["command"], *args]):
         msg = "its `args` aren't a list of words"
         raise ValueError(msg)
-    if not isinstance(given, dict) or not all(
-        ENV_NAME.fullmatch(k) and isinstance(v, str) and "\0" not in v for k, v in given.items()
-    ):
-        msg = "its `env` isn't names and words"
-        raise ValueError(msg)
-    env = given | {"HOME": HOME, "HEARTH_WORD": f"{WORD_AT}?from={name}"}
+    env = own_env(server) | {"HOME": HOME, "HEARTH_WORD": f"{WORD_AT}?from={name}"}
     return [
         *("podman", "exec", "-i", "-w", f"{HOME}/{starts_in}"),
-        *(arg for k, v in env.items() for arg in ("--env", f"{k}={v}")),
+        *set_in(env),
         *(container(agent_id), "sh", "-c", 'exec "$@"', "sh", server["command"], *args),
     ]
 

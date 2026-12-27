@@ -52,7 +52,7 @@ import logging
 import time
 import uuid
 from pathlib import Path
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncIterator, Awaitable, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 from claude_agent_sdk import (
@@ -509,12 +509,22 @@ class Runner:
             served = self.store.served(found["circle"]["id"], name) if found["by"]["id"] == host else None
             what = (
                 *("offered", found["circle"]["id"], found["by"]["id"], found["kind"], found["folder"]),
-                *(tuple(found["command"]), in_my_room, served and (tuple(served.command), served.cwd)),
+                *(tuple(found["command"]), in_my_room, json.dumps(server.get("env"), sort_keys=True)),
+                served and (tuple(served.command), served.cwd),
             )
             if words and still(name, what):
                 self.taken[name] = (found["circle"]["id"], found["name"])
                 continue
-            how, why = await self.reach_offered(found, host, in_my_room=in_my_room, words=words)
+            try:
+                env = room.own_env(server)
+            except ValueError as error:
+                unstarted.append(f"`{name}` in `~/mcp.json` didn't start: {error}.")
+                continue
+            if env and found["kind"] != "code":
+                unstarted.append(
+                    f"`{name}` starts without what you set for it: `env` does nothing beside what someone else runs."
+                )
+            how, why = await self.reach_offered(found, host, in_my_room=in_my_room, words=words, env=env)
             if isinstance(how, Running):
                 how.what = what
                 starting[name] = (found, how)
@@ -586,24 +596,38 @@ class Runner:
             self.arrived.set()
 
     async def reach_offered(
-        self, found: dict[str, Any], host: int | None, *, in_my_room: bool, words: bool = False
+        self, found: dict[str, Any], host: int | None, *, in_my_room: bool, words: bool, env: Mapping[str, str]
     ) -> tuple[Running | dict[str, Any] | None, str]:
         """How what's offered is reached from their session: something for wick to start, a server as their Claude Code
-        takes it, or nothing, and why. With `words`, it stays up while they're idle, and can bring them back."""
+        takes it, or nothing, and why. With `words`, it stays up while they're idle, and can bring them back. Code they
+        run has what they set in its `env`, and all of it is told whose it is (`HEARTH_ACCOUNT`), and where to keep
+        what's theirs (`HEARTH_STATE`)."""
         by, circle = found["by"], found["circle"]
+        agent = self.store.agent(self.id)
+        assert agent is not None
         if found["kind"] == "code":
             folder = f"{circle['folder']}/{found['folder']}"
             if in_my_room:
-                script = 'cd "$1" || exit 1; shift; exec "$@"'
-                server = {"command": "sh", "args": ["-c", script, "sh", f"{room.VIEW}/{folder}", *found["command"]]}
+                script = 'mkdir -p "$HEARTH_STATE" && cd "$1" || exit 1; shift; exec "$@"'
+                server = {
+                    "command": "sh",
+                    "args": ["-c", script, "sh", f"{room.VIEW}/{folder}", *found["command"]],
+                    "env": {**env, "HEARTH_ACCOUNT": agent.name, "HEARTH_STATE": f"{room.HOME}/kept/{found['name']}"},
+                }
                 return (await self.in_their_room(found["name"], server) if words else server), ""
+            account = await self.hub.account_of(Someone("agent", self.id, agent.name))
+            kept = room.kept_for(self.hub.config, circle["id"], found["name"], account)
+            await asyncio.to_thread(kept.mkdir, parents=True, exist_ok=True, mode=0o700)
             pipes = room.offer_pipes(self.hub.config, self.id, circle["id"], found["name"]) if words else None
             door = self.word_door(found["name"], pipes) if words else None
             try:
                 if door is not None:
                     await door.open()
                 apart = await asyncio.to_thread(
-                    room.start_offer_room, self.hub.config, self.id, circle["id"], found["name"], folder, pipes=pipes
+                    room.start_offer_room,
+                    *(self.hub.config, self.id, circle["id"], found["name"], folder),
+                    kept=kept,
+                    pipes=pipes,
                 )
             except (OSError, RuntimeError) as error:
                 if door is not None:
@@ -613,23 +637,24 @@ class Runner:
                     None,
                     f"its room of its own didn't start ({error}). It's tried again the next time your session starts.",
                 )
-            command = room.in_offer_room(apart, found["command"])
+            command = room.in_offer_room(apart, found["command"], {**env, "HEARTH_ACCOUNT": agent.name})
             after = lambda: room.stop_offer_room(apart)  # noqa: E731
             return Running(found["name"], command, str(Path.home()), after=after, words=door, kept=words), ""
         if by["id"] == host and host is not None:
             served = self.store.served(circle["id"], found["name"])
             if served is None:
                 return None, f"{self.hub.host_name()} offered it from elsewhere than here, so nothing here starts it."
-            agent = self.store.agent(self.id)
-            assert agent is not None
             account = await self.hub.account_of(Someone("agent", self.id, agent.name))
             state = offering.state_of(self.hub.config, found["name"], account)
             await asyncio.to_thread(state.mkdir, parents=True, exist_ok=True, mode=0o700)
-            env = {"HEARTH_ACCOUNT": agent.name, "HEARTH_STATE": str(state)}
+            told = {
+                "HEARTH_ACCOUNT": agent.name,
+                "HEARTH_STATE": str(state),
+            }  # and never what they set: it's the machine's
             door = self.word_door(found["name"]) if words else None
             if door is not None:
-                env["HEARTH_WORD"] = await door.open()
-            return Running(found["name"], served.command, served.cwd, env, words=door, kept=words), ""
+                told["HEARTH_WORD"] = await door.open()
+            return Running(found["name"], served.command, served.cwd, told, words=door, kept=words), ""
         behind = self.store.behind(by["id"])
         if behind is not None and behind.kind == "agent":
             return {"type": "http", "url": f"http://localhost:{room.HEARTH_AT}/served/{by['name']}/mcp"}, ""

@@ -250,9 +250,9 @@ async def test_code_in_a_room_of_its_own_has_a_word_only_where_they_ask(
     await hub.offer(kit, tomatoes, "tool", about="", folder="tool", command=["python", "run.py"])
     made: list[Path | None] = []
     gone: list[str] = []
-    monkeypatch.setattr("wick.room.start_offer_room", lambda *a, pipes: made.append(pipes) or "its-room")
+    monkeypatch.setattr("wick.room.start_offer_room", lambda *a, pipes, kept: made.append(pipes) or "its-room")
     monkeypatch.setattr("wick.room.stop_offer_room", gone.append)
-    monkeypatch.setattr("wick.room.in_offer_room", lambda name, command: ada.command)
+    monkeypatch.setattr("wick.room.in_offer_room", lambda name, command, env: ada.command)
     await ada.begins(tool=OFFERED)
     (pipes,) = made
     assert pipes == room.offer_pipes(hub.config, ada.id, circle, "tool") and (pipes / SOCKET).is_socket()
