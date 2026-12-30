@@ -387,7 +387,8 @@ async def test_a_room_is_lent_an_access_token_renewed_on_the_machine_and_never_w
     program.write_text(RENEWS.format(python=sys.executable))
     program.chmod(0o755)
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
-    monkeypatch.setattr("wick.room.codex_package", lambda: tmp_path / "package")
+    monkeypatch.setattr("wick.room.codex_package", lambda config: tmp_path / "package")
+    config = Config(data=tmp_path / "data")
     lasting, fresh = token(9 * codex.A_DAY), token(10 * codex.A_DAY)
     (tmp_path / "fresh").write_text(fresh)
 
@@ -396,15 +397,15 @@ async def test_a_room_is_lent_an_access_token_renewed_on_the_machine_and_never_w
         (tmp_path / "auth.json").write_text(json.dumps({"auth_mode": "chatgpt", "tokens": tokens}))
 
     keep(lasting)
-    lent = await codex.access()
+    lent = await codex.access(config)
     assert lent == {"type": "chatgptAuthTokens", "accessToken": lasting, "chatgptAccountId": "a"}
-    assert (await codex.access(spent=lent))["accessToken"] == fresh  # refused, though it says it lasts
-    assert (await codex.access(spent=lent))["accessToken"] == fresh  # renewed already, for another room
+    assert (await codex.access(config, spent=lent))["accessToken"] == fresh  # refused, though it says it lasts
+    assert (await codex.access(config, spent=lent))["accessToken"] == fresh  # renewed already, for another room
     keep(token(3600))
-    assert (await codex.access())["accessToken"] == fresh
+    assert (await codex.access(config))["accessToken"] == fresh
     (tmp_path / "auth.json").unlink()
     with pytest.raises(RuntimeError, match="codex login"):
-        await codex.access()
+        await codex.access(config)
 
 
 async def test_a_codex_that_stops_says_why() -> None:

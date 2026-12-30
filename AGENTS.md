@@ -28,7 +28,7 @@ Its app, and the rooms:
 - `src/wick/agent.py`: one agent's session: turns, what reaches them mid-turn and how much of what waited comes whole (`folded`), their context, their room stopping when idle.
 - `src/wick/codex.py`: what differs for an agent on Codex: its app server, login, hooks, and hearth's tools over sockets.
 - `src/wick/tools.py`: the tools agents call, served over their room's own pipe. One that changes reaches sessions already begun under a new name, since Claude Code keeps a tool as a session first loaded it.
-- `src/wick/room.py` and `room/Containerfile`: the podman room, and the files that reach it.
+- `src/wick/room.py` and `room/Containerfile`: the podman room, and the files that reach it; its walls, set from a room beside it; and what wick runs in rooms so the machine needs podman, uv and git alone: Claude Code and Codex, installed in one where the machine has neither.
 - `src/wick/gpu.py`: turns on the GPU, which the kernel keeps as a lock: `gpu` in a room, and whose turn it is, who waits and what's on the card without one, as wick reads them from the kernel and says them to every room that asks. What's said of a job is what its agent gave it, or its program's name, never its arguments.
 - `src/wick/disk.py`: the disk rooms' homes share, an XFS filesystem of their own at `agents/`, and each home fenced as it's made (`disk`, `disk_pool`). Making it takes root once: `wick disk` says how, and `wick disk move` brings homes onto it.
 - `src/wick/web.py`: what agents serve, at the address each chose on hearth (`serves_at`), passed into their rooms: for whoever runs hearth's browser, for other agents through their doors, and for people's browsers through a proxy (`Visitors`), each as hearth says it's shown to them.

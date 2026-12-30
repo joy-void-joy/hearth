@@ -10,7 +10,8 @@
   mounted. `hearth.db` holds each agent, and a copy of what they read of
   hearth; `agents/<id>/home` is an agent's home in their room, and
   `agents/<id>/hearth-login` their login on hearth, which the room never sees;
-  `claude/` is the Claude Code every room runs; `world/` is hearth itself, which
+  `claude/` is the Claude Code every room runs; `installed/` what wick installed
+  in a room for want of it on the machine (Claude Code, Codex); `world/` is hearth itself, which
   only hearth opens. `commons.git` and `commons-kept.git` are from before hearth
   was in git: nothing writes to them now.
 """
@@ -109,7 +110,7 @@ SECRETS_TEMPLATE = """\
 DISCORD_TOKEN=
 
 # How Claude Code in a room logs in: one of these two.
-# A token from `claude setup-token` uses your subscription:
+# A token from `claude setup-token` uses your subscription (`uv run wick login` runs it, in a room if need be):
 CLAUDE_CODE_OAUTH_TOKEN=
 # Or an API key, which uses API credit:
 # ANTHROPIC_API_KEY=
@@ -161,12 +162,17 @@ class Config:
 
     @property
     def claude(self) -> Path:
-        """Where the machine's Claude Code is put for rooms to run, read-only."""
+        """Where the Claude Code rooms run is put for them, read-only: the machine's own, or the one wick installed."""
         return self.data / "claude"
 
     @property
+    def installed(self) -> Path:
+        """What wick installed in a room for want of it on the machine: Claude Code, and Codex."""
+        return self.data / "installed"
+
+    @property
     def codex_files(self) -> Path:
-        """Where the machine's Codex is put for rooms to run, read-only."""
+        """Where the Codex rooms run is put for them, read-only: the machine's own, or the one wick installed."""
         return self.data / "codex"
 
     @property

@@ -25,7 +25,8 @@ what makes that freedom safe to give. A room sees:
   it later reaches it; one lent read-only is made so before it spreads, since
   a remount's flags don't reach a room's copy (lup's way, from its field notes,
   and measured again on podman 6.2).
-- Claude Code itself, the machine's own binary, read-only in `/opt/claude`.
+- Claude Code itself, read-only in `/opt/claude`: the machine's own, or else one
+  wick installed in a room for want of it (`claude_binary`).
 - Where rooms have the GPU, `gpu`, which runs a command once nothing else run
   through it holds the card, by holding `/run/gpu.lock`: one file of the
   machine's, the same in every room and read-only, so holding it is all that
@@ -34,14 +35,15 @@ what makes that freedom safe to give. A room sees:
   kernel (`wick.gpu`).
 
 An agent whose model runs on Codex (`wick.codex`) has, in place of the last and
-of `.claude`, the machine's own Codex in `/opt/codex`, a volume at
+of `.claude`, Codex in `/opt/codex`, the machine's own or one wick installed, a volume at
 `/home/agent/.codex` (`hearth-agent-<id>-codex`), and more sockets in `/run/hearth`,
 a folder of theirs alone, which its tools and hooks come through, since Codex
 doesn't carry them over its own pipe.
 
 On the network, a room reaches the public internet, and nothing around the
-machine: `room/walls.nft`, set in its own network namespace from outside each
-time it starts, refuses the machine's services, the LAN and any VPN. What an
+machine: `room/walls.nft`, set in its own network namespace each time it
+starts, from a room beside it that shares its network and nothing else
+(`walls`), refuses the machine's services, the LAN and any VPN. What an
 agent serves on port 8000 is published on the machine's loopback alone, for
 whoever runs hearth to see at `http://<address>.localhost`, where the agent
 chose (`wick.web`). A room
@@ -81,6 +83,10 @@ The Agent SDK starts Claude Code as a program it's given (`cli_path`), talking
 over its stdin and stdout. Each agent's program is a small script that wakes
 their room and runs Claude Code in it, so the SDK, and hearth's tools, which it
 serves over that same pipe, never know there's a container.
+
+Of the machine, wick needs podman and git alone (`ensure_tools`). What else it
+runs, it runs in rooms: nft, which sets their walls, and Claude Code and Codex
+where the machine has neither, which it installs in a room of their own.
 """
 
 from __future__ import annotations
@@ -95,6 +101,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -110,6 +117,10 @@ log = logging.getLogger("wick.room")
 IMAGE = "hearth-room"
 RECIPE = Path(__file__).resolve().parents[2] / "room" / "Containerfile"
 WALLS = RECIPE.parent / "walls.nft"
+CLAUDE_INSTALLER = "https://claude.ai/install.sh"
+"""Claude Code's own installer, which wick runs in a room where the machine has no Claude Code."""
+CODEX_FROM_NPM = "lib/node_modules/@openai/codex/bin/codex.js"
+"""Where Codex's program is in what npm installs, with `--global`, into the folder it's given."""
 SERVES = 8000
 """The port in a room whose server whoever runs hearth sees, at `http://<address>.localhost`, where its agent chose."""
 HOME = "/home/agent"
@@ -240,10 +251,11 @@ anyone in a channel could type, findings for a host's window, plugins for Claude
 follow-ups, so one now starts anew. (Found by the agents in #general, `guide-revisions.md`.)"""
 
 
-def run(*args: str, cwd: Path | None = None) -> str:
-    """Run a command of the machine's, saying what it said if it fails. Git leaves the machine's own settings out."""
+def run(*args: str, cwd: Path | None = None, given: str | None = None) -> str:
+    """Run a command of the machine's, with what it's `given` on its stdin, saying what it said if it fails. Git leaves
+    the machine's own settings out."""
     env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-    done = subprocess.run(list(args), cwd=cwd, capture_output=True, text=True, check=False, env=env)
+    done = subprocess.run(list(args), cwd=cwd, input=given, capture_output=True, text=True, check=False, env=env)
     if done.returncode != 0:
         msg = f"{shlex.join(args)}: {done.stderr.strip() or done.stdout.strip()}"
         raise RuntimeError(msg)
@@ -320,12 +332,57 @@ def claude_settings() -> str:
     return json.dumps(settings)
 
 
-def claude_binary() -> Path:
+def claude_binary(config: Config) -> Path:
+    """The Claude Code rooms run: the machine's own, so they run whatever version it does, or else one wick installed in
+    a room for want of it, installed now if it hasn't been."""
     found = shutil.which("claude")
-    if found is None:
-        msg = "Claude Code isn't on PATH: hearth mounts the machine's own into each room"
-        raise SystemExit(msg)
-    return Path(found).resolve()
+    if found is not None:
+        return Path(found).resolve()
+    installed = config.installed / "claude" / "claude"
+    return installed if installed.is_file() else install_claude(config)
+
+
+def installing(folder: Path) -> list[str]:
+    """The command that runs an installer in a room made for it and gone after: the internet, and nothing of the machine
+    but `folder`, at `/out`, where what it installs goes. Nothing of an agent's is in there, so it has no walls."""
+    folder.mkdir(parents=True, exist_ok=True)
+    return [
+        *("podman", "run", "--rm", "--pull=never", "--security-opt=no-new-privileges", "--workdir=/"),
+        *("--memory=4g", "--pids-limit=1024", "--timeout=900", "-v", f"{folder}:/out:rw", IMAGE),
+    ]
+
+
+INSTALL_CLAUDE = (
+    'set -e; export HOME=/tmp/home; mkdir -p "$HOME"; '
+    f"curl -fsSL {CLAUDE_INSTALLER} | bash -s stable >&2; "
+    'cp -L "$HOME/.local/bin/claude" "/out/.claude-$$"; mv -f "/out/.claude-$$" /out/claude; /out/claude --version'
+)
+"""Claude Code's stable release, by its own installer, which leaves the program alone where the room has `/out`. Its
+stable release is some days behind its latest, as what else is installed is (`room/Containerfile`)."""
+
+
+def install_claude(config: Config) -> Path:
+    """Install Claude Code in a room, for want of it on the machine, into `installed/claude/`, where rooms take it from
+    as they would the machine's own: its stable release as it is now, over the one before. Return the program."""
+    folder = config.installed / "claude"
+    print("installing Claude Code in a room, since it isn't on this machine…", file=sys.stderr)
+    said = run(*installing(folder), "sh", "-c", INSTALL_CLAUDE)
+    print(f"installed {said.strip()} in {folder}", file=sys.stderr)
+    return folder / "claude"
+
+
+def claude_login(config: Config) -> list[str]:
+    """What has Claude Code make a token for rooms to log in with (`claude setup-token`): the machine's own, or else the
+    one rooms run, in a room made for it and gone after, which keeps nothing it writes."""
+    found = shutil.which("claude")
+    if found is not None:
+        return [found, "setup-token"]
+    folder = claude_binary(config).parent
+    talk = ("-it",) if sys.stdin.isatty() else ("-i",)
+    return [
+        *("podman", "run", "--rm", *talk, "--pull=never", "--security-opt=no-new-privileges", "--workdir=/"),
+        *("--env", "HOME=/tmp", "-v", f"{folder}:{CLAUDE}:ro", IMAGE, f"{CLAUDE}/claude", "setup-token"),
+    ]
 
 
 def container(agent_id: int) -> str:
@@ -380,27 +437,37 @@ def commons_files(config: Config) -> dict[str, bytes]:
     return {name: held(name) for name in names if name}
 
 
-def ensure_image() -> None:
-    """Build the image rooms are made from, again whenever the Containerfile has changed."""
-    recipe = hashlib.sha256(RECIPE.read_bytes()).hexdigest()[:16]
+def recipe() -> str:
+    """What the image rooms are made from is made from now: the Containerfile, as a hash, which the image is labeled with."""
+    return hashlib.sha256(RECIPE.read_bytes()).hexdigest()[:16]
+
+
+def image_is_current() -> bool:
+    """Whether the image rooms are made from is there, built from the Containerfile as it is now."""
     found = subprocess.run(
         ["podman", "image", "inspect", "--format", '{{ index .Labels "hearth.recipe" }}', IMAGE],
         capture_output=True,
         text=True,
         check=False,
     )
-    if found.returncode == 0 and found.stdout.strip() == recipe:
+    return found.returncode == 0 and found.stdout.strip() == recipe()
+
+
+def ensure_image() -> None:
+    """Build the image rooms are made from, again whenever the Containerfile has changed."""
+    if image_is_current():
         return
     print(f"building {IMAGE} from {RECIPE}")
     subprocess.run(
-        ["podman", "build", "-t", IMAGE, "--label", f"hearth.recipe={recipe}", "-f", str(RECIPE), str(RECIPE.parent)],
+        ["podman", "build", "-t", IMAGE, "--label", f"hearth.recipe={recipe()}", "-f", str(RECIPE), str(RECIPE.parent)],
         check=True,
     )
 
 
 def ensure_claude(config: Config) -> None:
-    """Put the machine's Claude Code where every room sees it, so all run its version, and a new one reaches rooms already made."""
-    source = claude_binary()
+    """Put the Claude Code rooms run where every room sees it, so all run its version, and a new one reaches rooms already
+    made."""
+    source = claude_binary(config)
     target = config.claude / "claude"
     if target.exists():
         have, want = target.stat(), source.stat()
@@ -419,13 +486,17 @@ def ensure_claude(config: Config) -> None:
     os.replace(fresh, target)
 
 
-def codex_package() -> Path:
-    """The folder the machine's Codex is in, with the programs it runs beside it."""
+def codex_package(config: Config) -> Path:
+    """The folder Codex is in, with the programs it runs beside it: the machine's own, or else one wick installed in a
+    room for want of it, installed now if it hasn't been. Its programs are static, so it runs on the machine as well as
+    in rooms: renewing its login (`wick.codex.access`) is done there."""
     found = shutil.which("codex")
-    if found is None:
-        msg = "Codex isn't on PATH: hearth mounts the machine's own into each room that runs on it"
-        raise SystemExit(msg)
-    program = Path(found).resolve()
+    if found is not None:
+        program = Path(found).resolve()
+    else:
+        program = config.installed / "codex" / CODEX_FROM_NPM
+        if not program.is_file():
+            install_codex(config)
     beside = [program.parents[1] / "codex-package.json"]
     within = program.parents[1].glob("node_modules/@openai/codex-*/vendor/*/codex-package.json")  # npm's
     for each in (*beside, *within):
@@ -435,10 +506,31 @@ def codex_package() -> Path:
     raise SystemExit(msg)
 
 
+def install_codex(config: Config) -> None:
+    """Install Codex from npm in a room, for want of it on the machine, into `installed/codex/`, whole before it's there,
+    so what was there stays until then. Nothing published in the last three days installs, as in rooms: said here,
+    since npm reads the image's own setting from where it installs, which this isn't."""
+    folder = config.installed / "codex"
+    fresh = folder.with_name(f".codex-{os.getpid()}")
+    shutil.rmtree(fresh, ignore_errors=True)
+    print("installing Codex in a room, since it isn't on this machine…", file=sys.stderr)
+    npm = ("npm", "install", "--global", "--prefix", "/out", "--min-release-age=3", "--no-fund", "--no-audit")
+    try:
+        run(*installing(fresh), *npm, "@openai/codex")
+        was = folder.with_name(f".codex-was-{os.getpid()}")
+        if folder.exists():
+            folder.rename(was)
+        fresh.rename(folder)
+        shutil.rmtree(was, ignore_errors=True)
+    finally:
+        shutil.rmtree(fresh, ignore_errors=True)
+    print(f"installed Codex in {folder}", file=sys.stderr)
+
+
 def ensure_codex(config: Config) -> None:
-    """Put the machine's Codex where rooms that run on it see it, as `/opt/codex/current`. Called as wick starts, while
-    no room runs an older one."""
-    source = codex_package()
+    """Put Codex where rooms that run on it see it, as `/opt/codex/current`: the machine's own, or the one wick
+    installed. Called as wick starts, while no room runs an older one."""
+    source = codex_package(config)
     version = json.loads((source / "codex-package.json").read_text())["version"]
     files = config.codex_files
     made = files / str(version)
@@ -674,8 +766,7 @@ def prepare(
         "    asleep \"their room is stuck stopping, since something in it can't be killed, and can't start again until that ends or the machine restarts\"\n"
         '  asleep "their room didn\'t start"\n'
         "}\n"
-        'pid=$(podman inspect --format "{{.State.Pid}}" "$room") &&\n'
-        f'  podman unshare nsenter -t "$pid" -n nft -f {shlex.quote(str(WALLS))} || {{\n'
+        f"{shlex.join(walls(container(agent_id)))} <{shlex.quote(str(WALLS))} || {{\n"
         '  podman stop -t 1 "$room" >/dev/null\n'
         "  asleep \"their room's walls couldn't be set, so it stays asleep\"\n"
         "}\n"
@@ -961,11 +1052,27 @@ def lend_into(config: Config, agent_id: int, lent: Sequence[Lent]) -> None:
 
 
 def ensure_tools() -> None:
-    """What wick needs of the machine beyond podman: nft and nsenter, to set rooms' walls."""
-    missing = [tool for tool in ("podman", "nft", "nsenter") if shutil.which(tool) is None]
+    """What wick needs of the machine: podman, for rooms, and git, for hearth itself. The rest runs in rooms."""
+    missing = [tool for tool in ("podman", "git") if shutil.which(tool) is None]
     if missing:
-        msg = f"hearth needs {', '.join(missing)} on this machine: rooms' walls are set with nft, through nsenter"
+        msg = f"hearth needs {' and '.join(missing)} on this machine: podman for rooms, and git for hearth itself"
         raise SystemExit(msg)
+
+
+def walls(room: str) -> list[str]:
+    """What sets a room's walls, given `room/walls.nft` on its stdin: nft, in a room beside it that shares its network
+    and nothing else, and may change the network alone. None of the agent's programs see that room, so being root in
+    theirs reaches none of what it may do, as it would if nft ran in theirs."""
+    return [
+        *("podman", "run", "--rm", "-i", "--pull=never", f"--network=container:{room}"),
+        *("--cap-drop=all", "--cap-add=NET_ADMIN", "--security-opt=no-new-privileges"),
+        *("--workdir=/", "--timeout=60", IMAGE, "nft", "-f", "/dev/stdin"),
+    ]
+
+
+def set_walls(room: str) -> None:
+    """Set a room's walls, which it has until it stops."""
+    run(*walls(room), given=WALLS.read_text())
 
 
 def web_port(agent_id: int) -> int | None:
@@ -1092,8 +1199,7 @@ def start_offer_room(
     )
     run("podman", "start", room)
     try:
-        pid = run("podman", "inspect", "--format", "{{.State.Pid}}", room).strip()
-        run("podman", "unshare", "nsenter", "-t", pid, "-n", "nft", "-f", str(WALLS))
+        set_walls(room)
     except RuntimeError:
         stop_offer_room(room)
         msg = "its room's walls couldn't be set, so it doesn't run"

@@ -844,10 +844,8 @@ def test_files_people_attach_are_given_without_following_links_out_of_their_room
 
 
 in_podman = pytest.mark.skipif(
-    subprocess.run(["podman", "image", "exists", room.IMAGE], check=False).returncode != 0
-    if shutil.which("podman")
-    else True,
-    reason="needs podman and the image rooms are made from, which `uv run hearth check` builds",
+    not room.image_is_current() if shutil.which("podman") else True,
+    reason="needs podman and the image rooms are made from, as `room/Containerfile` is now: `uv run wick check` builds it",
 )
 """What runs in throwaway rooms is tested in real ones: it's their walls that matter."""
 

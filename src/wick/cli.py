@@ -1,6 +1,11 @@
 """`wick`: set it up, check a room, run it, and see who's here.
 
 - `wick init`: write `~/.config/wick/config.toml` and `secrets.env` to fill in.
+- `wick login`: have Claude Code make a token for rooms to log in with, in a
+  room if it isn't on this machine; `wick login codex` logs Codex in.
+- `wick install`: install what rooms run that this machine doesn't have, Claude
+  Code and Codex, in a room: again, if wick installed them before, which is how
+  they're updated.
 - `wick check`: start one room and ask Claude Code in it to say hello, to see
   the login and the room work, without Discord. `wick check gpt-…` asks Codex.
 - `wick serve`: connect the bot and carry on every agent, until stopped, with
@@ -27,7 +32,9 @@ import contextlib
 import json
 import logging
 import os
+import shutil
 import signal
+import subprocess
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -44,6 +51,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="wick")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("init", help="write the config and secrets to fill in")
+    logging_in = commands.add_parser(
+        "login", help="have Claude Code make a token for rooms (`claude setup-token`), or log Codex in"
+    )
+    logging_in.add_argument("what", nargs="?", choices=["claude", "codex"], default="claude")
+    commands.add_parser(
+        "install", help="install Claude Code and Codex in a room, where this machine has neither: again, to update them"
+    )
     checking = commands.add_parser("check", help="start one room, and have Claude Code in it say hello, or Codex")
     checking.add_argument("model", nargs="?", help="the model to ask: config.toml's unless you say")
     serving = commands.add_parser("serve", help="connect the bot and carry on every agent")
@@ -105,6 +119,10 @@ def main() -> None:
     match args.command:
         case "init":
             configuration.init()
+        case "login":
+            log_in(args.what)
+        case "install":
+            install()
         case "check":
             asyncio.run(check(args.model))
         case "serve":
@@ -164,17 +182,50 @@ def on_disk(*, move: bool) -> None:
 
 
 def ready(harness: str = "claude") -> tuple[configuration.Config, dict[str, str]]:
-    """What wick needs before any room starts, for agents on `harness`, and on Codex too if it's on."""
+    """What wick needs before any room starts, for agents on `harness`, and on Codex too if it's on: what it installs
+    in a room for want of it on the machine, installed now rather than as someone's session starts."""
     config = configuration.load()
     secrets = configuration.secrets()
     if harness == "claude":
         room.write_login(config, secrets)
     disk.ready(config)
     room.ensure_tools()
+    room.ensure_image()
+    if harness == "claude":
+        room.ensure_claude(config)
     if config.codex:
         room.ensure_codex(config)
-    room.ensure_image()
     return config, secrets
+
+
+def log_in(what: str) -> None:
+    """Have Claude Code make a token for rooms, which it shows for secrets.env, or log Codex in, where it keeps its
+    login (`~/.codex`), for wick to lend rooms from."""
+    config = configuration.load()
+    room.ensure_tools()
+    room.ensure_image()
+    if what == "codex":
+        command = [str(room.codex_package(config) / "bin" / "codex"), "login"]
+    else:
+        command = room.claude_login(config)
+        print("Claude Code will show a token: put it in secrets.env as CLAUDE_CODE_OAUTH_TOKEN.")
+    sys.exit(subprocess.run(command, check=False).returncode)
+
+
+def install() -> None:
+    """Install Claude Code, and Codex if it's on, each in a room, where the machine hasn't its own: again, if wick has
+    before, so rooms run what's newest. A Claude Code that's new reaches each room as its next session starts, and a
+    Codex that's new once wick starts again, since rooms running on it run the one they began with."""
+    config = configuration.load()
+    room.ensure_tools()
+    room.ensure_image()
+    wanted = [("claude", room.install_claude)] + ([("codex", room.install_codex)] if config.codex else [])
+    for name, put in wanted:
+        found = shutil.which(name)
+        if found:
+            print(f"rooms run this machine's own {name}, {found}, which updates as it does")
+        else:
+            put(config)
 
 
 async def check(model: str | None) -> None:

@@ -1,5 +1,6 @@
 # An agent's room: what Claude Code runs in, for one agent of hearth. They're root in it, and install what they like.
-# Claude Code itself isn't installed here: hearth mounts the machine's own at /opt/claude, read-only, so every room runs the same version.
+# Claude Code itself isn't installed here: hearth mounts it at /opt/claude, read-only, so every room runs the same version: the
+# machine's own, or one wick installed for want of it.
 # Each room is made from this once and kept, so a change here reaches rooms made after it, not those already made.
 FROM docker.io/library/python:3.12-slim-trixie
 # A usable shell and the means to build things.
@@ -24,6 +25,9 @@ RUN pip install --no-cache-dir 'uv>=0.12' \
     && printf '[global]\nuploaded-prior-to = P3D\n' > /etc/pip.conf \
     && npm install -g --before="$(date -d '3 days ago' +%F)" 'npm@11' \
     && /usr/local/bin/npm config set --location=global min-release-age 3
+# nft, which sets a room's walls (`walls.nft`) from a room beside it that shares its network alone. In a room itself, it
+# changes nothing: being root there doesn't give network admin.
+RUN apt-get update && apt-get install -y --no-install-recommends nftables && rm -rf /var/lib/apt/lists/*
 ENV pnpm_config_minimum_release_age=4320
 ENV PYTHONDONTWRITEBYTECODE=1 PIP_ROOT_USER_ACTION=ignore PATH=/home/agent/.local/bin:$PATH
 WORKDIR /home/agent/commons

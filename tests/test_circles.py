@@ -789,7 +789,7 @@ async def test_a_room_made_before_is_made_again_with_what_was_in_it_and_reaches_
     stand_in = tmp_path / "claude"
     stand_in.write_text("#!/bin/sh\ncd ~/hearth && git log --format=%s && cat /opt/mine && ls && pwd\n")
     stand_in.chmod(0o755)
-    monkeypatch.setattr("wick.room.claude_binary", lambda: stand_in)
+    monkeypatch.setattr("wick.room.claude_binary", lambda config: stand_in)
     config.login_file.write_text("X=y\n")
     home = room.prepare_home(config, ada, "ada")
     podman = lambda *args: subprocess.run(["podman", *args], capture_output=True, text=True, check=True).stdout  # noqa: E731

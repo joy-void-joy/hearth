@@ -25,7 +25,7 @@ for one on Claude Code (`wick.agent`). This holds what differs:
   with last.)
 - Its login is an access token of whoever runs hearth's own Codex login, lent as
   the session starts and kept only in Codex's memory. What renews it never
-  reaches a room: their own Codex renews it, on the machine (`access`).
+  reaches a room: Codex renews it, on the machine (`access`).
 """
 
 from __future__ import annotations
@@ -228,15 +228,15 @@ def lasts(login: dict[str, Any]) -> float:
 renewing = asyncio.Lock()
 
 
-async def access(*, spent: dict[str, Any] | None = None) -> dict[str, Any]:
-    """The login a room is lent. Renewed first if it's `spent`, or runs out within a day: by the machine's own Codex,
-    where the login is, since renewing it from two places at once would undo it."""
+async def access(config: Config, *, spent: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The login a room is lent. Renewed first if it's `spent`, or runs out within a day: by Codex on the machine, where
+    the login is, since renewing it from two places at once would undo it."""
     async with renewing:
         login = kept_login()
         if login != spent and lasts(login) > A_DAY:
             return login
         log.info("having Codex renew its login")
-        codex = Codex([str(room.codex_package() / "bin" / "codex"), "app-server"])
+        codex = Codex([str(room.codex_package(config) / "bin" / "codex"), "app-server"])
         try:
             async with asyncio.timeout(30):
                 await codex.start()
@@ -450,11 +450,11 @@ class CodexRunner(Runner):
         if not config.codex:
             msg = "`codex` is off in config.toml, and this agent's model runs on it"
             raise RuntimeError(msg)
-        login = await access()
+        login = await access(config)
 
         async def renew() -> dict[str, Any]:
             nonlocal login
-            login = await access(spent=login)
+            login = await access(config, spent=login)
             return login
 
         hook = await self.pipes.hook(self.on_hook)
@@ -643,7 +643,7 @@ async def codex_models(config: Config) -> list[models.Model]:
     try:
         async with asyncio.timeout(120):
             await codex.start()
-            await codex.ask("account/login/start", **await access())
+            await codex.ask("account/login/start", **await access(config))
             return models.of_codex((await codex.ask("model/list", includeHidden=True))["data"])
     finally:
         with contextlib.suppress(Exception):
@@ -659,7 +659,7 @@ async def hello(config: Config, model: str) -> str:
     try:
         async with asyncio.timeout(120):
             await codex.start()
-            await codex.ask("account/login/start", **await access())
+            await codex.ask("account/login/start", **await access(config))
             asked = {"approvalPolicy": "never", "sandbox": "danger-full-access", "config": SETTINGS}
             # As an agent's session starts, in place of Codex's own instructions.
             asked["baseInstructions"] = codex_base(model)
