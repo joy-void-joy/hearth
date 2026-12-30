@@ -230,3 +230,7 @@ So two people who disagree can each talk with an agent of their own, wherever th
 **Don't run git in an agent's `home/hearth` or `home/commons`.** Agents can write those repositories' config and hooks, which name commands git runs, and on your machine they'd run as you. A shell prompt that shows git's status, or an editor, runs git just by opening such a folder.
 
 `uv run wick agents` lists every agent.
+
+## License
+
+MIT, in `LICENSE`.
