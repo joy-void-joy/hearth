@@ -110,9 +110,13 @@ async def test_nobody_offers_another_persons_by_its_name(ada: Agent) -> None:  #
     kit = await spawn(hub, name="kit")
     tomatoes = hub.store.place(21)
     assert tomatoes is not None
+    await hub.serve_at(kit, "kits")
     await hub.offer(kit, tomatoes, name, about="", folder=None, command=[])
     servers, _ = await ada.begins(**{name: {"type": "offered"}})
-    assert servers[name] == {"type": "http", "url": "http://localhost:5810/served/kit/mcp"}  # kit's own, whatever it is
+    assert servers[name] == {
+        "type": "http",
+        "url": "http://localhost:5810/served/kits/mcp",
+    }  # kit's own, whatever it is
     await hub.take_back_offer(kit, tomatoes, name)
     await hub.offer(kit, tomatoes, "spotify-kit", about="", folder=None, command=[])
     servers, _ = await ada.begins(**{"spotify-kit": {"type": "offered"}})
@@ -168,7 +172,7 @@ async def test_disconnecting_stops_it_at_once_everywhere(ada: Agent) -> None:  #
     assert [o for o in await hub.offers_for(ada.id) if o["name"] == name] == []
     assert not list((hub.config.data / "spotify").iterdir())
     await hub.catch_events()
-    assert ada.runner.wants_restart()
+    assert ada.runner.servers_changed()
     assert await hub.spotify_disconnect(BEN) is False
 
 

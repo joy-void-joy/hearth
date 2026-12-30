@@ -64,6 +64,23 @@ async def test_a_message_is_found_by_an_id_as_long_as_discords(hub: Hub, monkeyp
     assert "isn't a message's id" in await call(hub, ada, "react", message="the last one", emoji="🙂")
 
 
+async def test_what_was_said_before_hearth_was_in_git_is_read_and_answered_but_not_quoted(hub: Hub) -> None:  # noqa: F811
+    ada = await spawn(hub, name="ada")
+    for n, text in enumerate(("first", "second", "third")):
+        keep(hub, LONG + n, text)
+    since = await hub.say_as_agent(ada, 21, "on hearth")
+    later = await hub.say_as_agent(ada, 21, "later on hearth")
+    read = await call(hub, ada, "read", place="21", after=str(LONG), before=str(later))
+    assert "second" in read and "third" in read and "on hearth" in read and "later on hearth" not in read
+    assert f"Messages {LONG + 1} to {LONG + 2} here were said before hearth was kept in git" in read
+    assert "before hearth was kept in git" not in await call(hub, ada, "read", place="21", after=str(LONG + 2))
+    only = await call(hub, ada, "read", place="21", after=str(LONG), before=str(LONG + 2))
+    assert f"Message {LONG + 1} here was said" in only and "third" not in only
+    assert "Nothing you can read" in await call(hub, ada, "read", place="21", after=str(since), before=str(LONG))
+    refused = await call(hub, ada, "send", place="21", text=f'<quote message="{LONG + 1}"/>')
+    assert refused.startswith(f"Not done: message {LONG + 1} was said before hearth was kept in git")
+
+
 class MadeUpDMs(discord.abc.Messageable):
     """DMs whose `send` is discord.py's own, up to where it would reach Discord."""
 

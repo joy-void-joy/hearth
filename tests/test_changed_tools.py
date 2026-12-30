@@ -71,6 +71,33 @@ async def test_a_session_from_before_hearth_kept_this_gets_every_tool_anew(
     assert served(hub, ada, monkeypatch) == found and len(notices(hub, ada)) == 1
 
 
+async def test_a_session_that_had_a_tool_now_gone_is_told_once_what_does_what_it_did(
+    hub: Hub,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ada = await spawn(hub, name="ada")
+    everything = served(hub, ada, monkeypatch)["hearth"]
+    hub.store.update_agent(ada, session="s")
+    hub.store.give_tool(ada, "start_thread", "as it was", 1)
+    assert served(hub, ada, monkeypatch) == {"hearth": everything} and "start_thread" not in everything
+    (told,) = notices(hub, ada)
+    assert (
+        told == "`start_thread` is no longer among hearth's tools: `start_circle` opens a thread, `within` a channel."
+    )
+    assert not any(i.wakes for i in hub.store.unread(ada) if i.text == told)
+    served(hub, ada, monkeypatch)
+    assert len(notices(hub, ada)) == 1
+    # Gone and changed together: one notice, what's gone first, so "the rest" is the rest.
+    hub.store.give_tool(ada, "start_thread", "as it was", 1)
+    monkeypatch.setitem(tools.MESSAGE, "description", "Said otherwise.")
+    served(hub, ada, monkeypatch)
+    both = notices(hub, ada)[-1]
+    assert both.startswith("`start_thread` is no longer") and both.endswith("The rest are as they were.")
+    kit = await spawn(hub, name="kit")
+    served(hub, kit, monkeypatch)
+    assert notices(hub, kit) == []
+
+
 async def test_a_fork_has_the_tools_as_the_session_it_starts_from_does(
     hub: Hub,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
@@ -112,5 +139,5 @@ async def test_agents_are_told_what_hearths_app_is_called(hub: Hub) -> None:  # 
     assert react().endswith("It shows as coming from hearth's app on Discord.")
     hub.app = "Wick"
     assert react().endswith("It shows as coming from Wick, hearth's app on Discord.")
-    assert "Wick is hearth's app on Discord" in guide(host=None, warn_at=1, last_warning_at=1, app="Wick")
-    assert "app on Discord" not in guide(host=None, warn_at=1, last_warning_at=1)
+    assert "Wick is hearth's app on Discord" in guide(warn_at=1, last_warning_at=1, app="Wick")
+    assert "app on Discord" not in guide(warn_at=1, last_warning_at=1)

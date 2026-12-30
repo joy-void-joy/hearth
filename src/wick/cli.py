@@ -4,11 +4,16 @@
 - `wick check`: start one room and ask Claude Code in it to say hello, to see
   the login and the room work, without Discord. `wick check gpt-…` asks Codex.
 - `wick serve`: connect the bot and carry on every agent, until stopped, with
-  what they serve at `http://<name>.localhost` (`wick.web`). It starts hearth
+  what they serve at `http://<address>.localhost` (`wick.web`). It starts hearth
   too, if nothing runs it yet: `hearth serve` runs it by itself.
+- `wick reload`: have the `wick serve` running start again, with the code as
+  it is now, once the turns running have ended: it starts none meanwhile, and
+  what would start one waits, as it would while wick is away.
 - `wick agents`: every agent, their state, and where their words go.
 - `wick lend`, `wick unlend`, `wick lent`: lend a folder of yours to
   agents' rooms, take it back, and see what's lent.
+- `wick disk`: how rooms' disk stands, and how to give their homes one of
+  their own (`wick.disk`); `wick disk move` brings their homes onto it.
 - `wick offer`, `wick unoffer`, `wick offered`: offer an MCP server of yours
   in a circle on hearth, which runs on your machine for each agent who takes
   it, take it back, and see what's offered.
@@ -19,13 +24,16 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import json
 import logging
+import os
+import signal
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from wick import config as configuration
-from wick import hearth, lending, offering, room
+from wick import disk, guide, hearth, lending, offering, room
 from wick.store import Store
 
 if TYPE_CHECKING:
@@ -42,6 +50,17 @@ def main() -> None:
     serving.add_argument(
         "-v", "--verbose", action="store_true", help="say what each room's Claude Code writes to stderr"
     )
+    reloading = commands.add_parser(
+        "reload", help="have the wick serve running start again, once the turns running now have ended"
+    )
+    reloading.add_argument(
+        "--within",
+        type=float,
+        default=RELOAD_WITHIN / 60,
+        metavar="MINUTES",
+        help="how long to wait for them at most, cutting off what's still running then (default %(default)g)",
+    )
+    reloading.add_argument("--now", action="store_true", help="start again now, cutting off what's running")
     commands.add_parser("agents", help="every agent, their state, and where their words go")
     lend = commands.add_parser("lend", help="lend a folder of yours to agents' rooms, at /lent/<name>")
     lend.add_argument("folder", type=Path)
@@ -54,6 +73,8 @@ def main() -> None:
     unlend.add_argument("agents", nargs="*", help="the agents, by name")
     unlend.add_argument("--everyone", action="store_true", help="what was lent to every agent")
     commands.add_parser("lent", help="what's lent, and to whom")
+    disking = commands.add_parser("disk", help="how rooms' disk stands, and how to give their homes one of their own")
+    disking.add_argument("move", nargs="?", choices=["move"], help="bring in the homes from before the pool")
     offer = commands.add_parser(
         "offer",
         help="offer an MCP server in a circle on hearth, run on your machine, outside rooms, for each who takes it",
@@ -88,12 +109,16 @@ def main() -> None:
             asyncio.run(check(args.model))
         case "serve":
             serve(verbose=args.verbose)
+        case "reload":
+            reload(0 if args.now else args.within * 60)
         case "agents":
             agents()
         case "feedback":
             asyncio.run(feedback_on(args.close, args.close_before))
         case "offer" | "unoffer" | "offered":
             asyncio.run(offering_from_here(args, command))
+        case "disk":
+            on_disk(move=args.move == "move")
         case "lend" | "unlend" | "lent":
             config = configuration.load()
             store = Store(config.db)
@@ -117,12 +142,34 @@ def main() -> None:
             print(said)
 
 
+def any_serving(proc: Path = Path("/proc")) -> bool:
+    """Whether a `wick serve` runs here, whether or not it left a `wick.pid`, as one from before it did wouldn't."""
+    for each in proc.glob("[0-9]*/cmdline"):
+        with contextlib.suppress(OSError):
+            running = each.read_bytes().split(b"\0")
+            if b"serve" in running and any(part.endswith(b"/wick") or part == b"wick" for part in running):
+                return True
+    return False
+
+
+def on_disk(*, move: bool) -> None:
+    """Say how rooms' disk stands, or bring in the homes from before their pool."""
+    config = configuration.load()
+    store = Store(config.db)
+    living = {agent.id: agent.name for agent in store.agents(living=True)}
+    if move:
+        print(disk.move(config, set(living), wick_running=any_serving()))
+    else:
+        print(disk.report(config, living))
+
+
 def ready(harness: str = "claude") -> tuple[configuration.Config, dict[str, str]]:
     """What wick needs before any room starts, for agents on `harness`, and on Codex too if it's on."""
     config = configuration.load()
     secrets = configuration.secrets()
     if harness == "claude":
         room.write_login(config, secrets)
+    disk.ready(config)
     room.ensure_tools()
     if config.codex:
         room.ensure_codex(config)
@@ -153,6 +200,7 @@ async def check(model: str | None) -> None:
         cli_path=str(script),
         cwd=str(room.home_of(config, 0)),
         model=model,
+        system_prompt=guide.base(model),  # as an agent's session starts, in place of Claude Code's own
         permission_mode="bypassPermissions",
         setting_sources=[],
         strict_mcp_config=True,
@@ -191,10 +239,18 @@ def serve(*, verbose: bool) -> None:
         logging.getLogger("wick.agent").setLevel(logging.DEBUG)
     logging.getLogger("discord").setLevel(logging.WARNING)
 
+    again = False
+
     async def run() -> None:
         from wick.web import Visitors, Web
 
-        running = hearth.running(config.world, port=config.hearth_port, url=config.hearth_url, pages=config.pages_url)
+        running = hearth.running(
+            config.world,
+            port=config.hearth_port,
+            url=config.hearth_url,
+            pages=config.pages_url,
+            kept=config.data / "hearth-started.json",
+        )
         async with running as socket:
             login = await hearth.login_of_wick(config.world, configuration.CONFIG_DIR / "hearth-login")
             async with Bot(config, Store(config.db), hearth.Hearth(socket, login)) as bot:
@@ -202,6 +258,27 @@ def serve(*, verbose: bool) -> None:
                 await seen.start()
                 if config.pages_url:
                     await visitors.start()
+                asked: list[asyncio.Task[None]] = []
+
+                async def start_again() -> None:
+                    """As `wick reload` asks: once the turns running have ended, stop, to start again as wick is now."""
+                    nonlocal again
+                    if bot.hub.draining:
+                        await bot.hub.drain(asked_within(config))  # waits as long as this says, from now
+                        return
+                    within = asked_within(config)
+                    logging.getLogger("wick").info(
+                        "starting again once the turns running have ended, in %.0fs at most", within
+                    )
+                    left = await bot.hub.drain(within)
+                    if left:
+                        logging.getLogger("wick").warning("starting again, cutting off %s", ", ".join(left))
+                    again = True
+                    await bot.close()
+
+                asyncio.get_running_loop().add_signal_handler(
+                    signal.SIGUSR1, lambda: asked.append(asyncio.create_task(start_again()))
+                )
                 try:
                     await bot.start(token)
                 finally:
@@ -209,12 +286,62 @@ def serve(*, verbose: bool) -> None:
                     await seen.stop()
                     await visitors.stop()
 
+    pid = config.data / "wick.pid"
+    pid.write_text(str(os.getpid()))
     with contextlib.suppress(KeyboardInterrupt):
         asyncio.run(run())
     for name in room.running():
         print(f"stopping {name}")
     for agent in Store(config.db).agents(living=True):
         room.stop(agent.id)
+    if again:
+        print("starting again")
+        logging.shutdown()
+        os.execv(sys.executable, [sys.executable, *sys.argv])  # the same terminal, and the code as it is now
+    pid.unlink(missing_ok=True)
+
+
+RELOAD_WITHIN = 30 * 60
+"""How long `wick reload` has wick wait for the turns running to end, in seconds, unless it's told otherwise."""
+
+
+def asked_within(config: configuration.Config) -> float:
+    """How long `wick reload` asked wick to wait, as it left it beside wick's data."""
+    try:
+        return float(json.loads((config.data / "reload.json").read_text())["within"])
+    except OSError, ValueError, KeyError, TypeError:
+        return RELOAD_WITHIN
+
+
+def serving(config: configuration.Config) -> int | None:
+    """The `wick serve` running here, if one is, as `wick.pid` names it."""
+    try:
+        pid = int((config.data / "wick.pid").read_text())
+        running = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except OSError, ValueError:
+        return None
+    return pid if b"serve" in running and any(part.endswith(b"wick") for part in running) else None
+
+
+def reload(within: float) -> None:
+    """Ask the `wick serve` running to start again, once the turns running have ended, `within` seconds at most."""
+    config = configuration.load()
+    try:
+        pid = int((config.data / "wick.pid").read_text())
+        Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError, ValueError:
+        sys.exit("wick: no wick serve is running here")
+    if serving(config) != pid:
+        sys.exit(f"wick: what wick.pid names ({pid}) isn't wick serve")
+    (config.data / "reload.json").write_text(json.dumps({"within": within}))
+    os.kill(pid, signal.SIGUSR1)
+    if within:
+        print(
+            f"wick ({pid}) starts again once the turns running now have ended, in {within / 60:g} minutes at most: its "
+            "terminal says whom it's waiting for. `wick reload --now` cuts that short."
+        )
+    else:
+        print(f"wick ({pid}) starts again now.")
 
 
 async def offering_from_here(args: argparse.Namespace, command: list[str]) -> None:

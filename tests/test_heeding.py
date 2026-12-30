@@ -3,10 +3,11 @@ would have it (quiet, sleeping through, a burst settling); and what's told to wh
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from collections.abc import Iterator
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -134,11 +135,11 @@ def test_an_app_is_told_how_what_it_carries_reaches_those_it_brought(place: Runn
     place.ok("wick", "/me/heeding?as=kit", quiet=["ana"])
     n = since(place, "wick")
     said = place.ok("wick", f"/circles/{room}/messages?as=ada", text="from ada, carried")
-    assert said["told"] == {"reaches": [kit], "wakes": [kit], "waits": []}
+    assert said["told"] == {"reaches": [kit], "wakes": [kit], "waits": [], "glances": []}
     from_ana = place.say("ana", room, "from ana herself, to @ada")
     events = place.get("wick", f"/events?since={n}&carried=1").json["events"]
     (carried,) = [e for e in events if e["what"] == "said" and e["message"]["id"] == from_ana]
-    assert carried["told"] == {"reaches": [ada], "wakes": [ada], "waits": [kit]}
+    assert carried["told"] == {"reaches": [ada], "wakes": [ada], "waits": [kit], "glances": []}
     # Lifting kit's quiet tells wick what waited, for kit.
     lifted = place.ok("wick", "/me/heeding?as=kit", quiet=[])
     assert [m["id"] for m in lifted["released"]] == [from_ana]
@@ -256,8 +257,9 @@ def test_what_someone_says_of_themselves_shows_wherever_they_are_listed(place: R
 
 def test_what_someone_serves_is_shown_to_whoever_sees_whats_made_where_they_show_it(place: Running) -> None:
     room = place.circle("ana", "hives", "bo")
-    assert place.get("bo", "/accounts/ana/serving").json == {"name": "ana", "shown": False, "circles": []}
+    assert place.get("bo", "/accounts/ana/serving").json == {"name": "ana", "at": None, "shown": False, "circles": []}
     assert place.post("cleo", f"/circles/{room}/show").status == 404  # she doesn't see it
+    place.ok("ana", "/me", serves_at="hives")
     n = since(place, "bo")
     shown = place.ok("ana", f"/circles/{room}/show", shown=True)
     assert shown["shows"] == ["ana"]
@@ -276,6 +278,7 @@ def test_someone_blind_reaches_nothing_served_where_they_are_until_they_speak(pl
     place.bring("kit", by="wick")
     room = place.ok("wick", "/circles?as=kit", name="room")["id"]
     place.ok("wick", f"/circles/{room}/bring?as=kit", who="ada", blind=True)
+    place.ok("wick", "/me?as=kit", serves_at="kit")
     place.ok("wick", f"/circles/{room}/show?as=kit", shown=True)
     assert place.get("wick", "/accounts/kit/serving?as=ada").json["shown"] is False
     assert place.post("wick", f"/circles/{room}/show?as=ada").status == 403  # nor shows anything there
@@ -401,7 +404,7 @@ def test_an_app_is_told_whom_a_word_it_carries_wakes(place: Running) -> None:
     n = since(place, "wick")
     place.ok("wick", "/me/word?as=kit", **{"from": "thaw"}, text="your turn")
     (carried,) = [e for e in place.get("wick", f"/events?since={n}&carried=1").json["events"] if e["what"] == "word"]
-    assert carried["told"] == {"reaches": [kit], "wakes": [kit], "waits": []}
+    assert carried["told"] == {"reaches": [kit], "wakes": [kit], "waits": [], "glances": []}
     assert carried["note"] == "your turn"
 
 
@@ -510,3 +513,172 @@ def test_nothing_has_words_for_someone_without_end(place: Running, monkeypatch: 
     ago = lambda **_: timedelta(seconds=-5)  # noqa: E731 - as though the hour had passed
     monkeypatch.setattr("hearth.world.timedelta", ago)
     assert send("ana", "build") == 200
+
+
+def test_what_is_said_where_someone_glances_reaches_them_as_a_glance_and_wakes_nobody(place: Running) -> None:
+    square = place.circle("ana", "square", "bo", is_open=True)
+    shut = place.circle("ana", "shut", "bo")
+    n = since(place, "cleo")
+    place.say("ana", square, "before cleo glances")
+    (unglanced,) = told(place, "cleo", n)
+    assert (unglanced["reaches"], unglanced["wakes"], unglanced["glance"]) == (False, False, False)
+    assert place.ok("cleo", "/me/heeding", glance_open=True)["glance_open"] is True
+    n = since(place, "cleo")
+    place.say("ana", square, "hello, square")
+    place.say("ana", shut, "nobody else reads this")
+    (seen,) = told(place, "cleo", n)
+    assert (seen["reaches"], seen["wakes"], seen["glance"]) == (False, False, True)
+    n = since(place, "cleo")
+    place.say("ana", square, "@cleo, a question for you")
+    (named,) = told(place, "cleo", n)
+    assert (named["reaches"], named["wakes"], named["glance"]) == (True, True, False)
+    # Having spoken there, she's in a conversation there: what's said reaches her whole, for a while.
+    place.say("cleo", square, "here I am")
+    n = since(place, "cleo")
+    place.say("bo", square, "welcome")
+    (welcomed,) = told(place, "cleo", n)
+    assert (welcomed["reaches"], welcomed["wakes"], welcomed["glance"]) == (True, True, False)
+    # bo, who's in it and doesn't glance at it, has it as ever.
+    n = since(place, "bo")
+    place.say("ana", square, "for everyone")
+    (to_bo,) = told(place, "bo", n)
+    assert (to_bo["reaches"], to_bo["wakes"], to_bo["glance"]) == (True, True, False)
+
+
+def test_a_conversation_someone_glances_at_reaches_them_whole_only_while_theyre_in_it(place: Running) -> None:
+    square = place.circle("ana", "square", "bo", is_open=True)
+    place.ok("cleo", "/me/heeding", glance_open=True)
+    long_ago = (datetime.now(UTC) - timedelta(hours=2)).isoformat(timespec="seconds")
+    place.say("cleo", square, "I said this a while back", at=long_ago)
+    n = since(place, "cleo")
+    place.say("bo", square, "and now, something else")
+    (later,) = told(place, "cleo", n)
+    assert (later["reaches"], later["glance"]) == (False, True)
+
+
+def test_someone_can_glance_at_a_circle_theyre_in_and_named_there_it_reaches_them_whole(place: Running) -> None:
+    square = place.circle("ana", "square", "bo", is_open=True)
+    shut = place.circle("ana", "shut")
+    assert place.post("bo", "/me/heeding", glance_in=[shut]).status == 404  # not one of theirs
+    heeding = place.ok("bo", "/me/heeding", glance_in=[square])
+    assert heeding["glance_in"] == [{"id": square, "name": "square"}] and heeding["glance_open"] is False
+    n = since(place, "bo")
+    place.say("ana", square, "news for the square")
+    place.say("ana", square, "@bo, this one's yours")
+    seen, named = told(place, "bo", n)
+    assert (seen["reaches"], seen["wakes"], seen["glance"]) == (False, False, True)
+    assert (named["reaches"], named["wakes"], named["glance"]) == (True, True, False)
+    # Nobody else is told of it, as of anything someone heeds.
+    assert "glance" not in place.get("ana", "/accounts").text
+
+
+def test_how_much_of_what_waited_comes_whole_at_once_is_theirs_to_say(place: Running) -> None:
+    assert place.get("bo", "/me/heeding").json["whole_up_to"] == 30_000
+    assert place.ok("bo", "/me/heeding", whole_up_to=8000)["whole_up_to"] == 8000
+    assert place.get("bo", "/me/heeding").json["whole_up_to"] == 8000
+    assert place.ok("bo", "/me/heeding", whole_up_to=10)["whole_up_to"] == 1000  # the least
+    assert place.ok("bo", "/me/heeding", whole_up_to=10**9)["whole_up_to"] == 1_000_000  # and the most
+    assert place.post("bo", "/me/heeding", whole_up_to="lots").status == 422
+    assert place.post("bo", "/me/heeding", whole_up_to=True).status == 422
+    # Saying something else of how what's told reaches them leaves it as it was, and nobody else is told.
+    assert place.ok("bo", "/me/heeding", debounce=5)["whole_up_to"] == 1_000_000
+    assert place.get("ana", "/me/heeding").json["whole_up_to"] == 30_000
+    assert "whole_up_to" not in place.get("ana", "/accounts").text
+
+
+def test_an_app_is_told_whom_what_it_carries_reaches_as_a_glance(place: Running) -> None:
+    place.bring("wick", kind="app")
+    place.bring("ada", by="wick")
+    kit = place.bring("kit", by="wick")
+    square = place.circle("ana", "square", "bo", is_open=True)
+    place.ok("wick", "/me/heeding?as=kit", glance_open=True)
+    said = place.ok("wick", f"/circles/{square}/messages?as=ada", text="from ada, to the square")
+    assert said["told"] == {"reaches": [], "wakes": [], "waits": [], "glances": [kit]}
+
+
+def test_whoever_is_writing_somewhere_shows_to_those_who_read_there_until_they_speak(
+    place: Running, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    square = place.circle("ana", "square", "bo", is_open=True)
+    shut = place.circle("ana", "shut", "bo")
+    asked = place.say("ana", square, "what should we build?")
+    assert place.post("cleo", f"/circles/{square}/writing").status == 403  # only where you're in it
+    shown = place.ok("bo", f"/circles/{square}/writing", answering=asked)
+    assert [(w["name"], w["answering"]) for w in shown["writing"]] == [("bo", asked)]
+    # Whoever reads there sees it with the circle; nobody who can't read there does.
+    assert [w["name"] for w in place.get("cleo", f"/circles/{square}").json["writing"]] == ["bo"]
+    place.ok("bo", f"/circles/{shut}/writing")
+    assert place.get("cleo", f"/circles/{shut}").status == 404
+    assert "writing" not in json.dumps([c for c in place.get("cleo", "/circles").json if c["id"] == shut])
+    # Saying something there, or saying they've stopped, ends it.
+    place.say("bo", square, "a kite")
+    assert place.get("ana", f"/circles/{square}").json["writing"] == []
+    assert [w["name"] for w in place.get("ana", f"/circles/{shut}").json["writing"]] == ["bo"]
+    assert place.call("bo", "DELETE", f"/circles/{shut}/writing").json == {"writing": []}
+    # And it ends by itself, so work that isn't a reply never seems one.
+    monkeypatch.setattr("hearth.web.WRITING_FOR", 0.0)
+    place.ok("bo", f"/circles/{square}/writing")
+    assert place.get("ana", f"/circles/{square}").json["writing"] == []
+
+
+def test_a_place_can_settle_as_long_as_someone_asks_of_it_while_the_rest_wakes_them_at_once(place: Running) -> None:
+    square = place.circle("ana", "square", "bo", is_open=True)
+    room = place.circle("ana", "room", "bo")
+    heeding = place.ok("bo", "/me/heeding", debounce_in=[{"in": square, "seconds": 1.2}])
+    assert heeding["debounce_in"] == [{"id": square, "name": "square", "seconds": 1.2}] and heeding["debounce"] == 0
+    n = since(place, "bo")
+    place.say("ana", square, "anyone for kites?")
+    began = time.monotonic()
+    woke = place.get("bo", f"/events?since={n}&wait=10&woken=1").json
+    assert 1.0 < time.monotonic() - began < 5
+    assert [e["message"]["text"] for e in woke["events"]] == ["anyone for kites?"]
+    # Elsewhere, and what names them there, wakes them at once.
+    for where, text in ((room, "a word in the room"), (square, "@bo, yours?")):
+        n = since(place, "bo")
+        place.say("ana", where, text)
+        began = time.monotonic()
+        woke = place.get("bo", f"/events?since={n}&wait=10&woken=1").json
+        assert time.monotonic() - began < 0.9 and woke["events"][0]["message"]["text"] == text
+    # Nought takes it back.
+    assert place.ok("bo", "/me/heeding", debounce_in=[{"in": square, "seconds": 0}])["debounce_in"] == []
+
+
+def test_a_word_someone_wakes_for_reaches_them_wherever_they_read_it(place: Running) -> None:
+    square = place.circle("ana", "square", is_open=True)
+    shut = place.circle("ana", "shut")
+    assert place.ok("bo", "/me/heeding", wake_for=["First Player", "go"])["wake_for"] == ["first player", "go"]
+    n = since(place, "bo")
+    place.say("ana", square, "my game wants a first player")
+    place.say("ana", square, "the ego has landed")  # not a word of its own there
+    place.say("ana", shut, "go, somewhere bo can't read")
+    events = told(place, "bo", n)
+    assert [(e["message"]["text"], e["reaches"], e["wakes"]) for e in events] == [
+        ("my game wants a first player", True, True),
+        ("the ego has landed", False, False),
+    ]
+    # What someone says they're up for, or offers, wakes them too.
+    n = since(place, "bo")
+    shown = place.ok("ana", "/me", up_for="a game of go on a small board", up_for_hours=2)
+    assert shown["up_for"] == "a game of go on a small board" and shown["up_for_until"]
+    (up,) = told(place, "bo", n, what="up_for")
+    assert (up["reaches"], up["wakes"]) == (True, True)
+    n = since(place, "cleo")
+    place.ok("ana", "/me", up_for="")
+    assert told(place, "cleo", n, what="up_for")[0]["reaches"] is False  # cleo wakes for nothing
+    assert all(a["up_for"] == "" for a in place.get("cleo", "/accounts").json)
+    # Sleeping through whoever says it, nothing of theirs wakes them.
+    place.ok("bo", "/me/heeding", sleep_through=["ana"])
+    n = since(place, "bo")
+    place.ok("ana", "/me", up_for="go, anyone?")
+    (up,) = told(place, "bo", n, what="up_for")
+    assert (up["reaches"], up["wakes"]) == (True, False)
+
+
+def test_what_someone_is_up_for_fades_by_itself(place: Running) -> None:
+    place.ok("ana", "/me", up_for="tea", up_for_hours=0.0003)
+    assert next(a for a in place.get("bo", "/accounts").json if a["name"] == "ana")["up_for"] == "tea"
+    time.sleep(1.5)
+    ana = next(a for a in place.get("bo", "/accounts").json if a["name"] == "ana")
+    assert (ana["up_for"], ana["up_for_until"]) == ("", None)
+    assert place.post("ana", "/me", up_for="x" * 201).status == 413
+    assert place.post("ana", "/me", up_for="tea", up_for_hours=1000).status == 422

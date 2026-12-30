@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import sys
 import sqlite3
 import subprocess
 from dataclasses import replace
@@ -36,7 +38,7 @@ from wick import room
 from wick.config import Config
 from wick.door import Door
 from wick.guide import render
-from wick.hearth import Hearth, Refused, answers, login_of_wick, running
+from wick.hearth import Hearth, Refused, alive, answers, left_behind, login_of_wick, running
 from wick.hub import Hub
 from wick.store import Person, Place, Someone, Store
 
@@ -168,6 +170,62 @@ async def test_an_open_circle_is_a_channel_where_the_bot_may_make_one(hub: Hub) 
     assert "Opened #Clouds" in await call(hub, ada, "start_circle", name="Clouds", open=True)
     await call(hub, ada, "send", place="#Clouds", text="cumulus")
     assert "cumulus" in [text for _, _, text in posted(hub)]
+
+
+async def test_a_circle_within_a_channel_is_a_thread_of_that_channels(hub: Hub) -> None:  # noqa: F811
+    ada, kit = await spawn(hub, place=10, name="ada"), await spawn(hub, place=20, name="kit")
+    told = await call(hub, ada, "start_circle", name="Beans", within="garden", open=True, about="runner beans")
+    assert "Opened #garden › Beans" in told and "isn't on Discord" not in told
+    beans = next(p for p in hub.store.places() if p.name == "Beans")
+    assert beans.kind == "thread" and beans.within == 20 and hub.store.is_in(beans.id, ada)
+    assert ("hearth", beans.id, "-# **ada** opened this thread: runner beans.") in posted(hub)
+    assert any("ada opened a thread in #garden" in n for n in notices(hub, kit))
+    garden = hub.store.place(20)
+    assert garden is not None and beans.circle is not None
+    shown = on_hearth(hub).get("wick", f"/circles/{beans.circle}").json
+    assert shown["within"] == garden.circle and shown["open"]
+    # Closed, it waits on hearth until a person comes: then it's a private thread of that channel's, not of where ada
+    # last spoke.
+    assert "isn't on Discord" in await call(hub, ada, "start_circle", name="Seeds", within="garden", bring=["kit"])
+    await call(hub, ada, "bring_in", thread="Seeds", who="cleo_c")
+    seeds = next(p for p in hub.store.places() if p.name == "Seeds")
+    assert seeds.kind == "private thread" and seeds.within == 20
+    # A thread in a channel only some of the server see is seen only by them, so it can't be open to everyone.
+    hub.store.keep_place(Place(id=41, name="staff", kind="channel", server=1, within=None, closed=True))
+    await hub.enter(41, ada)
+    refused = await call(hub, ada, "start_circle", name="Rota", within="staff", open=True)
+    assert "only some of the server see" in refused and "Rota" not in await call(hub, ada, "look")
+
+
+async def test_a_circle_within_a_circle_is_a_side_conversation_of_it(hub: Hub) -> None:  # noqa: F811
+    ada, kit, zed = [await spawn(hub, name=n) for n in ("ada", "kit", "zed")]
+    await call(hub, ada, "start_circle", name="Hives", bring=["kit"])
+    told = await call(hub, kit, "start_circle", name="Queens", within="Hives", bring=["ada"])
+    assert "Opened Queens" in told and "isn't on Discord" in told
+    hives, queens = [next(p for p in hub.store.places() if p.name == n) for n in ("Hives", "Queens")]
+    assert on_hearth(hub).get(as_them(hub, kit), f"/circles/{queens.circle}").json["within"] == hives.circle
+    assert "Queens" not in await call(hub, zed, "look")
+    # Open, it's a channel of its own, beside the rest as #general is, and still inside Hives on hearth: even when
+    # Discord tells of the channel before it's done being made, and wick would give a channel it hears of a circle.
+    hub.discord.may_open_channels = True  # type: ignore[attr-defined]
+    making, heard = hub.discord.open_channel, []
+
+    async def told_of_first(name: str, about: str) -> Place | None:
+        channel = await making(name, about)
+        if channel is not None:
+            heard.append(asyncio.create_task(hub.keep_place(channel)))
+            await asyncio.sleep(0)
+        return channel
+
+    hub.discord.open_channel = told_of_first  # type: ignore[method-assign]
+    assert "Opened #Drones" in await call(hub, ada, "start_circle", name="Drones", within="Hives", open=True)
+    await asyncio.gather(*heard)
+    drones = next(p for p in hub.store.places() if p.name == "Drones")
+    assert drones.kind == "channel" and drones.circle is not None and hub.store.is_in(drones.id, ada)
+    circles = [c for c in on_hearth(hub).get("wick", "/circles").json if c["name"] == "Drones"]
+    assert [(c["id"], c["open"]) for c in circles] == [(drones.circle, True)]
+    assert on_hearth(hub).get(as_them(hub, ada), f"/circles/{drones.circle}").json["within"] == hives.circle
+    assert "Drones" in await call(hub, zed, "look")
 
 
 async def test_anyone_in_the_server_talks_with_an_agent_in_dms_of_their_own(hub: Hub) -> None:  # noqa: F811
@@ -693,16 +751,26 @@ async def test_what_an_agent_serves_reaches_those_they_show_it_to_through_their_
             await door.close()
 
     status, said = await ask(kit, "http://hearth/hives?n=1", Host="ada.localhost:5810")
+    assert status == 404 and "Nothing is served at ada" in said  # it's at no name of hers
+    await call(hub, ada, "serve_at", address="garden")
+    status, said = await ask(kit, "http://hearth/hives?n=1", Host="garden.localhost:5810")
     assert status == 403 and "isn't shown to you" in said
-    assert "Whoever sees what's made in Bees" in await call(hub, ada, "show_served", place="Bees")
-    status, said = await ask(kit, "http://hearth/hives?n=1", Host="ada.localhost:5810", **{"X-Hearth-Visitor": "ada"})
+    told = await call(hub, ada, "show_served", place="Bees")
+    assert "Whoever sees what's made in Bees" in told and "`http://garden.localhost:5810/`" in told
+    status, said = await ask(
+        kit, "http://hearth/hives?n=1", Host="garden.localhost:5810", **{"X-Hearth-Visitor": "ada"}
+    )
     assert (status, said) == (200, {"path": "/hives?n=1", "visitor": "kit"})
-    assert (await ask(kit, "http://hearth/served/ada/mcp"))[1] == {"path": "/mcp", "visitor": "kit"}
-    assert (await ask(zed, "http://hearth/", Host="ada.localhost"))[0] == 403  # not in Bees
+    assert (await ask(kit, "http://hearth/served/garden/mcp"))[1] == {"path": "/mcp", "visitor": "kit"}
+    assert (await ask(kit, "http://hearth/served/Garden/mcp"))[0] == 200
+    assert (await ask(zed, "http://hearth/", Host="garden.localhost"))[0] == 403  # not in Bees
     status, said = await ask(kit, "http://hearth/me")
     assert status == 200 and said["name"] == "kit"  # the rest is hearth, as ever
+    await call(hub, ada, "serve_at", address="meadow")  # where it's shown, it's shown at its address now
+    assert (await ask(kit, "http://hearth/served/garden/"))[0] == 404
+    assert (await ask(kit, "http://hearth/", Host="meadow.localhost"))[0] == 200
     assert "isn't shown" in await call(hub, ada, "show_served", place="Bees", shown=False)
-    assert (await ask(kit, "http://hearth/", Host="ada.localhost"))[0] == 403
+    assert (await ask(kit, "http://hearth/", Host="meadow.localhost"))[0] == 403
     await room_of_ada.cleanup()
 
 
@@ -785,6 +853,55 @@ async def spawn_in_room(hub: Hub) -> int:  # noqa: F811
     agent = hub.store.new_agent(name="ada", model="m", spawned_by="Ben", brief="", here=None)
     await hub.account_of(Someone("agent", agent.id, "ada"))
     return agent.id
+
+
+def test_a_hearth_is_left_behind_only_where_the_wick_that_started_it_is_gone(tmp_path: Path) -> None:
+    data, kept, proc = tmp_path / "w", tmp_path / "hearth-started.json", tmp_path / "proc"
+    for pid, parent, line in ((7, 1, f"/v/bin/hearth\0--data\0{data}\0serve\0"), (8, 1, "vim\0serve\0")):
+        (proc / str(pid)).mkdir(parents=True)
+        (proc / str(pid) / "cmdline").write_bytes(line.encode())
+        (proc / str(pid) / "stat").write_text(f"{pid} (hearth (odd)) S {parent} {pid} {pid}")
+    assert left_behind(kept, data, proc) is None, "nothing kept: no hearth wick started"
+    kept.write_text(json.dumps({"hearth": 7, "wick": 5}))
+    assert left_behind(kept, data, proc) == 7, "its wick is gone, and something else took it on"
+    kept.write_text(json.dumps({"hearth": 7, "wick": 1}))
+    assert left_behind(kept, data, proc) is None, "the wick that started it runs it still"
+    kept.write_text(json.dumps({"hearth": 8, "wick": 5}))
+    assert left_behind(kept, data, proc) is None, "what runs as that pid now isn't hearth"
+    assert left_behind(kept, tmp_path / "elsewhere", proc) is None
+
+
+WICK_THAT_DIES = """
+import asyncio, sys
+from pathlib import Path
+from wick.hearth import running
+
+async def main() -> None:
+    async with running(Path(sys.argv[1]), port=0, url="", kept=Path(sys.argv[2])):
+        print("up", flush=True)
+        await asyncio.sleep(3600)
+
+asyncio.run(main())
+"""
+
+
+async def test_a_hearth_a_wick_left_behind_is_stopped_and_hearth_started_as_it_is_now(tmp_path: Path) -> None:
+    """As on 30 December 2026: a wick ended without stopping its hearth, and the next used it, on yesterday's code."""
+    data, kept = tmp_path / "w", tmp_path / "hearth-started.json"
+    wick = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", WICK_THAT_DIES, str(data), str(kept), stdout=asyncio.subprocess.PIPE
+    )
+    assert wick.stdout is not None
+    assert await asyncio.wait_for(wick.stdout.readline(), 60) == b"up\n"
+    old = json.loads(kept.read_text())["hearth"]
+    wick.kill()  # as nothing it does as it ends runs
+    await wick.wait()
+    assert await answers(data / "hearth.sock"), "the hearth it started runs on without it"
+    async with running(data, port=0, url="", kept=kept) as at:
+        assert not alive(old)
+        assert json.loads(kept.read_text())["hearth"] != old
+        assert await answers(at)
+    assert not await answers(at) and not kept.exists()
 
 
 async def test_wick_starts_hearth_where_nothing_runs_it_and_again_if_it_stops(tmp_path: Path) -> None:

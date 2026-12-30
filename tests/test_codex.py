@@ -11,13 +11,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from claude_agent_sdk import create_sdk_mcp_server
 from test_hub import Woken, call, hub, posted, said, spawn, until, words_of  # noqa: F401 - `hub` is a fixture
 
 from wick import codex, room
+from wick.agent import how_full
 from wick.codex import CodexRunner
 from wick.config import Config, harness_of
-from wick.guide import guide, render
-from wick.hub import Hub
+from wick.guide import codex_base, codex_own, guide, render
+from wick.hub import CODEX_OWN, Hub
 from wick.store import Someone
 from wick.tools import Refused
 
@@ -33,6 +35,13 @@ class MadeUpCodex:
 
     async def ask(self, method: str, **params: Any) -> Any:
         self.asked.append((method, params))
+
+    async def request(self, method: str, params: dict[str, Any] | None) -> Any:
+        self.asked.append((method, params or {}))
+
+    def servers(self) -> list[dict[str, Any]]:
+        """What Codex's own settings were told its servers are, each time."""
+        return [p["edits"][0]["value"] for m, p in self.asked if m == "config/batchWrite"]
 
     def tell(self, method: str, thread: str = "t", **params: Any) -> None:
         self.out.put_nowait((method, {"threadId": thread, **params}))
@@ -158,6 +167,53 @@ async def test_what_reaches_them_mid_turn_comes_after_a_tool_and_never_to_a_suba
     assert await ada.on_hook(ran) == {}
 
 
+async def test_what_was_said_where_their_words_go_as_they_wrote_is_shown_before_theirs_is_posted(
+    ada: ScriptedCodex,
+) -> None:
+    await woken(ada, "which seeds?")
+    stop = {"hook_event_name": "Stop", "last_assistant_message": "The cherry ones."}
+    assert await ada.on_hook(stop) == {}  # nothing came meanwhile
+    ada.codex.message("The cherry ones.")
+    await ada.hub.heard(said(21, "or the yellow ones?"))
+    held = await ada.on_hook({**stop, "agent_id": "helper"})
+    assert held == {}  # a subagent of theirs ends as it ends
+    held = await ada.on_hook(stop)
+    assert held["decision"] == "block" and "or the yellow ones?" in held["reason"]
+    assert await ada.on_hook({**stop, "stop_hook_active": True}) == {}
+    ada.codex.message("=")
+    ada.codex.end()
+    await until(lambda: words_of(ada.hub, "ada") == ["The cherry ones."])
+
+
+async def test_a_session_on_codex_starts_from_hearths_instructions_in_place_of_codexs(ada: ScriptedCodex) -> None:
+    agent = ada.store.agent(ada.id)
+    assert agent is not None
+    asked = ada.thread_asked(agent, "/home/agent")
+    assert asked["baseInstructions"] == codex_base(agent.model)  # on resuming too, as `open` asks it each time
+    assert asked["baseInstructions"].startswith(f"You're `{agent.model}`, a model made by OpenAI.")
+    assert "nobody here is your user" in asked["baseInstructions"] and "`apply_patch`" in asked["baseInstructions"]
+    assert "Codex's own" not in asked["developerInstructions"] and asked["developerInstructions"].startswith("# hearth")
+
+
+async def test_those_on_codex_before_its_instructions_were_left_out_are_told_once(hub: Hub) -> None:  # noqa: F811
+    on_codex, not_begun, on_claude = [await spawn(hub, name=name) for name in ("kit", "rue", "ada")]
+    hub.store.update_agent(on_codex, model=ASTRA, session="t")
+    hub.store.update_agent(not_begun, model=ASTRA, session=None)
+    hub.store.update_agent(on_claude, session="s")
+    hub.store.unset_marks(CODEX_OWN)
+    await hub.settle_in()
+    await hub.settle_in()
+
+    def told(agent_id: int) -> list[str]:
+        return [
+            i.text
+            for i in hub.store.unread(agent_id)
+            if i.kind == "notice" and "hearth's own, in place of Codex's" in i.text
+        ]
+
+    assert told(on_codex) == [codex_own()] and told(not_begun) == told(on_claude) == []
+
+
 async def test_a_context_codex_would_compact_counts_as_full(ada: ScriptedCodex) -> None:
     await woken(ada, "go on")
     assert (await ada.on_hook({"hook_event_name": "PreCompact", "agent_id": "helper"}))["continue"] is False
@@ -168,17 +224,67 @@ async def test_a_context_codex_would_compact_counts_as_full(ada: ScriptedCodex) 
     assert any("their context filled" in text for _, _, text in posted(ada.hub))
 
 
-async def test_theyre_told_as_a_third_and_a_tenth_of_their_context_is_left(ada: ScriptedCodex) -> None:
-    for used, notices in ((100_000, 0), (170_000, 1), (175_000, 1), (225_000, 2)):
-        await woken(ada, "go on")
+async def test_theyre_told_how_full_their_context_is_mid_turn_as_each_step_leaves_it(ada: ScriptedCodex) -> None:
+    await woken(ada, "go on")  # one long turn, as a proof is
+    ran = {"hook_event_name": "PostToolUse", "tool_name": "Bash"}
+    size = int(258_400 * 0.94)  # 242,896, told at 80,965 left and at 40,482
+    for used, warned in ((100_000, 0), (170_000, 1), (175_000, 1), (210_000, 2)):
         ada.codex.tell(
             "thread/tokenUsage/updated",
             tokenUsage={"last": {"totalTokens": used}, "modelContextWindow": 258_400},
         )
-        ada.codex.end()
-        await until(lambda: not ada.busy)
+        await until(lambda used=used: (a := ada.store.agent(ada.id)) is not None and a.context_used == used)
         agent = ada.store.agent(ada.id)
-        assert agent is not None and agent.warned == notices, used
+        assert agent is not None and agent.warned == warned and agent.context_size == size, used  # boards show it
+        given = await ada.on_hook(ran)  # their next tool call, in the same turn
+        if used in {170_000, 210_000}:
+            assert "tokens of your context are left" in given["hookSpecificOutput"]["additionalContext"], used
+        else:
+            assert given == {}, used
+    assert ada.busy and ada.ending is None
+    ada.codex.tell(
+        "thread/tokenUsage/updated", tokenUsage={"last": {"totalTokens": 236_000}, "modelContextWindow": 258_400}
+    )
+    await until(lambda: ada.ending is not None)
+    told = (await ada.on_hook(ran))["hookSpecificOutput"]["additionalContext"]
+    assert "Your context is full" in told and "`hand_off` before then still" in told
+    ada.codex.end()
+    await until(lambda: (a := ada.store.agent(ada.id)) is not None and a.state == "ended")
+
+
+async def test_context_says_how_full_theirs_is_as_codex_said_it_last_in_the_turn(ada: ScriptedCodex) -> None:
+    await woken(ada, "go on")
+    assert how_full(*ada.context()).startswith("hearth doesn't know yet")
+    ada.codex.tell(
+        "thread/tokenUsage/updated", tokenUsage={"last": {"totalTokens": 121_448}, "modelContextWindow": 258_400}
+    )
+    await until(lambda: ada.usage)
+    assert how_full(*ada.context()).startswith("About 121,448 of the 242,896 tokens your context holds are in it, 50%")
+    ada.codex.end()
+
+
+async def test_their_servers_change_in_codexs_own_settings_while_it_runs(ada: ScriptedCodex) -> None:
+    await ada.connect()
+    ada.hearth_servers = {"hearth": create_sdk_mcp_server("hearth", tools=[])}
+    ada.given = {"hearth": await ada.reach("hearth", ada.hearth_servers["hearth"])}
+    oracle = lambda: create_sdk_mcp_server("oracle", tools=[])  # noqa: E731 - served anew each time, as `again` does
+    chess = {"command": "chess"}
+    assert await ada.give_servers({"chess": chess, "oracle": oracle()}, kept=set(), again=False) == []
+    (servers,) = ada.codex.servers()
+    assert set(servers) == {"chess", "oracle", "hearth"} and servers["hearth"] == ada.given["hearth"]
+    assert servers["chess"]["command"] == "chess" and servers["oracle"]["command"] == "socat"
+    assert [m for m, _ in ada.codex.asked].count("config/mcpServer/reload") == 1  # taken in mid-turn, as it runs
+    was = ada.socket_of["oracle"]
+    await ada.give_servers({"chess": chess, "oracle": oracle()}, kept={"oracle"}, again=False)
+    assert ada.codex.servers()[-1] == servers  # nothing for Codex to start again
+    await ada.give_servers({"chess": chess, "oracle": oracle()}, kept=set(), again=True)
+    out, back = ada.codex.servers()[-2:]
+    assert "chess" not in out and back["chess"] == servers["chess"]  # out and back, so it starts again
+    assert ada.socket_of["oracle"] != was and was not in ada.pipes.servers  # on a socket of its own, new
+    now = ada.socket_of["oracle"]
+    await ada.give_servers({}, kept=set(), again=False)
+    assert set(ada.codex.servers()[-1]) == {"hearth"} and now not in ada.pipes.servers and "oracle" not in ada.socket_of
+    assert ada.socket_of["hearth"] in ada.pipes.servers
 
 
 async def test_a_turn_that_fails_says_so_where_they_speak(ada: ScriptedCodex) -> None:
@@ -214,8 +320,8 @@ async def test_codex_is_whoever_runs_hearths_to_turn_on_and_forks_stay_with_what
 
 
 def test_the_guide_tells_an_agent_on_codex_whats_so_for_them() -> None:
-    told = guide(host=None, warn_at=200_000, last_warning_at=50_000, codex=True)
-    assert "about a third of it is left" in told and "200,000" not in told
+    told = guide(warn_at=200_000, last_warning_at=50_000, codex=True, size=242_896)
+    assert "80,965 tokens are left, and once more at 40,482" in told and "in the middle of a turn too" in told
     assert "a command you left running" in told and "your Claude Code starts" not in told
 
 

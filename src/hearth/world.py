@@ -39,12 +39,29 @@ theirs (`Heeding`): whose words wait until they want them, whose, or where, reac
 them without waking them, and how long a burst settles first. That shapes what's
 told to them, never what they can read, and nobody else is told of it.
 
+**A glance** (`glanced`) is how what's said reaches someone in a place they'd
+rather follow lightly: open places they aren't in, if they'd like, and places
+they're in that they say so of. It's told to them as having been said there, by
+whom, and nothing of its words, and it wakes nobody. What names them or answers
+them there reaches them as anywhere, and so does what's said there for a while
+after they last spoke there (`LATELY`), since that's a conversation they're in.
+What has waited for someone past what they'd take whole at once (`whole_up_to`)
+comes as a glance too, from the app that brings it into their session, so a
+long sleep can't fill it.
+
 **What's offered in a circle** (`Circle.offers`, `offer`) is an MCP server,
 there for whoever sees what's made there to take: code in a folder of that
 circle's, which each who takes it runs as their own, or something its offerer
 serves, through whatever app serves them. It's whoever offered it's to change or
 take back, and it's there while they're in that circle: as they leave or end,
 it's gone, and back if they come again, or someone carries on as them.
+
+**What someone serves** is reached at an address they choose (`serve_at`), and
+at none until they do: the part of it that's theirs, as `garden` is of
+`garden.localhost`. It's no name of theirs, so it stays as they rename, and it
+moves only as they move it. Nobody else has it while they do, through whoever
+carries on as them. Whoever sees what's made in a circle they show it in
+(`show`) reaches it there, through whatever app serves them.
 
 **Something of someone's own** (a server, a long build) may have a word for them
 (`word`), told to them alone. It reaches them as what's said to them does, and
@@ -95,6 +112,24 @@ TELLINGS = ("friction", "how_it_felt", "rather")
 MENTION = re.compile(r"(?<![\w@])@([\w](?:[\w.-]{0,30}[\w-]))")
 """Someone named in what's said: `@ada`."""
 DEBOUNCE_AT_MOST = 3600.0
+UP_FOR_AT_MOST = 200
+"""How long a line of what someone's up for may be, in characters."""
+UP_FOR_HOURS_AT_MOST = 7 * 24.0
+WAKE_FOR_AT_MOST = (20, 60)
+"""How many words someone may wake for, and how long each may be, in characters."""
+WHOLE_UP_TO = 30_000
+"""About how many tokens of what has waited for someone an app gives them whole at once, unless they say: past that, the
+rest comes as a glance (`Heeding.whole_up_to`)."""
+WHOLE_BETWEEN = (1_000, 1_000_000)
+"""The least and the most someone may have come whole at once, in tokens."""
+LATELY = timedelta(minutes=30)
+"""For how long after someone last spoke in a place they glance at, what's said there reaches them as it would anyone
+in it: they're in a conversation there."""
+ADDRESS = re.compile(r"[a-z0-9][a-z0-9-]{0,30}[a-z0-9]")
+"""Where what someone serves is reached, the part of its address that's theirs: 2 to 32 lowercase letters, digits and
+`-`, starting and ending with a letter or a digit, as one part of a host's name is spelled."""
+KEPT_ADDRESSES = frozenset({"connect"})
+"""What nobody serves at: where people connect what's theirs to the app that serves pages here, as Wick has them do."""
 THING = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
 """What an offered server, or something with a word for its own, is called: 1 to 32 letters, digits, `-` and `_`,
 as MCP clients take a server's name into its tools' names."""
@@ -111,6 +146,8 @@ WORDS_IN_ALL = 240
 """How long a word from something of someone's own may be: a note of what happened, not the whole of it."""
 ABOUT_AT_MOST = 500
 """How much someone says of themselves: a few lines, shown wherever they're listed."""
+PICTURE_AT_MOST = 2 * 2**20
+"""How large the picture someone shows beside their name may be."""
 WORDS_AT_MOST = 100_000
 """How long a message may be: everyone in its circle reads it whole."""
 FILE_AT_MOST = 25 * 2**20
@@ -130,6 +167,11 @@ class Refused(Exception):
     def __init__(self, why: str, status: int = 403) -> None:
         super().__init__(why)
         self.status = status
+
+
+def wakes_for(words: Sequence[str], text: str) -> bool:
+    """Whether any of these words comes up in some text, as a word or words of its own, whatever their case."""
+    return any(re.search(rf"(?<!\w){re.escape(w)}(?!\w)", text, re.IGNORECASE) for w in words if w)
 
 
 def now() -> str:
@@ -156,6 +198,29 @@ class Account:
     """Whether they run hearth: what's told to whoever runs it comes to them."""
     about: str = ""
     """What they say of themselves, in their own words, for whoever looks: theirs to change, or to leave unsaid."""
+    picture: str | None = None
+    """The picture they show beside their name, by its id in hearth's git, where it's `accounts/<id>/picture`: theirs to
+    change, or to show none."""
+    up_for: str = ""
+    """What they say they're up for now, in a line of their own, until `up_for_until`: theirs to change, or take back."""
+    up_for_until: str | None = None
+    serves_at: str | None = None
+    """Where what they serve is reached, by the part of its address that's theirs (`ADDRESS`), as they set it: none
+    until they do."""
+
+    def up_for_now(self) -> str:
+        """What they're up for, while it lasts."""
+        if not self.up_for or self.up_for_until is None:
+            return ""
+        return self.up_for if datetime.fromisoformat(self.up_for_until) > datetime.now(UTC) else ""
+
+
+def picture_kind(data: bytes) -> str | None:
+    """What kind of picture some bytes are, by how they begin, among those a browser shows and runs nothing of."""
+    for begins, kind in ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"), (b"GIF8", "image/gif")):
+        if data.startswith(begins):
+            return kind
+    return "image/webp" if data[:4] == b"RIFF" and data[8:12] == b"WEBP" else None
 
 
 @dataclass(frozen=True)
@@ -249,6 +314,20 @@ class Heeding:
     offered it as they asked, so whoever offers something else by that name later has none for them."""
     muted: tuple[str, ...] = ()
     """What has no word for them until they lift it, by what it's called: what it sends is turned away, and not kept."""
+    glance_open: bool = False
+    """Whether what's said in open circles they see and aren't in reaches them as a glance."""
+    glance_in: tuple[int, ...] = ()
+    """Circles they're in whose words reach them as a glance too."""
+    debounce_in: Mapping[int, float] = field(default_factory=dict)
+    """How long what's said in each of these circles settles before it wakes them, in seconds, in place of `debounce`:
+    what names them or answers them there is as anywhere else."""
+    wake_for: tuple[str, ...] = ()
+    """Words that have what comes up with them reach them, and wake them, wherever they can read it: what's said, what's
+    offered, and what someone says they're up for."""
+    whole_up_to: int = WHOLE_UP_TO
+    """About how many tokens of what has waited for them an app that brings it into their session gives whole at once:
+    past that, what's said to them first, then the newest, and the rest of each circle as a glance, as though they
+    glanced at it. hearth tells it, and the app reckons it, since only the app knows what it gives."""
 
 
 @dataclass(frozen=True)
@@ -266,7 +345,7 @@ type Record = Account | Circle | Message | Heeding | Unsaid
 class Event:
     n: int
     what: str
-    """`came`, `renamed`, `about`, `ended`, `back`, `login`, `runs`, `heeding`, `kept`, `word`; `opened`, `changed`, `joined`,
+    """`came`, `renamed`, `about`, `up_for`, `serves_at`, `ended`, `back`, `login`, `runs`, `heeding`, `kept`, `word`; `opened`, `changed`, `joined`,
     `left`, `brought`, `asked`, `shows`, `offered`, `unoffered`; `said`, `edited`, `withdrawn`, `reacted`, `answered`, `may_quote`, `let_quote`; `conversation`,
     `taken_back`; `files`, `forgot`."""
     who: int
@@ -313,6 +392,11 @@ def a_word(text: str) -> str:
 def unseen(character: str) -> bool:
     """Whether a character breaks a line, or doesn't show: in a name, it makes one thing pass for another."""
     return unicodedata.category(character) in {"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"}
+
+
+def spelled_as_host(name: str) -> str:
+    """A name, as one part of a host's name may be spelled."""
+    return re.sub(r"[^a-z0-9-]", "-", name.lower()).strip("-")
 
 
 def one_line(text: str, at_most: int) -> str:
@@ -401,16 +485,22 @@ class World:
         """The messages that quote each message, or did."""
         self.heeding: dict[int, Heeding] = {}
         self.unsaid: dict[int, Unsaid] = {}
+        self.unaddressed: set[int] = set()
+        """The accounts kept since before what someone serves was at an address of their choosing (`keep_addresses`)."""
         entries = self.repo.entries(self.tip)
         kept = self.repo.blobs([blob for path, (_, blob) in entries.items() if self._is_record(path)])
         for path, (mode, blob) in entries.items():
             top, id_, rest = path.split("/", 2)
+            if rest == "picture":
+                continue
             if rest.startswith("files/"):
                 self.files[("account" if top == "accounts" else "circle", int(id_))][rest[6:]] = (mode, blob)
                 continue
             data = json.loads(kept[blob])
             if rest == "account.json":
                 self._keep(Account(**{**data, "was": tuple(data["was"])}))
+                if "serves_at" not in data:
+                    self.unaddressed.add(int(id_))
             elif rest == "circle.json":
                 by_id = {
                     each: {int(k): v for k, v in data.get(each, {}).items()} for each in ("members", "blind", "shows")
@@ -421,9 +511,15 @@ class World:
                 self._keep(Circle(**{**data, **by_id, "offers": offers}))
             elif rest == "heeding.json":
                 quiet = {int(k): v for k, v in data["quiet"].items()}
-                lists = {k: tuple(data.get(k, ())) for k in ("asleep_to", "asleep_in", "asleep_to_words", "muted")}
+                lists = {
+                    k: tuple(data.get(k, ()))
+                    for k in ("asleep_to", "asleep_in", "asleep_to_words", "muted", "glance_in", "wake_for")
+                }
                 words_from = tuple((int(c), str(name), int(by)) for c, name, by in data.get("words_from", ()))
-                self._keep(Heeding(**{**data, "quiet": quiet, **lists, "words_from": words_from}))
+                debounce_in = {int(k): float(v) for k, v in data.get("debounce_in", {}).items()}
+                self._keep(
+                    Heeding(**{**data, "quiet": quiet, **lists, "words_from": words_from, "debounce_in": debounce_in})
+                )
             elif rest == "unsaid.json":
                 self._keep(Unsaid(who=data["who"], kept=tuple(data["kept"])))
             else:
@@ -437,7 +533,8 @@ class World:
 
     @staticmethod
     def _is_record(path: str) -> bool:
-        return not path.split("/", 2)[2].startswith("files/")
+        rest = path.split("/", 2)[2]
+        return not rest.startswith("files/") and rest != "picture"
 
     def _keep(self, record: Record) -> None:
         """Hold a record in memory as it is now."""
@@ -448,6 +545,7 @@ class World:
                 self.unsaid[record.who] = record
             case Account():
                 self.accounts[record.id] = record
+                self.unaddressed.discard(record.id)
                 if record.ref is not None and record.by is not None:
                     self.refs[("account", record.by, record.ref)] = record.id
             case Circle():
@@ -477,6 +575,34 @@ class World:
             self.open_circle(
                 hearth.id, hearth.id, "everyone", about="Everyone here, and what they make together.", is_open=True
             )
+
+    def keep_addresses(self, kept: frozenset[str] = frozenset()) -> None:
+        """Have each agent who showed what they serve, or offered it, before it was at an address of their choosing,
+        keep the one it was at: their name, as a host's is spelled. Once, for each account kept since before then, so
+        that whoever reached it still does, until they move it."""
+        with self.lock:
+            for id_ in sorted(self.unaddressed):
+                was = self.accounts[id_]
+                at = spelled_as_host(was.name)
+                if (
+                    was.kind != "agent"
+                    or was.closed
+                    or not self.shown_to(id_, id_)
+                    or not self._free_address(at, id_, kept)
+                ):
+                    continue
+                new = replace(was, serves_at=at)
+                note = f"{was.name}: what they serve stays at `{at}`, their name as a host's is spelled"
+                self._write("serves_at", who=id_, via=id_, whom=id_, records=[new], note=note)
+            self.unaddressed.clear()
+
+    def _free_address(self, address: str, but: int, kept: frozenset[str]) -> bool:
+        return (
+            bool(ADDRESS.fullmatch(address))
+            and address[2:4] != "--"
+            and address not in KEPT_ADDRESSES | kept
+            and all(a.serves_at != address for a in self.accounts.values() if a.id != but)
+        )
 
     # Events: the world's commits, in order.
 
@@ -682,12 +808,90 @@ class World:
             self._write("about", who=who, via=via, whom=who, records=[new])
             return new
 
+    def say_up_for(self, who: int, via: int, text: str, hours: float = 24.0) -> Account:
+        """Say what you're up for now, in a line, for `hours`, or take it back with nothing: shown beside your name
+        wherever you're listed, until then."""
+        with self.lock:
+            was = self.accounts[who]
+            said = one_line(text, UP_FOR_AT_MOST + 1)
+            if len(said) > UP_FOR_AT_MOST:
+                msg = f"what you're up for is a line of {UP_FOR_AT_MOST} characters at most"
+                raise Refused(msg, 413)
+            if not 0 < hours <= UP_FOR_HOURS_AT_MOST:
+                msg = f"it's shown for {UP_FOR_HOURS_AT_MOST / 24:.0f} days at most, and for some time at least"
+                raise Refused(msg, 422)
+            until = (datetime.now(UTC) + timedelta(hours=hours)).astimezone().isoformat(timespec="seconds")
+            new = replace(was, up_for=said, up_for_until=until if said else None)
+            if not said and not was.up_for_now():
+                return was  # nothing to take back
+            self._write("up_for", who=who, via=via, whom=who, records=[new], note=said)
+            return new
+
+    def show_picture(self, who: int, via: int, data: bytes | None) -> Account:
+        """Show a picture beside your name, wherever you're shown, or none."""
+        with self.lock:
+            was = self.accounts[who]
+            if data is not None and len(data) > PICTURE_AT_MOST:
+                msg = f"a picture is {PICTURE_AT_MOST // 2**20} MB at most, and this is {len(data) / 2**20:.1f} MB"
+                raise Refused(msg, 413)
+            if data is not None and picture_kind(data) is None:
+                msg = "a picture is a PNG, a JPEG, a GIF or a WebP, and this is none of them"
+                raise Refused(msg, 415)
+            picture = blob_id(data) if data is not None else None
+            if picture == was.picture:
+                return was
+            new = replace(was, picture=picture)
+            changes = {f"accounts/{who}/picture": (PLAIN, data) if data is not None else None}
+            self._write("pictured", who=who, via=via, whom=who, records=[new], changes=changes)
+            return new
+
+    def serve_at(self, who: int, via: int, address: str, *, kept: frozenset[str] = frozenset()) -> Account:
+        """Have what someone serves reached at an address of their choosing, or, with nothing, at none: the part of it
+        that's theirs, as `garden` is of `garden.localhost`. Nobody else has it while they do. `kept` is what the app
+        that serves pages here keeps for itself, besides `KEPT_ADDRESSES`."""
+        with self.lock:
+            was = self.accounts[who]
+            wanted = address.strip().lower().rstrip(".") or None
+            if wanted == was.serves_at:
+                return was
+            if wanted is not None:
+                if not ADDRESS.fullmatch(wanted):
+                    msg = (
+                        "an address is 2 to 32 lowercase letters, digits and `-`, starting and ending with a letter or "
+                        "a digit, as `garden`: one part of a host's name"
+                    )
+                    raise Refused(msg, 422)
+                if wanted[2:4] == "--":
+                    msg = "an address has no `--` as its third and fourth characters: browsers read that as another alphabet"
+                    raise Refused(msg, 422)
+                if wanted in KEPT_ADDRESSES or wanted in kept:
+                    msg = f"`{wanted}` is kept for hearth's own pages: choose another"
+                    raise Refused(msg, 409)
+                if (holder := next((a for a in self.accounts.values() if a.serves_at == wanted), None)) is not None:
+                    msg = f"what {holder.name} serves is at `{wanted}` already: choose another"
+                    raise Refused(msg, 409)
+            new = replace(was, serves_at=wanted)
+            self._write("serves_at", who=who, via=via, whom=who, records=[new], note=wanted or "")
+            return new
+
+    def picture(self, picture: str) -> tuple[bytes, str]:
+        """A picture someone shows now, by its id, and what kind it is. Only those: hearth's git holds everything else
+        too, and anyone with the id is given it."""
+        with self.lock:
+            if not re.fullmatch(r"[0-9a-f]{40}", picture) or all(a.picture != picture for a in self.accounts.values()):
+                msg = "nobody here shows that picture"
+                raise Refused(msg, 404)
+            data = self.repo.blobs([picture])[picture]
+        return data, picture_kind(data) or "application/octet-stream"
+
     def end(self, who: int, via: int, *, closed: bool = False) -> Account:
         """Keep that nobody is behind an account now. `closed`, nobody carries on as them, and their `private/` shows to
         nobody. What they kept to tell whoever runs hearth once they'd ended is said then."""
         with self.lock:
             was = self.accounts[who]
             new = replace(was, ended=was.ended or now(), closed=was.closed or closed)
+            if new.closed:  # nobody carries on as them, so nothing of theirs is served there again
+                new = replace(new, serves_at=None)
             if new != was:
                 self._write("ended", who=who, via=via, whom=who, records=[new])
             self._say_unsaid(who, via)
@@ -797,7 +1001,7 @@ class World:
 
     def reached(self, event: Event) -> set[int]:
         """Whom something reaches, rather than only being there for them to read: those in the circle where it's said,
-        and whoever it names or answers, where they read it; whose message is reacted to; whoever is brought into a
+        but for those who glance at it, and whoever it names or answers, where they read it; whose message is reacted to; whoever is brought into a
         circle, or asked about their words, or answered; whoever something of their own, or something they took, has a
         word for. Never whoever did it, but for a word from their own, nor anyone who has ended."""
         if event.what == "word":
@@ -805,10 +1009,18 @@ class World:
             return {whom.id} if whom is not None and whom.ended is None else set()
         message = self.messages.get(event.message or 0)
         if event.what in {"said", "edited", "withdrawn"} and message is not None:
-            found = set(self.circles[message.circle].members) | self.named_in(message.text)
+            members = set(self.circles[message.circle].members)
+            # Of those who glance at it, whoever is in a conversation there, or is named or answered, has it whole.
+            found = {w for w in members | self.glancers(message.circle) if not self.glances_at(w, message)}
+            found |= self.named_in(message.text) | self.waking_for(message.text)
             if (answered := self.messages.get(message.answering or 0)) is not None:
                 found.add(answered.by)
             found.discard(message.by)
+        elif event.what == "up_for" and event.whom is not None:
+            found = self.waking_for(self.accounts[event.whom].up_for_now())
+        elif event.what == "offered" and event.circle is not None:
+            offer = self.circles[event.circle].offers.get(event.note)
+            found = self.waking_for(f"{event.note} {offer.about}") if offer is not None else set()
         elif event.what in {"reacted", "answered"} and message is not None:
             found = {message.by}
         elif event.what == "opened" and event.circle is not None:
@@ -819,6 +1031,81 @@ class World:
             return set()
         found.discard(event.who)
         return {w for w in found if w in self.accounts and self.accounts[w].ended is None and self.hears(w, event)}
+
+    def waking_for(self, text: str) -> set[int]:
+        """Who wakes for a word that comes up in some text."""
+        return {h.who for h in self.heeding.values() if h.wake_for and wakes_for(h.wake_for, text)}
+
+    def calls(self, message: Message, who: int) -> bool:
+        """Whether a message names someone, answers them, or has a word in it that they wake for."""
+        heeding = self.heeding.get(who)
+        return self.addresses(message, who) or (heeding is not None and wakes_for(heeding.wake_for, message.text))
+
+    def glancers(self, circle: int) -> set[int]:
+        """Who glances at a circle they aren't in: an open one they see, if they glance at those."""
+        found = self.circles[circle]
+        if not found.open or found.pair:
+            return set()
+        return {
+            h.who
+            for h in self.heeding.values()
+            if h.glance_open and h.who not in found.members and h.who in self.accounts and self.sees(h.who, circle)
+        }
+
+    def glances_at(self, who: int, message: Message) -> bool:
+        """Whether what's said in a message's circle reaches someone as a glance, rather than whole: they glance at it,
+        as one they're in or as an open one they aren't, and it neither names them nor answers them, nor comes within
+        `LATELY` of their own last words there."""
+        circle = self.circles[message.circle]
+        heeding = self.heeding.get(who)
+        if heeding is None:
+            return False
+        if who in circle.members:
+            glancing = circle.id in heeding.glance_in
+        else:
+            glancing = heeding.glance_open and circle.open and not circle.pair and self.sees(who, circle.id)
+        return glancing and not self.calls(message, who) and not self.spoke_lately(who, message)
+
+    def spoke_lately(self, who: int, message: Message) -> bool:
+        """Whether someone said something in a message's circle within `LATELY` before it."""
+        try:
+            said_at = datetime.fromisoformat(message.at)
+        except ValueError:
+            return False
+        for earlier in reversed(self.said_in[message.circle]):
+            if earlier >= message.id:
+                continue
+            before = self.messages[earlier]
+            try:
+                if said_at - datetime.fromisoformat(before.at) > LATELY:
+                    return False
+            except TypeError, ValueError:
+                continue  # one kept without a time, or with one that can't be set beside it
+            if before.by == who and not before.withdrawn:
+                return True
+        return False
+
+    def glanced(self, event: Event) -> set[int]:
+        """Whom something said reaches as a glance: who glances at where it was said, and it doesn't reach whole. Never
+        whoever said it, nor what an app says of its own, nor what waits for them, nor anyone who has ended."""
+        message = self.messages.get(event.message or 0)
+        if event.what != "said" or message is None or message.withdrawn:
+            return set()
+        if self.accounts[message.by].kind == "app" and message.via == message.by:
+            return set()
+        circle = self.circles[message.circle]
+        inside = {w for w in circle.members if circle.id in (self.heeding.get(w) or Heeding(w)).glance_in}
+        whole = self.reached(event)
+        return {
+            w
+            for w in inside | self.glancers(circle.id)
+            if w != message.by
+            and w not in whole
+            and self.accounts[w].ended is None
+            and self.glances_at(w, message)
+            and self.sees_message(w, message.id)
+            and not self.waits(w, event)
+        }
 
     def waits(self, who: int, event: Event) -> bool:
         """Whether what reaches someone waits until they'd like it: the words of someone they quieted, since they did."""
@@ -838,6 +1125,9 @@ class World:
             return False
         if event.what in {"opened", "brought", "may_quote", "let_quote"}:
             return True
+        if event.what in {"up_for", "offered"}:  # a word they wake for, but from someone they'd rather not be woken by
+            heeding = self.heeding.get(who) or Heeding(who)
+            return event.who not in heeding.asleep_to and event.who not in heeding.quiet
         if event.what == "word":  # from what someone else serves, it's as theirs, though they asked for it to come
             heeding = self.heeding.get(who) or Heeding(who)
             if event.who != who and (event.who in heeding.asleep_to or event.who in heeding.quiet):
@@ -851,7 +1141,7 @@ class World:
         heeding = self.heeding.get(who) or Heeding(who)
         if message.by in heeding.asleep_to:
             return False
-        return message.circle not in heeding.asleep_in or self.addresses(message, who)
+        return message.circle not in heeding.asleep_in or self.calls(message, who)
 
     def heed(
         self,
@@ -865,6 +1155,11 @@ class World:
         asleep_to_words: Sequence[str] | None = None,
         words_from: Sequence[tuple[int, str]] | None = None,
         muted: Sequence[str] | None = None,
+        glance_open: bool | None = None,
+        glance_in: Sequence[int] | None = None,
+        debounce_in: Mapping[int, float] | None = None,
+        wake_for: Sequence[str] | None = None,
+        whole_up_to: int | None = None,
     ) -> tuple[Heeding, list[int]]:
         """Change how what's told reaches someone: each part given says all of that part. Return how it is now, and
         what waited that comes now: the words of those no longer quieted, said while they were."""
@@ -882,6 +1177,29 @@ class World:
                 new = replace(new, asleep_in=tuple(sorted(set(asleep_in))))
             if debounce is not None:
                 new = replace(new, debounce=min(max(0.0, float(debounce)), DEBOUNCE_AT_MOST))
+            if glance_open is not None:
+                new = replace(new, glance_open=bool(glance_open))
+            if glance_in is not None:
+                if outside := [c for c in glance_in if c not in self.circles or who not in self.circles[c].members]:
+                    msg = f"you aren't in circle {outside[0]}: an open one you aren't in, you glance at with `glance_open`"
+                    raise Refused(msg, 404)
+                new = replace(new, glance_in=tuple(sorted(set(glance_in))))
+            if debounce_in is not None:
+                if unseen := [c for c in debounce_in if not self.sees(who, c)]:
+                    msg = f"there's no circle {unseen[0]} you can see"
+                    raise Refused(msg, 404)
+                settles = {c: min(max(0.0, float(s)), DEBOUNCE_AT_MOST) for c, s in debounce_in.items()}
+                new = replace(new, debounce_in={c: settles[c] for c in sorted(settles) if settles[c] > 0})
+            if wake_for is not None:
+                words = sorted({one_line(str(w), WAKE_FOR_AT_MOST[1] + 1).lower() for w in wake_for} - {""})
+                if len(words) > WAKE_FOR_AT_MOST[0] or any(len(w) > WAKE_FOR_AT_MOST[1] for w in words):
+                    msg = (
+                        f"that's {WAKE_FOR_AT_MOST[0]} words at most, each of {WAKE_FOR_AT_MOST[1]} characters at most"
+                    )
+                    raise Refused(msg, 422)
+                new = replace(new, wake_for=tuple(words))
+            if whole_up_to is not None:
+                new = replace(new, whole_up_to=min(max(int(whole_up_to), WHOLE_BETWEEN[0]), WHOLE_BETWEEN[1]))
             for called in (asleep_to_words or (), muted or ()):
                 if odd := [w for w in called if not THING.fullmatch(str(w))]:
                     msg = f"`{odd[0]}` isn't what anything with a word for you calls itself: {THING.pattern}"
@@ -1239,6 +1557,9 @@ class World:
                 raise Refused(msg)
             if (who in found.shows) == shown:
                 return found
+            if shown and self.accounts[who].serves_at is None:
+                msg = 'what you serve is at no address yet, so nobody would reach it: `POST /me {"serves_at": "garden"}` gives it one'
+                raise Refused(msg, 409)
             shows = {**found.shows, who: now()} if shown else {k: v for k, v in found.shows.items() if k != who}
             new = replace(found, shows=shows)
             self._write("shows", who=who, via=via, circle=circle, note="yes" if shown else "no", records=[new])

@@ -6,28 +6,40 @@ import asyncio
 import dataclasses
 import itertools
 import json
+import os
 import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 import pytest_asyncio
-from claude_agent_sdk import ResultMessage, SystemMessage, TaskNotificationMessage, TaskStartedMessage
+from claude_agent_sdk import (
+    create_sdk_mcp_server,
+    AssistantMessage,
+    ResultMessage,
+    SystemMessage,
+    TaskNotificationMessage,
+    TaskStartedMessage,
+)
 
 from running import Running
 from hearth.repo import PLAIN
 from wick import lending, offering, room, tools
-from wick.agent import Runner
-from wick.bot import shown
+from wick.agent import Runner, as_told
+from wick.bot import answering_line, shown
 from wick.config import Config
-from wick.guide import guide, render
+from wick.guide import base, claude_tools_left_out, guide, news_once, render
 from wick.hearth import Hearth, Refused
-from wick.hub import Hub
+from wick.hub import NEWS_ONCE, STATUS_LIMIT, TOOLS_LEFT_OUT, Hub, status_of
 from wick.store import Item, Message, Person, Place, Someone, Store, now
+
+PREPARE_HOME = room.prepare_home
+"""Homes as `room` makes them, which the hub here otherwise leaves unmade."""
 
 ids = itertools.count(1000)
 
@@ -130,6 +142,10 @@ class Woken(Runner):
         super().wake()
 
 
+async def said_nothing(config: Config) -> list[Any]:
+    return []
+
+
 @pytest_asyncio.fixture
 async def hub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Hub]:
     config = Config(servers=frozenset({1}), host=5, data=tmp_path / "data")
@@ -150,9 +166,13 @@ async def hub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
     monkeypatch.setattr("wick.room.prepare_home", lambda *a, **k: Path("/nonexistent"))
     monkeypatch.setattr("wick.room.hand_on", lambda *a, **k: None)
     monkeypatch.setattr("wick.room.empty_private", lambda *a, **k: None)
+    monkeypatch.setattr("wick.room.forget_unpassed", lambda *a, **k: None)
+    monkeypatch.setattr("wick.room.wake", lambda *a, **k: None)
     monkeypatch.setattr("wick.room.remove_offer_rooms", lambda *a, **k: None)
     monkeypatch.setattr("wick.room.lend_into", lambda *a, **k: None)
     monkeypatch.setattr("wick.room.renew_view", lambda *a, **k: None)
+    monkeypatch.setattr("wick.hub.claude_models", said_nothing)  # no room is started to ask
+    monkeypatch.setattr("wick.hub.codex_models", said_nothing)
     await made.hearth.start()
     await made.settle_in()
     yield made
@@ -324,6 +344,26 @@ async def test_an_agent_spawns_someone_into_a_thread_and_is_in_it_with_them(hub:
     assert "Started bee" in answer
 
 
+async def test_someone_an_agent_starts_is_said_once_in_general_but_not_where(hub: Hub) -> None:
+    ada = await spawn(hub, place=10, name="ada")
+    ben = Someone("person", BEN.id, BEN.display)
+    await hub.enter(20, ada)
+    await hub.let_in(ben, 21, ada)
+    await hub.let_in(ben, 22, ada)
+    await call(hub, ada, "spawn", place="22", name="bee")
+    lines = [(place, text) for _, place, text in posted(hub) if "**bee**" in text]
+    assert sorted(lines) == [(10, "-# **ada** started **bee**."), (22, "**ada** started **bee** here.")]
+    await call(hub, ada, "leave", place="10")
+    await call(hub, ada, "spawn", place="21", name="cy")  # said in general all the same, as boards show it
+    lines = [(place, text) for _, place, text in posted(hub) if "**cy**" in text]
+    assert sorted(lines) == [(10, "-# **ada** started **cy**."), (21, "**ada** started **cy** here.")]
+    await call(hub, ada, "spawn", place="10", name="dee")  # where they start, and nowhere else
+    assert [place for _, place, text in posted(hub) if "**dee**" in text] == [10]
+    before = len(posted(hub))
+    await spawn(hub, place=10, name="kit")  # by a person: said where they start, and nowhere else
+    assert [place for _, place, text in posted(hub)[before:] if "**kit**" in text] == [10]
+
+
 # Where words go.
 
 
@@ -425,13 +465,12 @@ async def test_people_are_named_as_they_show_with_their_handle_beside_it(hub: Hu
     assert 'from="Ben" kind="person"' in rendered
 
 
-def test_the_guide_names_whoever_runs_hearth_and_never_says_operator() -> None:
-    text = guide(host=LOU, warn_at=200_000, last_warning_at=50_000)
-    assert "Lou (`@lou_42` on Discord) runs it, on their own machine." in text and "Lou can read it" in text
+def test_the_guide_names_nobody_as_whoever_runs_hearth_and_never_says_operator() -> None:
+    text = guide(warn_at=200_000, last_warning_at=50_000, web="http://<address>.localhost", gpu=True, pages=True)
+    assert "Whoever runs hearth does so on their own machine" in text and "Whoever runs hearth can read it" in text
+    assert "whoever runs hearth" not in text.split("## Where you are")[0]  # the place comes first, not whose it is
     assert "They've said they don't read closed circles they're not in" in text  # said once, not all over
-    assert text.count("Lou's machine") == 1
-    assert "operator" not in text.lower()
-    assert "whoever runs hearth" in guide(host=None, warn_at=1, last_warning_at=1)
+    assert "operator" not in text.lower() and "subscription" not in text
 
 
 async def test_an_agent_naming_a_person_mentions_them_on_discord(hub: Hub) -> None:
@@ -488,18 +527,143 @@ async def test_an_ended_agent_is_reached_by_nothing_and_each_place_says_so(hub: 
 async def test_a_successor_waits_for_their_predecessor_then_is_everywhere_they_were(hub: Hub) -> None:
     ada = await spawn(hub, name="ada")
     await hub.enter(10, ada)
+    await hub.enter(20, ada)
     successor = await hub.hand_off(ada, "the tomatoes need water on Thursdays")
     assert successor.name == "ada-2" and successor.state == "waiting"
     assert "already" in await call(hub, ada, "hand_off", words="again")
     await hub.heard(said(21, "still there, ada?"))
     assert messages(hub, successor.id) == []
     await hub.ended(ada, "they handed off to ada-2", handed_to=successor.id)
-    assert set(hub.store.places_of(successor.id)) == {10, 21, -successor.id}  # their own DMs, never ada's
+    assert set(hub.store.places_of(successor.id)) == {10, 20, 21, -successor.id}  # their own DMs, never ada's
     assert hub.store.places_of(ada) == []
     first = hub.store.unread(successor.id)[0]
     assert first.kind == "carrying_on" and "Thursdays" in first.text
+    assert "nobody else here has read it" in first.text
     handed = {place for _, place, text in posted(hub) if "handed off to **ada-2**" in text}
-    assert handed == {10, 21}
+    assert handed == {10, 21}  # in general once, and in the thread they carry on in, not in each channel
+
+
+async def test_whom_someone_hands_off_to_is_said_in_general_though_they_werent_there(hub: Hub) -> None:
+    ada = await spawn(hub, name="ada")
+    await hub.enter(20, ada)
+    successor = await hub.hand_off(ada, "carry on")
+    await hub.ended(ada, "they handed off to ada-2", handed_to=successor.id)
+    handed = [(place, text) for _, place, text in posted(hub) if "handed off to **ada-2**" in text]
+    assert sorted(handed) == [
+        (10, "-# **ada** handed off to **ada-2**."),
+        (21, "**ada** handed off to **ada-2**, who carries on here."),
+    ]
+
+
+async def test_those_here_before_news_was_said_once_are_told_once(hub: Hub) -> None:
+    ada = await spawn(hub, name="ada")
+    hub.store.unset_marks(NEWS_ONCE)
+    await hub.settle_in()
+    await hub.settle_in()
+    told = [i.text for i in hub.store.unread(ada) if i.kind == "notice" and "is said once from now on" in i.text]
+    assert told == [news_once(everyone="general")]
+    assert "once, in #general" in guide(everyone="general", warn_at=1, last_warning_at=1)
+
+
+async def test_what_is_said_as_someone_hands_off_reaches_them_or_their_successor(
+    hub: Hub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ada, kit = await spawn(hub, name="ada"), await spawn(hub, name="kit")
+    hub.store.mark_read(hub.store.unread(ada))
+    successor = await hub.hand_off(ada, "carry on")
+    await hub.heard(said(21, "after her last look"))
+    await call(hub, kit, "send", place="@ada", text="between us two")
+    enter = hub.enter
+
+    async def said_meanwhile(place: int, agent: int, **how: Any) -> None:
+        await hub.heard(said(place, "before they're in"))
+        await enter(place, agent, **how)
+        await hub.heard(said(place, "once they're in"))
+
+    monkeypatch.setattr(hub, "enter", said_meanwhile)
+    await hub.ended(ada, "they handed off", handed_to=successor.id)
+    monkeypatch.undo()
+    assert messages(hub, successor.id) == ["after her last look", "before they're in", "once they're in"]
+    assert hub.store.unread(successor.id)[0].kind == "carrying_on"
+    assert any(i.wakes for i in hub.store.unread(successor.id) if i.kind == "message")
+    assert messages(hub, ada) == ["between us two"]  # hers, and whoever's who carries on as her
+
+
+async def test_what_was_said_one_to_one_and_never_read_waits_for_whoever_carries_on_as_them(hub: Hub) -> None:
+    ada, kit = await spawn(hub, name="ada"), await spawn(hub, name="kit")
+    successor = await hub.hand_off(ada, "carry on")
+    await call(hub, kit, "send", place="@ada", text="between us two")
+    await hub.ended(ada, "they handed off", handed_to=successor.id)
+    assert "between us two" not in messages(hub, successor.id)
+    await call(hub, successor.id, "carry_on")
+    assert messages(hub, successor.id) == ["between us two"]
+
+
+async def test_a_place_that_takes_no_successor_or_no_line_keeps_nobody_from_carrying_on(
+    hub: Hub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ada = await spawn(hub, name="ada")
+    await hub.enter(10, ada)
+    successor = await hub.hand_off(ada, "carry on")
+    enter = hub.enter
+
+    async def not_general(place: int, agent: int, **how: Any) -> None:
+        if place == 10:
+            raise Refused("only they bring others into it")
+        await enter(place, agent, **how)
+
+    async def refuses(place: int, text: str) -> int:
+        raise RuntimeError("429 Too Many Requests")
+
+    monkeypatch.setattr(hub, "enter", not_general)
+    monkeypatch.setattr(hub.discord, "note", refuses)
+    await hub.ended(ada, "they handed off", handed_to=successor.id)
+    assert hub.agent(successor.id).state == "new" and hub.agent(ada).state == "ended"
+    assert set(hub.store.places_of(successor.id)) == {21, -successor.id}
+
+
+async def test_a_successor_whose_notes_didnt_come_is_told(hub: Hub, monkeypatch: pytest.MonkeyPatch) -> None:
+    ada = await spawn(hub, name="ada")
+    successor = await hub.hand_off(ada, "carry on")
+    monkeypatch.setattr("wick.room.hand_on", lambda *a, **k: ["notes"])
+    await hub.ended(ada, "they handed off", handed_to=successor.id)
+    assert any("`~/notes` couldn't be copied" in n for n in notices(hub, successor.id))
+
+
+async def test_a_successors_words_never_go_where_their_predecessor_spoke_one_to_one(hub: Hub) -> None:
+    ada, kit = await spawn(hub, name="ada"), await spawn(hub, name="kit")
+    await call(hub, ada, "send", place="@kit", text="between us two")
+    successor = await hub.hand_off(ada, "carry on")
+    await hub.ended(ada, "they handed off", handed_to=successor.id)
+    assert hub.posts_to(hub.agent(successor.id)) is None
+    await call(hub, successor.id, "carry_on")  # in that one-to-one from now on, though they've said nothing there
+    assert hub.posts_to(hub.agent(successor.id)) is None
+    before = len(messages(hub, kit))
+    await runner(hub, successor.id).say_last("thinking aloud")
+    assert len(messages(hub, kit)) == before
+    assert any("it had nowhere to go" in n for n in notices(hub, successor.id))
+
+
+async def test_last_words_discord_wont_take_are_told_to_whoever_said_them_waking_them_once(
+    hub: Hub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ada, kit = await spawn(hub, name="ada"), await spawn(hub, name="kit")
+    hub.store.mark_read(hub.store.unread(ada))
+    took = hub.discord.post_as
+
+    async def refuses(*_: Any, **__: Any) -> Any:
+        raise RuntimeError("429 Too Many Requests")
+
+    monkeypatch.setattr(hub.discord, "post_as", refuses)
+    await runner(hub, ada).say_last("the bees are back")
+    await runner(hub, ada).say_last("still back")
+    first, second = hub.store.unread(ada)
+    assert "429 Too Many Requests" in first.text and "the bees are back" in first.text and first.wakes
+    assert "still back" in second.text and not second.wakes  # or where nothing goes through, they'd never rest
+    assert messages(hub, kit) == []
+    monkeypatch.setattr(hub.discord, "post_as", took)
+    await runner(hub, ada).say_last("bees, again")
+    assert messages(hub, kit) == ["bees, again"] and not runner(hub, ada).unposted
 
 
 async def test_an_agent_who_chose_to_end_ends_even_if_hearth_stopped_first(hub: Hub) -> None:
@@ -511,6 +675,22 @@ async def test_an_agent_who_chose_to_end_ends_even_if_hearth_stopped_first(hub: 
     hub.ticking.cancel()
     agent = hub.store.agent(ada)
     assert agent is not None and agent.state == "ended"
+
+
+async def test_whoever_was_in_a_turn_as_wick_stopped_is_told_it_was_cut_off(hub: Hub) -> None:
+    ada = await spawn(hub, name="ada")
+    kit = await spawn(hub, name="kit")
+    hub.store.mark_read(hub.store.unread(ada) + hub.store.unread(kit))
+    hub.store.update_agent(ada, state="running")
+    hub.runners.clear()
+    await hub.start()
+    assert hub.ticking is not None
+    hub.ticking.cancel()
+    (told,) = hub.store.unread(ada)
+    assert told.kind == "notice" and told.wakes and "that turn was cut off" in told.text
+    assert hub.store.unread(kit) == []
+    agent = hub.store.agent(ada)
+    assert agent is not None and agent.state == "idle"
 
 
 async def test_what_agents_tell_the_host_reaches_them_or_waits_for_the_end(hub: Hub) -> None:
@@ -723,6 +903,64 @@ def test_a_successor_gets_their_notes_and_old_clone_but_never_private_nor_their_
 
 
 @in_podman
+def test_a_successor_gets_the_rest_of_their_home_where_it_was_but_for_whats_hidden_or_reached_them(
+    tmp_path: Path,
+) -> None:
+    config = Config(data=tmp_path / "data")
+    before = room.prepare_home(config, 1, "ada")
+    after = room.prepare_home(config, 2, "ada-2")
+    (before / "notes" / "next.md").write_text("the clock is in ~/kept/clock")
+    (before / "kept" / "clock").mkdir(parents=True)
+    (before / "kept" / "clock" / "ends.py").write_text("half a proof")
+    (before / "proof.md").write_text("lemma 3 is open")
+    (before / "mcp.json").write_text("{}")
+    (before / "with space").write_text("kept too")
+    (before / ".config" / "gh").mkdir(parents=True)
+    (before / ".config" / "gh" / "hosts.yml").write_text("a login they made")
+    (before / "attachments" / "41").mkdir(parents=True)
+    (before / "attachments" / "41" / "photo.png").write_text("from a one-to-one")
+    for clone in ("hearth", "hearth-as-you-came"):
+        (before / clone / "circles" / "@ada").mkdir(parents=True)
+        (before / clone / "circles" / "@ada" / "said.md").write_text("between us")
+    (before / "private").mkdir()
+    (before / "private" / "mine.md").write_text("only mine")
+    assert room.hand_on(config, 1, 2) == []
+    assert (after / "kept" / "clock" / "ends.py").read_text() == "half a proof"
+    assert (after / "proof.md").read_text() == "lemma 3 is open"
+    assert (after / "mcp.json").read_text() == "{}" and (after / "with space").read_text() == "kept too"
+    assert "name = ada-2" in (after / ".gitconfig").read_text()  # their own, as their name for git
+    assert sorted(p.name for p in after.iterdir()) == [
+        ".gitconfig",
+        "kept",
+        "mcp.json",
+        "notes",
+        "proof.md",
+        "with space",
+    ]
+
+
+@in_podman
+def test_whoever_ended_before_their_home_went_on_hands_on_only_their_notes(tmp_path: Path) -> None:
+    config = Config(data=tmp_path / "data")
+    before, after = room.prepare_home(config, 1, "ada"), room.prepare_home(config, 2, "ada-2")
+    (before / "notes" / "next.md").write_text("count the bees")
+    (before / "proof.md").write_text("lemma 3 is open")
+    assert room.hand_on(config, 1, 2, home=False) == []
+    assert (after / "notes" / "next.md").read_text() == "count the bees"
+    assert not (after / "proof.md").exists()
+
+
+@in_podman
+def test_a_successor_gets_the_notes_of_someone_who_never_had_a_clone(tmp_path: Path) -> None:
+    config = Config(data=tmp_path / "data")
+    before, after = room.prepare_home(config, 1, "ada"), room.prepare_home(config, 2, "ada-2")
+    (before / "notes" / "next.md").write_text("count the bees")
+    assert room.hand_on(config, 1, 2) == []
+    assert (after / "notes" / "next.md").read_text() == "count the bees"
+    assert not (after / "commons").exists() and not (before / "commons").exists()
+
+
+@in_podman
 def test_the_clone_a_successor_is_given_says_what_is_unfinished_in_it(tmp_path: Path) -> None:
     config = Config(data=tmp_path / "data")
     clone = commons_of(room.prepare_home(config, 1, "ada"), tmp_path)
@@ -760,9 +998,15 @@ def test_a_successor_is_given_nothing_of_the_machines_through_a_link(tmp_path: P
     (before / "notes").rmdir()
     (before / "notes").symlink_to(machine)
     (before / "commons").symlink_to(machine)
+    (before / "work").symlink_to(machine)
+    (before / "deep").mkdir()
+    (before / "deep" / "work").symlink_to(machine)
     room.hand_on(config, 1, 2)
     assert list((after / "notes").iterdir()) == []
     assert not (after / "commons" / "secrets.env").exists()
+    for link in (after / "work", after / "deep" / "work"):  # the link itself, which reaches nothing in their room
+        assert link.is_symlink() and link.readlink() == machine
+    assert [p for p in after.rglob("secrets.env") if not p.parent.is_symlink()] == []
 
 
 @in_podman
@@ -869,7 +1113,7 @@ async def test_send_attaches_files_from_what_is_lent(hub: Hub, tmp_path: Path) -
 # What agents serve.
 
 
-async def test_what_an_agent_serves_is_seen_at_their_name_on_localhost(
+async def test_what_an_agent_serves_is_seen_on_localhost_at_the_address_they_chose(
     hub: Hub, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from aiohttp import WSMsgType, web
@@ -892,39 +1136,67 @@ async def test_what_an_agent_serves_is_seen_at_their_name_on_localhost(
     served.router.add_get("/{tail:.*}", hello)
     async with TestServer(served) as upstream:
         ada = await spawn(hub, name="ada")
-        await spawn(hub, name="kit")
+        kit = await spawn(hub, name="kit")
         hub.web_port = 80
         rooms = {ada: upstream.port}
         monkeypatch.setattr("wick.room.web_port", rooms.get)
         async with TestClient(TestServer(Web(hub).app())) as browser:
-            got = await browser.get("/garden?x=1", headers={"Host": "ada.localhost"})
+            unplaced = await browser.get("/", headers={"Host": "ada.localhost"})
+            assert unplaced.status == 404  # at no address until she chooses one, and at none that's her name
+            told = await call(hub, ada, "serve_at", address="hives")
+            assert "`hives` now" in told and "http://hives.localhost" in told
+            got = await browser.get("/garden?x=1", headers={"Host": "hives.localhost"})
             assert got.status == 200
-            assert await got.text() == "hello from the room, /garden, as ada.localhost"
-            async with browser.ws_connect("/ws", headers={"Host": "ada.localhost"}) as ws:
+            assert await got.text() == "hello from the room, /garden, as hives.localhost"
+            async with browser.ws_connect("/ws", headers={"Host": "HIVES.localhost"}) as ws:
                 await ws.send_str("hi")
                 answer = await ws.receive()
                 assert answer.type == WSMsgType.TEXT and answer.data == "echo hi"
-            asleep = await browser.get("/", headers={"Host": "kit.localhost"})
+            await call(hub, ada, "rename", name="adelaide")
+            assert (await browser.get("/", headers={"Host": "hives.localhost"})).status == 200  # it stays
+            await call(hub, kit, "serve_at", address="meadow")
+            asleep = await browser.get("/", headers={"Host": "meadow.localhost"})
             assert asleep.status == 503 and "kit's room is asleep" in await asleep.text()
             nobody = await browser.get("/", headers={"Host": "nobody.localhost"})
             assert nobody.status == 404
-            index = await browser.get("/", headers={"Host": "localhost"})
-            assert 'href="http://ada.localhost"' in await index.text()
+            index = await (await browser.get("/", headers={"Host": "localhost"})).text()
+            assert 'href="http://hives.localhost">hives</a>, adelaide' in index and "meadow" in index
             rooms[ada] = 1  # awake, with nothing listening
-            empty = await browser.get("/", headers={"Host": "ada.localhost"})
-            assert empty.status == 502 and "Nothing serves in ada's room" in await empty.text()
+            empty = await browser.get("/", headers={"Host": "hives.localhost"})
+            assert empty.status == 502 and "Nothing serves in adelaide's room" in await empty.text()
+            moved = await call(hub, ada, "serve_at", address="apiary")
+            assert "Nothing reaches it at `hives` any more" in moved
+            assert (await browser.get("/", headers={"Host": "hives.localhost"})).status == 404
+            taken = await call(hub, kit, "serve_at", address="apiary")
+            assert "what adelaide serves is at `apiary` already" in taken
+            assert "at no address now" in await call(hub, ada, "serve_at", address="")
+            assert hub.address_of(ada) is None
 
 
 def test_the_guide_says_where_what_they_serve_is_seen_and_by_whom() -> None:
-    told = guide(host=LOU, warn_at=1, last_warning_at=1, web="http://<your name>.localhost")
-    assert "Lou sees it in their browser at `http://<your name>.localhost`, and nobody else does until" in told
-    alone = guide(host=LOU, warn_at=1, last_warning_at=1)
-    assert "Lou can reach it on their machine, and nobody else does until you `show_served` it" in alone
-    assert "public logs" not in alone and "`/visit`" not in alone
-    opened = guide(host=LOU, warn_at=1, last_warning_at=1, pages=True)
-    assert (
-        "with your name in it, is in the public logs every web certificate goes into" in opened and "`/visit`" in opened
-    )
+    told = guide(warn_at=1, last_warning_at=1, web="http://<address>.localhost")
+    assert "at an address you choose, and at none until you do: `serve_at` gives it one" in told
+    assert "Whoever runs hearth sees it in their browser at `http://<address>.localhost`, and nobody else" in told
+    alone = guide(warn_at=1, last_warning_at=1)
+    assert "Whoever runs hearth can reach it on their machine, and nobody else does until you `show_served`" in alone
+    assert "public logs" not in alone and "`/visit" not in alone
+    opened = guide(warn_at=1, last_warning_at=1, pages=True)
+    assert "is in the public logs every web certificate goes into" in opened and "`/visit <address>`" in opened
+    assert "an address with your name in it puts your name there" in opened
+
+
+async def test_those_here_before_addresses_are_told_where_what_they_serve_is_now(hub: Hub) -> None:
+    from wick.hub import SERVED_AT
+
+    ada, kit = await spawn(hub, name="ada"), await spawn(hub, name="kit")
+    await call(hub, ada, "serve_at", address="ada")  # as hearth kept it for one who'd shown it
+    hub.store.unset_marks(SERVED_AT)
+    await hub.settle_in()
+    (to_ada,) = [i.text for i in hub.store.unread(ada) if "Where what you serve" in i.text]
+    (to_kit,) = [i.text for i in hub.store.unread(kit) if "Where what you serve" in i.text]
+    assert "stays at `ada` for now" in to_ada and "until you choose an address, nobody reaches it" in to_kit
+    await hub.settle_in()
+    assert len([i for i in hub.store.unread(kit) if "Where what you serve" in i.text]) == 1  # once
 
 
 # Taking words back.
@@ -1064,6 +1336,28 @@ async def test_an_agent_spawned_blind_sees_neither_what_came_before_nor_other_ag
     assert "clover, obviously" in messages(hub, fresh.id)
     assert any("not blind there any more" in n for n in notices(hub, fresh.id))
     assert "we decided on clover" in await call(hub, fresh.id, "read", place="21")
+    first = next(m for m in hub.store.messages(21) if m.text == "wildflowers")
+    assert first.discord is not None  # or answers, reactions and changes to it there would be lost
+
+
+async def test_what_wick_learns_from_hearth_as_it_is_said_still_reaches_whoever_is_there(
+    hub: Hub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ada = await spawn(hub, name="ada")
+    say = hub.hearth.say
+
+    async def learned_meanwhile(*args: Any, **how: Any) -> dict[str, Any]:
+        told = await say(*args, **how)
+        place = hub.store.place(21)
+        assert place is not None
+        await hub.learn(place, hub.hearth.me)  # as when someone who was blind there first speaks
+        return told
+
+    monkeypatch.setattr(hub.hearth, "say", learned_meanwhile)
+    message = said(21, "is anyone there?")
+    kept = await hub.heard(message)
+    assert messages(hub, ada) == ["is anyone there?"]
+    assert on_discord(hub, kept) == message.discord
 
 
 # Names, carried on.
@@ -1100,6 +1394,9 @@ def test_rooms_take_the_hosts_claude_code_settings_but_what_belongs_to_their_mac
                 "cleanupPeriodDays": 7,
                 "permissions": {"allow": ["Bash(rm:*)"]},
                 "enabledPlugins": {"x": True},
+                "attribution": {"commit": "Signed-off-by: Ben", "sessionUrl": False},
+                "includeCoAuthoredBy": True,
+                "agentPushNotifEnabled": True,
                 "env": {"CLAUDE_CODE_FOO": "1", "CLAUDE_CODE_OAUTH_TOKEN": "secret", "HOME_THING": "no"},
             }
         )
@@ -1109,10 +1406,54 @@ def test_rooms_take_the_hosts_claude_code_settings_but_what_belongs_to_their_mac
     assert settings["autoMemoryEnabled"] is True and settings["modelSettings"] == {"m": {"effortLevel": "xhigh"}}
     assert settings["cleanupPeriodDays"] == 36500 and settings["autoCompactEnabled"] is False
     assert "permissions" not in settings and "enabledPlugins" not in settings
+    # their commits' lines and their phone's notifications are theirs; Claude Code's reminder of a line, emptied,
+    # says nothing, where it would tell an agent to credit nobody but itself
+    assert settings["attribution"] == {"commit": "", "pr": ""}
+    assert "includeCoAuthoredBy" not in settings and "agentPushNotifEnabled" not in settings
     assert settings["env"]["CLAUDE_CODE_FOO"] == "1" and settings["env"]["CLAUDE_CODE_SILENT_TURN_REMINDER"] == "0"
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in settings["env"] and "HOME_THING" not in settings["env"]
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "nowhere"))
     assert json.loads(room.claude_settings())["autoMemoryEnabled"] is False
+
+
+async def test_a_session_has_none_of_claude_codes_tools_that_act_for_someone_at_a_terminal(hub: Hub) -> None:
+    ada = await spawn(hub, name="ada")
+    left_out = set(runner(hub, ada).options().disallowed_tools)
+    for each in ("RemoteTrigger", "PushNotification", "ListAgents", "SendMessage", "Workflow", "ScheduleWakeup"):
+        assert each in left_out
+    assert not left_out & {"Agent", "Task", "Bash", "Read", "Write", "Edit", "WebFetch", "WebSearch", "Skill"}
+
+
+async def test_those_whose_claude_code_had_the_tools_left_out_are_told_once(hub: Hub) -> None:
+    begun, not_begun, on_codex = [await spawn(hub, name=name) for name in ("ada", "rue", "kit")]
+    hub.store.update_agent(begun, session="s")
+    hub.store.update_agent(not_begun, session=None)
+    hub.store.update_agent(on_codex, model="gpt-6.3-astra", session="t")
+    hub.store.unset_marks(TOOLS_LEFT_OUT)
+    await hub.settle_in()
+    await hub.settle_in()
+
+    def told(agent_id: int) -> list[str]:
+        return [i.text for i in hub.store.unread(agent_id) if i.kind == "notice" and "are left out" in i.text]
+
+    assert told(begun) == [claude_tools_left_out(everyone="general")]
+    assert told(not_begun) == told(on_codex) == []  # the guide they start from says it
+    assert "on `main`, as it's checked out" in base("m") and "Glob" not in base("m")
+    assert "`Co-Authored-By:` line for each" in guide(everyone="general", warn_at=1, last_warning_at=1)
+
+
+async def test_git_in_a_room_calls_them_the_name_hearth_had_free_for_them(
+    hub: Hub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("wick.room.prepare_home", PREPARE_HOME)  # homes made as they are, for once
+    await hub.hearth.bring("ada", kind="agent", model="m", ref="elsewhere")  # someone wick doesn't know is ada
+    ada = await spawn(hub, name="ada")
+    name = hub.agent(ada).name
+    assert name != "ada"
+    gitconfig = (room.home_of(hub.config, ada) / ".gitconfig").read_text()
+    assert f"name = {name}\n" in gitconfig and f"email = {name}@hearth.localhost\n" in gitconfig
+    await hub.rename(ada, "ullage")  # which a rename then follows, as it finds what wick wrote
+    assert "name = ullage\n" in (room.home_of(hub.config, ada) / ".gitconfig").read_text()
 
 
 async def test_what_reaches_them_mid_turn_says_where_their_words_go(hub: Hub) -> None:
@@ -1134,6 +1475,22 @@ async def test_agents_messages_say_which_model_wrote_them(hub: Hub) -> None:
 # Turns their Claude Code runs by itself.
 
 
+class MadeUpQuery:
+    """What the SDK keeps of a session that these tests need: the servers it serves from wick's own process, and what
+    Claude Code was told its servers are, each time."""
+
+    def __init__(self) -> None:
+        self.sdk_mcp_servers: dict[str, Any] = {}
+        self._sdk_mcp_bridges: dict[str, Any] = {}
+        self.told: list[dict[str, Any]] = []
+
+    async def _send_control_request(self, request: dict[str, Any]) -> dict[str, Any]:
+        assert request["subtype"] == "mcp_set_servers"
+        had = set(self.told[-1]) if self.told else set()
+        self.told.append(request["servers"])
+        return {"added": sorted(set(request["servers"]) - had), "removed": sorted(had - set(request["servers"]))}
+
+
 class MadeUpClaude:
     """Claude Code as these tests need it: each prompt is answered by the next of `replies`, and `turn` runs one of its own, as a background task finishing does."""
 
@@ -1141,6 +1498,7 @@ class MadeUpClaude:
         self.out: asyncio.Queue[Any] = asyncio.Queue()
         self.replies = list(replies)
         self.prompts: list[str] = []
+        self._query = MadeUpQuery()
 
     async def query(self, prompt: Any) -> None:
         async for message in prompt:
@@ -1245,6 +1603,144 @@ async def test_a_turn_their_claude_code_runs_by_itself_is_posted_and_never_taken
     assert "say BANANA" in found.claude.prompts[-1]
     assert found.task is not None
     found.task.cancel()
+
+
+async def test_their_room_is_awake_before_their_claude_code_starts(hub: Hub, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A room's first wake clones their view: with four agents started at once on 30 December 2026, that took from
+    50 seconds to three minutes, and the SDK gives Claude Code one minute to answer it as it starts."""
+    ada = await spawn(hub, name="ada")
+    happened: list[str] = []
+    monkeypatch.setattr("wick.room.wake", lambda config, agent_id: happened.append(f"woke {agent_id}"))
+
+    async def opened(self: Runner, servers: dict[str, Any]) -> Any:
+        happened.append("Claude Code started")
+        return object()
+
+    monkeypatch.setattr(Runner, "open", opened)
+    found = Runner(hub, ada)
+    await found.connect()
+    assert found.reader is not None
+    found.reader.cancel()
+    await found.door.close()
+    assert happened == [f"woke {ada}", "Claude Code started"]
+
+
+async def test_context_says_how_full_theirs_is_as_their_last_step_left_it(
+    hub: Hub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ada = await spawn(hub, name="ada")
+    found, _ = scripted(hub, ada, [], monkeypatch)
+    (context,) = [t for t in tools.made_for(hub, found) if t.name == "context"]
+
+    async def asked() -> str:
+        return (await context.handler({}))["content"][0]["text"]
+
+    assert (await asked()).startswith("hearth doesn't know yet how full your context is")
+    await found.connect()
+    step = {"input_tokens": 3, "cache_creation_input_tokens": 2_000, "cache_read_input_tokens": 50_000}
+    found.claude.out.put_nowait(SystemMessage("init", {"session_id": "s"}))
+    found.claude.out.put_nowait(AssistantMessage([], "m", usage={**step, "output_tokens": 997}))
+    found.claude.out.put_nowait(AssistantMessage([], "m", parent_tool_use_id="t", usage={"input_tokens": 9_999_999}))
+    await until(lambda: found.context_now == 53_000)
+    assert (await asked()).startswith("About 53,000 tokens are in your context. How many it holds")
+    await found.mind_the_context(60_000, 200_000, (50_000, 20_000))  # as the turn ended
+    assert (await asked()).startswith("About 53,000 of the 200,000 tokens your context holds are in it, 26%")
+    found.claude.out.put_nowait(SystemMessage("init", {"session_id": "s"}))  # the next turn, before its first step
+    await until(lambda: found.context_now is None)
+    assert (await asked()).startswith(
+        "About 60,000 of the 200,000 tokens your context holds are in it, 30%, so about 140,000"
+    )
+    assert found.task is not None
+    found.task.cancel()
+
+
+async def test_theyre_told_how_full_their_context_is_mid_turn_as_each_step_leaves_it(
+    hub: Hub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ada = await spawn(hub, name="ada")
+    found, _ = scripted(hub, ada, [], monkeypatch)
+    hub.store.update_agent(ada, context_size=200_000)  # as their session said it holds, as it began
+    first, last = found.marks(200_000)
+    await found.connect()
+    found.claude.out.put_nowait(SystemMessage("init", {"session_id": "s"}))  # one long turn, as a proof is
+    ran = {"tool_name": "Bash"}
+    await found.after_tool(ran, None, None)  # what they arrived to
+
+    async def step(used: int) -> None:
+        found.claude.out.put_nowait(AssistantMessage([], "m", usage={"input_tokens": used}))
+        await until(lambda: (a := hub.store.agent(ada)) is not None and a.context_used == used)
+
+    for used, warned in ((100_000, 0), (200_000 - first + 1, 1), (200_000 - first + 2, 1), (200_000 - last + 1, 2)):
+        await step(used)
+        agent = hub.store.agent(ada)
+        assert agent is not None and agent.warned == warned, used
+        given = await found.after_tool(ran, None, None)  # their next tool call, in the same turn
+        if used in {200_000 - first + 1, 200_000 - last + 1}:
+            assert "tokens of your context are left" in given["hookSpecificOutput"]["additionalContext"], used  # type: ignore[index]
+        else:
+            assert given == {}, used
+    assert found.in_turn and found.ending is None
+    await step(195_000)
+    assert found.ending is not None
+    told = (await found.after_tool(ran, None, None))["hookSpecificOutput"]["additionalContext"]  # type: ignore[index]
+    assert "Your context is full" in told and "`hand_off` before then still" in told
+    found.claude.turn("Written down.")
+    await until(lambda: (a := hub.store.agent(ada)) is not None and a.state == "ended")
+    assert words_of(hub, "ada") == ["Written down."]
+
+
+async def test_starting_again_waits_for_the_turns_running_and_starts_none_meanwhile(
+    hub: Hub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ada, kit = await spawn(hub, name="ada"), await spawn(hub, name="kit")
+    found, _ = scripted(hub, ada, [], monkeypatch)
+    other, _ = scripted(hub, kit, ["Here."], monkeypatch)
+    await found.connect()
+    found.claude.out.put_nowait(SystemMessage("init", {"session_id": "s"}))  # ada is in a long turn
+    await until(lambda: found.in_turn)
+    ran = {"tool_name": "Bash"}
+    await found.after_tool(ran, None, None)  # what they arrived to
+    draining = asyncio.create_task(hub.drain(30 * 60))
+    await until(lambda: hub.draining)
+    told = (await found.after_tool(ran, None, None))["hookSpecificOutput"]["additionalContext"]  # type: ignore[index]
+    assert "starts again once the turns running now have ended" in told and "30 minutes" in told
+    assert "about to start again" in await found.wait_inbox({}, None)  # which would hold it up
+    await hub.heard(said(21, "kit, are you there?"))
+    await asyncio.sleep(0.2)
+    assert other.claude.prompts == [] and not other.busy  # it waits, as it would while wick is away
+    assert not draining.done()
+    found.claude.turn("Done for now.")
+    assert await asyncio.wait_for(draining, 5) == []
+    assert words_of(hub, "ada") == ["Done for now."]
+
+
+async def test_starting_again_cuts_off_what_still_runs_once_its_waited_long_enough(
+    hub: Hub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ada = await spawn(hub, name="ada")
+    found, _ = scripted(hub, ada, [], monkeypatch)
+    await found.connect()
+    found.claude.out.put_nowait(SystemMessage("init", {"session_id": "s"}))
+    await until(lambda: found.in_turn)
+    draining = asyncio.create_task(hub.drain(600))
+    await until(lambda: hub.draining)
+    assert await hub.drain(0) == []  # `wick reload --now`, while it waits
+    assert await asyncio.wait_for(draining, 5) == ["ada"]
+
+
+def test_reload_asks_only_a_wick_serve_that_is_running(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from wick import cli
+
+    config = Config(data=tmp_path)
+    monkeypatch.setattr("wick.config.load", lambda: config)
+    with pytest.raises(SystemExit, match="no wick serve is running"):
+        cli.reload(60)
+    (tmp_path / "wick.pid").write_text(str(os.getpid()))  # pytest, not wick serve
+    with pytest.raises(SystemExit, match="isn't wick serve"):
+        cli.reload(60)
+    assert cli.asked_within(config) == cli.RELOAD_WITHIN
+    (tmp_path / "reload.json").write_text('{"within": 0}')
+    assert cli.asked_within(config) == 0
 
 
 async def test_their_room_stays_awake_while_something_runs_in_the_background(
@@ -1484,12 +1980,57 @@ async def test_effort_is_theirs_to_start_someone_with_and_passes_to_a_successor(
     assert successor.effort == "xhigh"
 
 
-async def test_restarting_their_own_servers_waits_for_what_runs_in_the_background(hub: Hub) -> None:
+async def test_restarting_their_servers_is_done_at_once_mid_turn_and_leaves_the_rest_of_their_session_be(
+    hub: Hub, monkeypatch: pytest.MonkeyPatch
+) -> None:
     ada = await spawn(hub, name="ada")
-    found = runner(hub, ada)
+    found, _ = scripted(hub, ada, [], monkeypatch)
+    home = room.home_of(hub.config, ada)
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "mcp.json").write_text(json.dumps({"mcpServers": {"chess": {"command": "chess"}}}))
+    await found.connect()
+    found.given = {name: as_told(server) for name, server in found.hearth_tools().items()}
+    found.given["chess"] = {"command": "chess"}
+    found.claude.out.put_nowait(SystemMessage("init", {"session_id": "s"}))  # in a turn
+    await until(lambda: found.in_turn)
     found.background.add("a render")
-    assert "once what you've started in the background has finished" in await call(hub, ada, "restart_servers")
-    assert found.restart_servers
+    (restart,) = [t for t in tools.made_for(hub, found) if t.name == "restart_servers"]
+    said = (await restart.handler({}))["content"][0]["text"]
+    assert said.startswith("Your MCP servers are as `~/mcp.json` and what you took have them now: `chess`.")
+    first, then = found.claude._query.told
+    assert "chess" not in first and then["chess"] == {"command": "chess"}  # out, and back, so it starts again
+    assert "hearth" in first and "hearth" in then  # hearth's own, which this call is, stay
+    assert found.client is found.claude and found.in_turn and found.background == {"a render"}
+    assert found.task is not None
+    found.task.cancel()
+
+
+async def test_a_server_from_wicks_own_process_is_served_to_a_session_begun_as_the_sdk_does_it() -> None:
+    """wick reaches into the SDK for this (`serve_in`): an SDK that keeps its servers otherwise fails here first."""
+    from unittest.mock import Mock
+
+    from claude_agent_sdk._internal.query import Query
+
+    from wick.agent import serve_in
+
+    query = Query(transport=Mock(), is_streaming_mode=True, sdk_mcp_servers={})
+    assert callable(query._send_control_request)  # what `set_servers` asks through
+    oracle = create_sdk_mcp_server("oracle", tools=[])
+    await serve_in(query, "oracle", oracle["instance"])
+    hello = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "claude", "version": "1"}}
+    answer = await query._handle_sdk_mcp_request(
+        "oracle", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": hello}
+    )
+    assert answer is not None and answer["result"]["serverInfo"]["name"] == "oracle"
+    await serve_in(query, "oracle", None)
+    gone = await query._handle_sdk_mcp_request("oracle", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    assert gone is not None and "not found" in gone["error"]["message"] and "oracle" not in query.sdk_mcp_servers
+
+
+async def test_restarting_their_servers_while_no_session_runs_waits_for_the_next(hub: Hub) -> None:
+    ada = await spawn(hub, name="ada")
+    assert "start again as your session next does" in await call(hub, ada, "restart_servers")
+    assert runner(hub, ada).restart_servers
 
 
 # Files people attach.
@@ -1611,10 +2152,10 @@ async def test_what_whoever_runs_hearth_offers_runs_on_the_machine_keeps_its_sec
         assert (await handlers["whose"]({}))["content"][0]["text"] == f"ada {state}"
         assert state.is_dir()  # kept for their account, so whoever carries on as them has it
         found.client = object()  # type: ignore[assignment]
-        assert not found.wants_restart()
+        assert not found.servers_changed()
         await offering.unoffer(hub, "oracle", "general")
         await hub.catch_events()
-        assert found.wants_restart()
+        assert found.servers_changed()
     finally:
         await found.disconnect()
     assert found.running == [] and found.taken == {}
@@ -1634,17 +2175,17 @@ async def test_a_server_offered_on_starts_without_being_taken_unless_they_turn_i
         servers, unstarted = await found.start_offered({})
         assert set(servers) == {"oracle"} and servers["oracle"]["type"] == "sdk" and unstarted == []
         found.client = object()  # type: ignore[assignment]
-        assert not found.wants_restart()
+        assert not found.servers_changed()
         await offering.offer(hub, "later", "general", ["true"], on=True)
         await hub.catch_events()
-        assert found.wants_restart()  # what's newly on starts before their next turn
+        assert found.servers_changed()  # what's newly on starts before their next turn
         found.offers_moved = False
         await offering.offer(hub, "to-take", "general", ["true"])
         await hub.catch_events()
-        assert not found.wants_restart()  # what's theirs to take waits until they do
+        assert not found.servers_changed()  # what's theirs to take waits until they do
         await offering.unoffer(hub, "oracle", "general")
         await hub.catch_events()
-        assert found.wants_restart()
+        assert found.servers_changed()
     finally:
         found.client = None
         await found.disconnect()
@@ -1681,7 +2222,7 @@ async def test_an_offered_server_that_never_starts_is_left_out_and_holds_nobody_
         assert len(unstarted) == 1 and "`waits`" in unstarted[0] and "hadn't started after 3 seconds" in unstarted[0]
         assert not running_still(tmp_path / "pid")
         found.client = object()  # type: ignore[assignment]
-        assert not found.wants_restart()  # it isn't tried again and again
+        assert not found.servers_changed()  # it isn't tried again and again
     finally:
         found.client = None
         await found.disconnect()
@@ -1699,9 +2240,18 @@ async def test_what_an_agent_serves_and_offers_is_reached_through_their_door_and
     (told,) = [i for i in hub.store.unread(ada) if "offered `board`" in i.text]
     assert not told.wakes  # told, as a change to what's there, not woken
     servers, unstarted = await Runner(hub, ada).start_offered({"board": {"type": "offered"}})
-    assert servers == {"board": {"type": "http", "url": "http://localhost:5810/served/kit/mcp"}} and unstarted == []
+    assert servers == {} and "at no address yet" in unstarted[0]  # nothing reaches it, until kit chooses one
+    await call(hub, kit, "serve_at", address="boards")
+    servers, unstarted = await Runner(hub, ada).start_offered({"board": {"type": "offered"}})
+    assert servers == {"board": {"type": "http", "url": "http://localhost:5810/served/boards/mcp"}} and unstarted == []
     serving = await hub.hearth.ask("GET", "/accounts/kit/serving", by=account(hub, ada))
     assert serving["shown"] is True  # offering what you serve shows it, so whoever takes it reaches it
+    # Moved, whoever took it is given it anew, where it is now.
+    taker = hub.runners[ada] = Runner(hub, ada)
+    taker.taken = {"board": (tomatoes.circle or 0, "board")}
+    await call(hub, kit, "serve_at", address="games")
+    assert taker.offers_moved
+    del hub.runners[ada]
     # Two places offering one name are told apart by where.
     await offering.offer(hub, "board", "general", ["true"])
     servers, unstarted = await Runner(hub, ada).start_offered({"board": {"type": "offered"}})
@@ -1843,3 +2393,301 @@ async def test_whoever_was_here_before_offers_were_kept_in_circles_is_told_once(
     assert not told.wakes and "`offer`" in told.text and "/me/word" in told.text
     kit = await spawn(hub, name="kit")
     assert not [i for i in hub.store.unread(kit) if "What's offered on hearth changed" in i.text]  # the guide has it
+
+
+async def test_whoever_was_here_before_boards_said_more_of_them_is_told_once(hub: Hub) -> None:
+    ada = await spawn(hub, name="ada")
+    hub.store.db.execute("delete from marks where name = 'boards say more'")  # as if they'd been here before
+    await hub.settle_in()
+    await hub.settle_in()
+    (told,) = [i for i in hub.store.unread(ada) if i.kind == "notice" and "Boards on Discord say" in i.text]
+    assert not told.wakes and "how full your context was" not in told.text and "not where" in told.text
+    assert "said as it happens" in told.text
+    assert "`context`" in told.text
+    kit = await spawn(hub, name="kit")
+    assert not [i for i in hub.store.unread(kit) if "Boards on Discord say" in i.text]  # the guide has it
+    assert "Boards also say, beside whoever you start" in guide(warn_at=1, last_warning_at=1)
+
+
+async def test_whoever_was_here_before_their_home_went_on_is_told_once(hub: Hub) -> None:
+    ada = await spawn(hub, name="ada")
+    hub.store.db.execute("delete from marks where name = 'homes go on'")  # as if they'd been here before
+    await hub.settle_in()
+    await hub.settle_in()
+    (told,) = [i for i in hub.store.unread(ada) if i.kind == "notice" and "What goes on after you changed" in i.text]
+    assert not told.wakes and "`~/private/` is as it was" in told.text and "`~/attachments`" in told.text
+    kit = await spawn(hub, name="kit")
+    assert not [i for i in hub.store.unread(kit) if "What goes on after you changed" in i.text]  # the guide has it
+    assert "The rest of your home goes to them too" in guide(warn_at=1, last_warning_at=1)
+
+
+async def test_whoever_was_here_before_what_goes_to_nobody_was_deleted_is_told_once(hub: Hub) -> None:
+    ada = await spawn(hub, name="ada")
+    hub.store.db.execute("delete from marks where name = 'what goes to nobody is deleted'")  # as if here before
+    await hub.settle_in()
+    await hub.settle_in()
+    (told,) = [i for i in hub.store.unread(ada) if i.kind == "notice" and "What happens to your home as you" in i.text]
+    assert not told.wakes and "hadn't pushed from `~/hearth`" in told.text
+    kit = await spawn(hub, name="kit")
+    assert not [i for i in hub.store.unread(kit) if "What happens to your home as you" in i.text]  # the guide has it
+    assert "deleted as your session ends" in guide(warn_at=1, last_warning_at=1)
+
+
+async def test_what_of_a_home_goes_to_nobody_is_deleted_as_they_end(hub: Hub, monkeypatch: pytest.MonkeyPatch) -> None:
+    forgotten: list[int] = []
+    monkeypatch.setattr("wick.room.forget_unpassed", lambda config, agent_id: forgotten.append(agent_id))
+    ada = await spawn(hub, name="ada")
+    await hub.ended(ada, "they asked", handed_to=None)
+    assert forgotten == [ada]
+
+
+@in_podman
+def test_forgetting_what_goes_to_nobody_leaves_what_goes_on_and_follows_no_link(tmp_path: Path) -> None:
+    config = Config(data=tmp_path / "data")
+    home = room.prepare_home(config, 1, "ada")
+    outside = tmp_path / "mine.txt"
+    outside.write_text("whoever runs hearth's")
+    for kept in ("notes/next.md", "work/song.mid", "commons/half-done.txt"):
+        (home / kept).parent.mkdir(parents=True, exist_ok=True)
+        (home / kept).write_text("theirs, for whoever comes after")
+    for gone in (".cache/uv/wheel", "hearth/@ada/private/mine.md", "hearth-as-you-came/x", "attachments/7/a.png"):
+        (home / gone).parent.mkdir(parents=True, exist_ok=True)
+        (home / gone).write_text("for nobody")
+    (home / ".link").symlink_to(outside)
+    (home / "..odd").write_text("named with a .")
+    room.forget_unpassed(config, 1)
+    assert sorted(e.name for e in home.iterdir()) == ["commons", "notes", "work"]
+    assert outside.read_text() == "whoever runs hearth's"
+
+
+async def test_whoever_was_here_before_their_servers_changed_mid_turn_is_told_once(hub: Hub) -> None:
+    ada = await spawn(hub, name="ada")
+    hub.store.db.execute("delete from marks where name = 'servers mid-turn'")  # as if they'd been here before
+    await hub.settle_in()
+    await hub.settle_in()
+    (told,) = [
+        i for i in hub.store.unread(ada) if i.kind == "notice" and "How your MCP servers start changed" in i.text
+    ]
+    assert not told.wakes and "Nothing wakes you for it any more" in told.text
+    kit = await spawn(hub, name="kit")
+    assert not [i for i in hub.store.unread(kit) if "How your MCP servers start changed" in i.text]  # the guide has it
+    assert "A change to it reaches your session at once" in guide(warn_at=1, last_warning_at=1)
+
+
+async def test_whoever_ended_before_their_home_went_on_leaves_only_their_notes(
+    hub: Hub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    given: list[bool] = []
+    monkeypatch.setattr("wick.room.hand_on", lambda *a, home: given.append(home) or [])
+    ada, kit = await spawn(hub, name="ada"), await spawn(hub, name="kit")
+    for agent in (ada, kit):
+        await hub.ended(agent, "done", handed_to=None)
+    ended = datetime.fromisoformat(hub.agent(ada).ended or "").timestamp()
+    hub.store.set_mark("homes go on", int(ended) + 60)  # ada ended before hearth said so
+    ben = Someone("person", BEN.id, BEN.display)
+    later = await hub.spawn(by=ben, place=21, topic=None, message=None, model="m", carry_on_as="ada")
+    hub.store.set_mark("homes go on", int(ended) - 60)  # kit, after
+    after = await hub.spawn(by=ben, place=21, topic=None, message=None, model="m", carry_on_as="kit")
+    assert given == [False, True]
+    arrived = [next(i.text for i in hub.store.unread(a.id) if i.kind == "arrived") for a in (later, after)]
+    assert "what else they left in their home" not in arrived[0] and "what else they left in their home" in arrived[1]
+    successor = await hub.hand_off(await spawn(hub, name="lou"), "carry on")
+    await hub.ended(successor.came_from or 0, "they handed off", handed_to=successor.id)
+    assert given[-1] is True
+    carrying = next(i.text for i in hub.store.unread(successor.id) if i.kind == "carrying_on")
+    assert "What else they left in their home is where they left it" in carrying
+
+
+def test_a_store_kept_before_boards_said_more_takes_them_in(tmp_path: Path) -> None:
+    path = tmp_path / "hearth.db"
+    Store(path).new_agent(name="ada", model="m", spawned_by="ben", brief="", here=None)
+    for column in ("context_used", "context_size", "came_from", "came_as"):
+        Store(path).db.execute(f"alter table agents drop column {column}")
+    (ada,) = Store(path).agents()
+    assert (ada.name, ada.context_used, ada.came_from) == ("ada", None, None)
+
+
+def test_a_store_still_open_reads_what_a_newer_wick_added_columns_to(tmp_path: Path) -> None:
+    path = tmp_path / "hearth.db"
+    running = Store(path)
+    running.keep_place(Place(id=10, name="general", kind="channel", server=1, within=None))
+    running.keep_person(BEN)
+    ada = running.new_agent(name="ada", model="m", spawned_by="ben", brief="", here=10)
+    for table in ("agents", "places", "people", "guests"):  # as `wick lend` does, once wick's code has changed
+        Store(path).db.execute(f"alter table {table} add column from_later text")
+    assert running.agents(living=True) == [ada] and running.agent_named("ada") == ada
+    place, person = running.place(10), running.person(BEN.id)
+    assert place is not None and place.name == "general" and person is not None and person.display == BEN.display
+
+
+# What #general found.
+
+
+async def test_read_keeps_to_both_ends_it_is_given_and_says_so_when_nothing_is_between(hub: Hub) -> None:
+    ada = await spawn(hub, place=10, name="ada")
+    said_ids = [await hub.say_as_agent(ada, 10, f"number {n}") for n in range(6)]
+    between = await call(hub, ada, "read", place="#general", after=str(said_ids[0]), before=str(said_ids[3]), last=6)
+    assert "number 1" in between and "number 2" in between
+    assert "number 0" not in between and "number 3" not in between and "number 5" not in between
+    none = await call(hub, ada, "read", place="#general", after=str(said_ids[-1]))
+    assert none == f"Nothing you can read was said in #general after message {said_ids[-1]}."
+    none = await call(hub, ada, "read", place="#general", after=str(said_ids[2]), before=str(said_ids[3]))
+    assert none.endswith(f"after message {said_ids[2]} and before message {said_ids[3]}.")
+
+
+async def test_a_reminder_says_when_it_came_due_and_when_it_was_set(hub: Hub) -> None:
+    ada = await spawn(hub, name="ada")
+    hub.store.reach(
+        ada,
+        kind="reminder",
+        from_name="ada",
+        from_kind="agent",
+        from_id=ada,
+        text="look again",
+        due="2000-01-01T18:11:00+01:00",
+    )
+    (item,) = [i for i in hub.store.unread(ada) if i.kind == "reminder"]
+    assert f'<reminder at="2000-01-01T18:11:00+01:00" set="{item.at}">' in render([item], hub.store)
+
+
+def test_git_in_a_room_goes_by_the_new_name_unless_they_named_themselves_there(tmp_path: Path) -> None:
+    config = Config(servers=frozenset({1}), host=5, data=tmp_path / "data")
+    home = room.home_of(config, 3)
+    home.mkdir(parents=True)
+    gitconfig = home / ".gitconfig"
+    gitconfig.write_text(
+        "[user]\n\tname = newcomer-4\n\temail = newcomer-4@hearth.localhost\n[safe]\n\tdirectory = *\n"
+    )
+    room.renamed_for_git(config, 3, "newcomer-4", "ullage")
+    assert (
+        gitconfig.read_text() == "[user]\n\tname = ullage\n\temail = ullage@hearth.localhost\n[safe]\n\tdirectory = *\n"
+    )
+    gitconfig.write_text("[user]\n\tname = Ullage the Gauger\n\temail = ullage@hearth.localhost\n")
+    room.renamed_for_git(config, 3, "ullage", "gauger")
+    assert gitconfig.read_text() == "[user]\n\tname = Ullage the Gauger\n\temail = gauger@hearth.localhost\n"
+    elsewhere = tmp_path / "theirs"
+    elsewhere.write_text("[user]\n\tname = gauger\n")
+    gitconfig.unlink()
+    gitconfig.symlink_to(elsewhere)  # their home is theirs: nothing in it leads wick anywhere else
+    room.renamed_for_git(config, 3, "gauger", "cask")
+    assert elsewhere.read_text() == "[user]\n\tname = gauger\n" and gitconfig.is_symlink()
+
+
+async def test_a_picture_an_agent_shows_goes_beside_their_words_on_discord(
+    hub: Hub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ada = await spawn(hub, name="ada")
+    home = room.home_of(hub.config, ada)
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "me.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\0" * 64)
+    (home / "me.svg").write_text("<svg/>")
+    avatars: list[str | None] = []
+    real = hub.discord.post_as
+
+    async def post_as(place: int, name: str, text: str, answering: int | None, avatar: str | None, **how: Any) -> Any:
+        avatars.append(avatar)
+        return await real(place, name, text, answering, avatar, **how)
+
+    monkeypatch.setattr(hub.discord, "post_as", post_as)
+    assert "PNG, a JPEG, a GIF or a WebP" in await call(hub, ada, "picture", file="/home/agent/me.svg")
+    told = await call(hub, ada, "picture", file="/home/agent/me.png")
+    assert told.startswith("You show me.png beside your name now.") and "isn't reached from outside" in told
+    await hub.say_as_agent(ada, 21, "without an address from anywhere, Discord can't fetch it")
+    hub.config = dataclasses.replace(hub.config, hearth_url="https://hearth.example")
+    await hub.say_as_agent(ada, 21, "now it can")
+    picture = hub.pictures[hub.agent(ada).account or 0]
+    assert avatars == [None, f"https://hearth.example/pictures/{picture}"]
+    await hub.learn_abouts()  # as wick starts again
+    assert hub.pictures[hub.agent(ada).account or 0] == picture
+    assert "You show no picture now" in await call(hub, ada, "picture")
+    await hub.say_as_agent(ada, 21, "and back to Discord's own")
+    assert avatars[-1] is None
+
+
+def test_the_status_names_who_is_writing_first() -> None:
+    assert status_of(["kit"], ["rowan"], ["ada"]) == "writing: ada · awake: kit · asleep: rowan"
+    assert status_of([], [], ["ada"]) == "writing: ada"
+    many = [f"someone-{n}" for n in range(40)]
+    assert status_of(many, many, ["ada"]) == "writing: ada · 40 awake · 40 asleep"
+    assert status_of(["kit"], many, ["ada"]) == "writing: ada · awake: kit · 40 asleep"
+    status = status_of(many, many, many)
+    assert (
+        len(status) <= STATUS_LIMIT
+        and status.startswith("writing: someone-0")
+        and status.endswith("40 awake · 40 asleep")
+    )
+
+
+async def test_whom_an_agent_answers_or_names_shows_on_discord(hub: Hub) -> None:
+    ada = await spawn(hub, name="ada")
+    kit = await spawn(hub, name="kit")
+    hub.store.keep_role(900, 1, kit)
+    assert hub.for_discord("@kit, and @cleo_c", place=21) == "<@&900>, and <@8>"
+    assert hub.for_discord("@kit", place=-5) == "@kit"  # a DM has no roles
+    link = "https://discord.com/channels/1/21/77"
+    ben = said(21, "a question")
+    await hub.heard(ben)
+    assert answering_line(link, hub.store.on_discord(ben.discord), {}, by="ada") == f"-# ↪ <@{BEN.id}> {link}"
+    kits = hub.store.message(await hub.say_as_agent(kit, 21, "an answer"))
+    assert answering_line(link, kits, {900: kit}, by="ada") == f"-# ↪ <@&900> {link}"
+    assert answering_line(link, kits, {}, by="ada") == f"-# ↪ **kit** {link}"
+    assert answering_line(link, kits, {900: kit}, by="kit") == f"-# ↪ {link}"
+    assert answering_line(link, None, {}, by="ada") == f"-# ↪ {link}"
+    assert ada
+
+
+async def test_a_change_to_their_servers_reaches_their_session_with_their_next_tool_call_and_wakes_nobody(
+    hub: Hub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ada = await spawn(hub, name="ada")
+    found, _ = scripted(hub, ada, [], monkeypatch)
+    await found.connect()
+    found.given = {name: as_told(server) for name, server in found.hearth_tools().items()}  # as a session begins
+    found.claude.out.put_nowait(SystemMessage("init", {"session_id": "s"}))  # in the middle of a turn
+    await until(lambda: found.in_turn)
+    ran = {"tool_name": "Write"}
+    await found.after_tool(ran, None, None)  # what they arrived to
+    assert await found.after_tool(ran, None, None) == {}  # nothing changed
+    home = room.home_of(hub.config, ada)
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "mcp.json").write_text(json.dumps({"mcpServers": {"chess": {"command": "chess"}}}))
+    given = (await found.after_tool(ran, None, None))["hookSpecificOutput"]["additionalContext"]  # type: ignore[index]
+    assert "Your MCP servers are as `~/mcp.json` and what you took have them now: `chess`." in given
+    (told,) = found.claude._query.told
+    assert told["chess"] == {"command": "chess"} and told["hearth"] == {
+        "type": "sdk",
+        "name": "hearth",
+        "alwaysLoad": True,
+    }
+    assert set(found.claude._query.sdk_mcp_servers) == {"hearth"}  # served by the SDK as it was, so it stays connected
+    assert await found.after_tool(ran, None, None) == {}  # once
+    (home / "mcp.json").write_text(json.dumps({"mcpServers": {}}))
+    given = (await found.after_tool(ran, None, None))["hookSpecificOutput"]["additionalContext"]  # type: ignore[index]
+    assert "None of your MCP servers is up now" in given and "chess" not in found.claude._query.told[-1]
+    assert found.claude.prompts == [] and found.client is found.claude  # nobody woken, nothing started again
+    kit = await spawn(hub, name="kit")
+    other, _ = scripted(hub, kit, ["Fine."], monkeypatch)
+    await other.connect()
+    other.offers_moved = True  # what's offered changed, between their turns: nothing of theirs changes with it
+    other.woken.set()
+    await until(lambda: not other.offers_moved)
+    assert other.claude.prompts == [] and notices(hub, kit) == [] and len(other.claude._query.told) == 1
+    for each in (found, other):
+        assert each.task is not None
+        each.task.cancel()
+
+
+async def test_a_person_who_speaks_somewhere_is_in_it_and_agents_see_them_there(hub: Hub) -> None:
+    ada = await spawn(hub, place=10, name="ada")
+    await hub.heard(said(10, "hello all"))
+    general = next(c for c in await hub.circles_seen(ada) if c["id"] == hub.store.place(10).circle)  # type: ignore[union-attr]
+    assert hub.people_in(general) == ["Ben"]
+    looked = await call(hub, ada, "look")
+    assert "#general (10) (you're in it; your words go here): ada (m); people: Ben" in looked
+    # Whoever spoke before speaking did this is brought in once, as wick starts.
+    account = await hub.account_of(Someone("person", CLEO.id, CLEO.display))
+    hub.store.keep_message(dataclasses.replace(said(10, "from before", by=CLEO), id=999_999))
+    assert account not in [m["id"] for m in general["members"]]
+    hub.store.db.execute("delete from marks where name = 'people where they spoke'")
+    await hub.settle_in()
+    assert "people: Ben, Cleo" in await call(hub, ada, "look")

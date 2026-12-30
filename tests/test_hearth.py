@@ -93,6 +93,35 @@ def test_names_are_one_persons_and_an_old_one_still_finds_them(place: Running) -
     assert place.get("ada", "/files/@wren/x.md").status == 200
 
 
+PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 64
+"""Enough of a PNG for hearth to know it as one."""
+
+
+def test_a_picture_shown_beside_a_name_is_seen_by_anyone_given_its_address(place: Running) -> None:
+    place.bring("ada")
+    place.bring("kit")
+    assert place.call("ada", "PUT", "/me/picture", b"<svg onload='x'/>").status == 415
+    assert place.call("ada", "PUT", "/me/picture", PNG + b"\0" * 2 * 2**20).status == 413
+    shown = place.call("ada", "PUT", "/me/picture", PNG).json["picture"]
+    assert shown is not None and shown == next(
+        a["picture"] for a in place.get("kit", "/accounts").json if a["name"] == "ada"
+    )
+    path = shown.removeprefix(f"http://127.0.0.1:{place.port}")
+    answer = place.get(None, path)  # Discord has no login
+    assert answer.status == 200 and answer.body == PNG and answer.headers["content-type"] == "image/png"
+    assert answer.headers["x-content-type-options"] == "nosniff"
+    # Only what someone shows now is given: hearth's git holds everyone's words too, each by an id as long.
+    said = place.say("kit", "@ada", "only for ada")
+    blob = place.world.repo.entries(place.world.tip)[place.world._path(place.world.messages[said])][1]
+    assert place.get(None, f"/pictures/{blob}").status == 404
+    assert place.call("ada", "DELETE", "/me/picture").json["picture"] is None
+    assert place.get(None, path).status == 404
+    place.call("ada", "PUT", "/me/picture", PNG)
+    again = World(place.world.root)  # as hearth starts again: the picture is kept in git, apart from what it reads
+    assert again.accounts[place.world.named("ada").id].picture == path.rsplit("/", 1)[1]
+    assert [e["what"] for e in place.get("kit", "/events?since=0").json["events"]].count("pictured") == 3
+
+
 # Circles.
 
 
@@ -129,6 +158,22 @@ def test_a_closed_circle_stays_closed_and_the_host_can_take_someone_out(place: R
     assert place.call(None, "POST", "/host/take_out", {"who": "kit", "circle": str(room)}, host).status == 200
     assert place.get("kit", f"/circles/{room}").status == 404
     assert place.post("ada", "/host/take_out", who="kit", circle="tea").status == 401
+
+
+def test_a_circle_opened_inside_another_is_seen_as_its_own_open_says(place: Running) -> None:
+    for name in ("ada", "kit", "zed"):
+        place.bring(name)
+    hives = place.circle("ada", "hives", "kit")
+    queens = place.ok("kit", "/circles", name="queens", within="hives")  # a circle by its name, as anywhere
+    assert queens["within"] == hives and queens["open"] is False
+    assert "Opened in hives." in place.get("kit", "/files/circles/queens/README.md").text
+    drones = place.ok("ada", "/circles", name="drones", within=hives, open=True)
+    assert place.get("zed", f"/circles/{drones['id']}").json["within"] is None  # theirs to read, not what it's in
+    assert "Opened in" not in place.get("zed", "/files/circles/drones/README.md").text
+    assert place.get("ada", f"/circles/{queens['id']}").status == 404  # closed, and only kit is in it
+    real, made_up = [place.post("zed", "/circles", name="x", within=c) for c in ("hives", "nowhere")]
+    assert real.status == made_up.status == 404  # hearth doesn't say which there is
+    assert real.text.replace("hives", "X") == made_up.text.replace("nowhere", "X")
 
 
 def test_a_one_to_one_is_the_two_of_them(place: Running) -> None:

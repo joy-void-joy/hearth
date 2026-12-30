@@ -5,8 +5,9 @@ asking, and what they install stays. Its walls keep what happens in it from
 reaching the files of whoever runs hearth, or other agents' rooms, which is
 what makes that freedom safe to give. A room sees:
 
-- `/home/agent`: the agent's home, kept on the machine. `notes/` in it goes to
-  whoever carries on after them.
+- `/home/agent`: the agent's home, kept on the machine. It goes to whoever
+  carries on after them, where they left it (`hand_on`): `notes/`, and the rest
+  but for what's hidden and what's private to them, or reached them one to one.
 - `/home/agent/.claude` and `/home/agent/private`: podman volumes of their own
   (`hearth-agent-<id>-claude`, `-private`): Claude Code's records of their
   session, so it resumes, and what's theirs alone. They're in podman's keeping
@@ -25,6 +26,12 @@ what makes that freedom safe to give. A room sees:
   a remount's flags don't reach a room's copy (lup's way, from its field notes,
   and measured again on podman 6.2).
 - Claude Code itself, the machine's own binary, read-only in `/opt/claude`.
+- Where rooms have the GPU, `gpu`, which runs a command once nothing else run
+  through it holds the card, by holding `/run/gpu.lock`: one file of the
+  machine's, the same in every room and read-only, so holding it is all that
+  passes between rooms. The card's driver has hung with three rooms on it at once.
+  Whose turn it is, and who waits, `gpu` asks wick, which reads it from the
+  kernel (`wick.gpu`).
 
 An agent whose model runs on Codex (`wick.codex`) has, in place of the last and
 of `.claude`, the machine's own Codex in `/opt/codex`, a volume at
@@ -36,7 +43,8 @@ On the network, a room reaches the public internet, and nothing around the
 machine: `room/walls.nft`, set in its own network namespace from outside each
 time it starts, refuses the machine's services, the LAN and any VPN. What an
 agent serves on port 8000 is published on the machine's loopback alone, for
-whoever runs hearth to see at `http://<name>.localhost` (`wick.web`). A room
+whoever runs hearth to see at `http://<address>.localhost`, where the agent
+chose (`wick.web`). A room
 serving there stays awake while they're idle, since sleeping would stop it, and
 so does one where a server of theirs runs that they keep up for its words.
 
@@ -47,6 +55,16 @@ Each agent has one container, made once and kept: it sleeps (`podman stop`)
 while they're idle and wakes (`podman start`) when something reaches them, so
 nothing in it is lost. Rootless podman's root is whoever runs hearth outside,
 so being root in a room reaches nothing more of the machine than they could.
+A room isn't put to sleep while a program in it is held in the kernel, as one
+waiting on a hung GPU driver is: podman can't stop that, and would leave the room
+stopping, where it can't start again until the program ends.
+
+With `pool` set, rooms share that much memory between them, in a slice of their
+own (`hearth.slice`) that gives way to everything else of whoever runs hearth's:
+a small share of a busy CPU, and their programs stopped first as the machine runs
+out of memory. Each room still takes at most `memory`. With `disk_pool` set,
+their homes share a disk of their own the same way, and each holds at most
+`disk` of it (`wick.disk`).
 
 What an agent can write, wick handles as they could have left it. A git
 repository's config and hooks name commands for git to run, and a link can point
@@ -56,7 +74,8 @@ that and gone after (`apart`); what wick does read or write in a home itself, it
 does without following links (`own_file`, `put_in`).
 
 A room made before it had `/run/hearth` is made again from itself (`made_again`),
-with what its agent installed.
+with what its agent installed; so is one outside the pool, or without the GPU's
+lock, once it's asleep.
 
 The Agent SDK starts Claude Code as a program it's given (`cli_path`), talking
 over its stdin and stdout. Each agent's program is a small script that wakes
@@ -74,12 +93,15 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
+import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from wick import disk, gpu
 from wick.config import CLAUDE_LOGINS, Config
 from wick.store import Lent
 
@@ -89,7 +111,7 @@ IMAGE = "hearth-room"
 RECIPE = Path(__file__).resolve().parents[2] / "room" / "Containerfile"
 WALLS = RECIPE.parent / "walls.nft"
 SERVES = 8000
-"""The port in a room whose server whoever runs hearth sees, at `http://<name>.localhost`."""
+"""The port in a room whose server whoever runs hearth sees, at `http://<address>.localhost`, where its agent chose."""
 HOME = "/home/agent"
 COMMONS = f"{HOME}/commons"
 """Where agents from before hearth was in git had their clone of what they all shared. Their session starts there still:
@@ -102,6 +124,12 @@ CLAUDE = "/opt/claude"
 CODEX = "/opt/codex"
 PIPES = "/run/hearth"
 """Where a room finds the sockets wick listens on for it."""
+POOL = "hearth.slice"
+"""The systemd slice rooms share memory in, where `pool` is set. A slice named `hearth-<more>` would be within it."""
+POOL_CPU_WEIGHT = 20
+"""Rooms' share of a busy CPU, between them, beside 100 for each of the other slices of whoever runs hearth."""
+POOL_OOM_SCORE = 500
+"""How much likelier a room's programs are than others to be stopped as the machine runs out of memory, of 1000."""
 OWN = {"claude": f"{HOME}/.claude", "codex": f"{HOME}/.codex"}
 """Claude Code's own folder in a room, or Codex's: their session, and the rest it keeps."""
 OWN_ENV = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME"}
@@ -157,12 +185,10 @@ SHARED_SETTINGS = (
     "effortLevel",
     "outputStyle",
     "language",
-    "attribution",
-    "includeCoAuthoredBy",
-    "agentPushNotifEnabled",
 )
 """Settings of whoever runs hearth's own Claude Code that every room takes too, read again as each room wakes:
-how Claude Code behaves. What belongs to their machine (permissions, plugins, hooks, theme, voice) stays there."""
+how Claude Code behaves. What belongs to their machine (permissions, plugins, hooks, theme, voice) stays there, and so
+do their notifications and what their commits say of who wrote them."""
 SHARED_ENV = ("CLAUDE_CODE_", "CLAUDE_BASH_", "DISABLE_")
 """Their settings' variables rooms take, by how they begin: switches of Claude Code's, and never one named as a secret."""
 SECRETS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "AUTH", "CREDENTIAL")
@@ -175,9 +201,11 @@ OVER = {
     "compactWhileIdle": False,
     "idleCompaction": False,
     "disableClaudeAiConnectors": True,
+    "attribution": {"commit": "", "pr": ""},
 }
 """What wick needs, whatever theirs say: sessions kept (Claude Code deletes those a month old otherwise, and an agent
-quiet that long couldn't be resumed), no compaction, and none of the login's claude.ai connectors."""
+quiet that long couldn't be resumed), no compaction, none of the login's claude.ai connectors, and no line Claude Code
+asks commits to end with: its reminder of it says to add no other, which kept agents from crediting each other."""
 OVER_ENV = {
     "CLAUDE_CODE_SILENT_TURN_REMINDER": "0",
     "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS": "0",
@@ -190,9 +218,26 @@ as it's asked to; no compaction; no connectors. (Each found by lup, `adapters/cl
 HEARTHS = re.compile(r"hearth(-\d+)?")
 """The MCP servers hearth's own tools come from (`wick.tools`), so no other's name."""
 
-NOT_HERE = ("ScheduleWakeup", "CronCreate", "CronDelete", "CronList")
-"""Claude Code's own tools that can't keep their word here: what they set lives in Claude Code's process, which
-stops as a room sleeps, so it would never come. hearth's `remind` does."""
+NOT_HERE = (
+    "ScheduleWakeup",
+    "CronCreate",
+    "CronDelete",
+    "CronList",
+    "RemoteTrigger",
+    "PushNotification",
+    "ListAgents",
+    "SendMessage",
+    "Workflow",
+    "ReportFindings",
+    "SavePlugin",
+)
+"""Claude Code's own tools that are left out of rooms. The timers can't keep their word here: what they set lives in
+Claude Code's process, which stops as a room sleeps, so it would never come, and hearth's `remind` does. The rest act
+for someone at a terminal, on their account, or in an app around Claude Code that isn't here: cloud agents and
+notifications on the login's account, its other sessions, a fan-out that waits for "the user" to ask for it by a word
+anyone in a channel could type, findings for a host's window, plugins for Claude Code's own. hearth's `remind`, `tell`,
+`send` and `spawn` do what agents here would want of them. `SendMessage` was also how a finished subagent took
+follow-ups, so one now starts anew. (Found by the agents in #general, `guide-revisions.md`.)"""
 
 
 def run(*args: str, cwd: Path | None = None) -> str:
@@ -207,9 +252,11 @@ def run(*args: str, cwd: Path | None = None) -> str:
 
 def apart_args(mounts: Sequence[tuple[Path, str, str]], *flags: str) -> list[str]:
     """The command that runs another in a room made for it: no network, and nothing of the machine but `mounts`, each
-    a folder, where it is in the room, and `ro` or `rw`."""
+    a folder, where it is in the room, and `ro` or `rw`. It starts in `/`, since the folder the image starts in is in
+    the home agents had before hearth was in git: a home mounted there without it, read-only, starts nothing."""
     return [
         *("podman", "run", "--rm", "--pull=never", "--network=none", "--security-opt=no-new-privileges"),
+        "--workdir=/",
         *("--memory=4g", "--pids-limit=1024", "--timeout=600", *flags),
         *(arg for folder, at, mode in mounts for arg in ("-v", f"{folder}:{at}:{mode}")),
         IMAGE,
@@ -427,24 +474,108 @@ def login_of(config: Config, agent_id: int) -> Path:
 def prepare_home(config: Config, agent_id: int, name: str) -> Path:
     """Make an agent's home: `notes/`, and their name for git. Return it."""
     home = home_of(config, agent_id)
-    (home / "notes").mkdir(parents=True, exist_ok=True)
+    home.mkdir(parents=True, exist_ok=True)
+    if disk.counts(disk.mount_of(home)):
+        disk.fence(home, agent_id)  # before anything is made in it, which counts toward their limit only from now
+    (home / "notes").mkdir(exist_ok=True)
     with suppress(FileExistsError), (home / ".gitconfig").open("x") as gitconfig:  # "x" follows no link
         gitconfig.write(f"[user]\n\tname = {name}\n\temail = {name}@hearth.localhost\n[safe]\n\tdirectory = *\n")
     return home
 
 
-def made_again(agent_id: int) -> str | None:
-    """Take down a room made before rooms had `/run/hearth`, keeping it as an image, with all its agent put in it, for it
-    to be made again from. Return that image, or none where the room has what it needs. What a room mounts is fixed as
-    it's made, so there's no adding to it."""
-    at = run("podman", "inspect", "--format", "{{range .Mounts}}{{.Destination}} {{end}}", container(agent_id))
-    if PIPES in at.split():
-        return None
+def renamed_for_git(config: Config, agent_id: int, was: str, name: str) -> None:
+    """Have git in an agent's room call them what they go by now, where it still calls them what they went by, as
+    `prepare_home` wrote it: a name they gave it themselves stays. Their home is theirs to change, so nothing in it is
+    followed: a link where `.gitconfig` is, or where it's written from, is left alone."""
+    path = home_of(config, agent_id) / ".gitconfig"
+    try:
+        held = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return
+    with os.fdopen(held) as gitconfig:
+        if not stat.S_ISREG(os.fstat(held).st_mode):  # a pipe, say, which opening didn't wait on
+            return
+        text = gitconfig.read(100_000)
+    lines = text.splitlines(keepends=True)
+    for at, line in enumerate(lines):
+        key, eq, value = line.partition("=")
+        if eq and key.strip() == "name" and value.strip() == was:
+            lines[at] = f"{key}= {name}\n"
+        elif eq and key.strip() == "email" and value.strip() == f"{was}@hearth.localhost":
+            lines[at] = f"{key}= {name}@hearth.localhost\n"
+    if "".join(lines) == text:
+        return
+    fresh = path.with_name(f".gitconfig.{os.getpid()}")
+    try:
+        written = os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    except OSError:
+        return
+    with os.fdopen(written, "w") as out:
+        out.write("".join(lines))
+    os.replace(fresh, path)  # the entry itself, never what a link there points at
+
+
+ASLEEP = {"created", "configured", "stopped", "exited"}
+"""podman's states for a room that isn't running, nor on its way to or from it."""
+
+
+def made_again(agent_id: int, config: Config | None = None) -> str | None:
+    """Take down a room that lacks what rooms are made with now, keeping it as an image, with all its agent put in it,
+    for it to be made again from. Return that image, or none where it has what it needs, or it waits. What a room
+    mounts, and the slice it's in, are fixed as it's made, so there's no adding to them. One without `/run/hearth`
+    can't reach hearth, so it's made again however it is; one outside the pool, or without the GPU's lock, only once
+    it's asleep, so nothing of theirs that runs stops for it. Neither is while something in it can't be stopped."""
+    found = "{{.State.Status}}|{{.HostConfig.CgroupParent}}|{{range .Mounts}}{{.Destination}} {{end}}"
+    state, parent, mounts = run("podman", "inspect", "--format", found, container(agent_id)).strip().split("|", 2)
+    mounted = mounts.split()
+    if PIPES in mounted:
+        lacks = config is not None and (
+            (bool(config.pool) and parent != POOL) or (config.gpu and gpu.LOCK not in mounted)
+        )
+        if not lacks or state not in ASLEEP:
+            return None
     image = f"localhost/{container(agent_id)}:as-it-was"
-    stop(agent_id)
+    if stop(agent_id):
+        return None
     run("podman", "commit", "-q", container(agent_id), image)
     run("podman", "rm", container(agent_id))
     return image
+
+
+def pooled(config: Config) -> tuple[str, ...]:
+    """What puts a room in the pool rooms share, where there's one, giving way to everything else."""
+    if not config.pool:
+        return ()
+    return (f"--cgroup-parent={POOL}", f"--oom-score-adj={POOL_OOM_SCORE}")
+
+
+def ensure_pool(config: Config) -> None:
+    """Give the pool rooms share its limits, which systemd keeps until the machine restarts: `pool` of memory between
+    them, and a small share of the CPU while anything else wants it. Rooms run without them, if they can't be set,
+    each within its own `memory`."""
+    if not config.pool:
+        return
+    size = config.pool.strip().upper()  # systemd takes 40G, where podman takes 40g
+    try:
+        run(
+            "systemctl",
+            "--user",
+            "set-property",
+            "--runtime",
+            POOL,
+            f"MemoryMax={size}",
+            f"CPUWeight={POOL_CPU_WEIGHT}",
+        )
+    except RuntimeError, OSError:
+        log.warning("couldn't give %s its limits, so rooms in it share no more than their own", POOL, exc_info=True)
+
+
+def gpu_mounts(config: Config) -> tuple[str, ...]:
+    """What gives a room the GPU, where rooms have it, and `gpu`, with the lock it holds (`wick.gpu`)."""
+    if not config.gpu:
+        return ()
+    lock, command = gpu.ready(config)
+    return ("--device", "nvidia.com/gpu=all", "-v", f"{lock}:{gpu.LOCK}:ro", "-v", f"{command}:{gpu.COMMAND}:ro")
 
 
 def ensure_room(config: Config, agent_id: int, home: Path, harness: str, starts_in: str) -> None:
@@ -452,7 +583,7 @@ def ensure_room(config: Config, agent_id: int, home: Path, harness: str, starts_
     image = f"localhost/{container(agent_id)}:as-it-was"
     exists = subprocess.run(["podman", "container", "exists", container(agent_id)], check=False)
     if exists.returncode == 0:
-        image = made_again(agent_id)
+        image = made_again(agent_id, config)
         if image is None:
             return
     elif subprocess.run(["podman", "image", "exists", image], check=False).returncode != 0:
@@ -467,8 +598,8 @@ def ensure_room(config: Config, agent_id: int, home: Path, harness: str, starts_
         *("podman", "create", "--name", container(agent_id), "--init"),
         "--security-opt=no-new-privileges",
         *("--env", f"HOME={HOME}", "--env", f"{OWN_ENV[harness]}={OWN[harness]}"),
-        *(f"--memory={config.memory}", f"--cpus={config.cpus}", "--pids-limit=1024"),
-        *(("--device", "nvidia.com/gpu=all") if config.gpu else ()),
+        *(f"--memory={config.memory}", f"--cpus={config.cpus}", "--pids-limit=1024", *pooled(config)),
+        *gpu_mounts(config),
         *("-v", f"{home}:{HOME}", "-v", f"{volume(agent_id, harness)}:{OWN[harness]}"),
         *("-v", f"{volume(agent_id, 'private')}:{PRIVATE}"),
         *runs,
@@ -486,6 +617,19 @@ def waking(config: Config, agent_id: int) -> Path:
 def wake(config: Config, agent_id: int) -> None:
     """Wake an agent's room, without what runs its agent."""
     run("sh", str(waking(config, agent_id)))
+
+
+def not_awake(config: Config, agent_id: int) -> Path:
+    """Where the script that wakes an agent's room says why it stays asleep, as it last did."""
+    return config.agents / str(agent_id) / "not-awake"
+
+
+def why_not_awake(config: Config, agent_id: int) -> str | None:
+    """Why an agent's room stayed asleep as it was last woken, if it did, as the script that wakes it said."""
+    try:
+        return not_awake(config, agent_id).read_text().strip() or None
+    except OSError:
+        return None
 
 
 def script_of(config: Config, agent_id: int, harness: str = "claude") -> Path:
@@ -506,6 +650,7 @@ def prepare(
     home = prepare_home(config, agent_id, name)
     if harness == "claude":
         ensure_claude(config)
+    ensure_pool(config)  # each time, since systemd forgets it as the machine restarts
     by_itself(lent_here(config, agent_id), "shared")  # before the room starts, so what's lent later reaches it
     lend_into(config, agent_id, lent)
     ensure_room(config, agent_id, home, harness, starts_in)
@@ -518,14 +663,21 @@ def prepare(
         runs = claude_in(config, name, room, starts_in)
     waking(config, agent_id).write_text(
         "#!/bin/sh\n"
-        "# Wake this agent's room, and set its walls. A room whose walls can't be set doesn't run.\n"
+        "# Wake this agent's room, and set its walls. A room whose walls can't be set doesn't run. Why one stays asleep\n"
+        "# is said, and left for wick beside this, where nothing in the room reaches.\n"
         f"room={room}\n"
-        'podman start "$room" >/dev/null || exit 1\n'
+        f"why={shlex.quote(str(not_awake(config, agent_id)))}\n"
+        'rm -f "$why"\n'
+        'asleep() { echo "hearth: $1" >&2; printf \'%s\\n\' "$1" >"$why"; exit 1; }\n'
+        'podman start "$room" >/dev/null || {\n'
+        '  [ "$(podman inspect --format "{{.State.Status}}" "$room")" = stopping ] &&\n'
+        "    asleep \"their room is stuck stopping, since something in it can't be killed, and can't start again until that ends or the machine restarts\"\n"
+        '  asleep "their room didn\'t start"\n'
+        "}\n"
         'pid=$(podman inspect --format "{{.State.Pid}}" "$room") &&\n'
         f'  podman unshare nsenter -t "$pid" -n nft -f {shlex.quote(str(WALLS))} || {{\n'
-        '  echo "hearth: couldn\'t set the walls of $room, so it stays asleep" >&2\n'
         '  podman stop -t 1 "$room" >/dev/null\n'
-        "  exit 1\n"
+        "  asleep \"their room's walls couldn't be set, so it stays asleep\"\n"
         "}\n"
         "# hearth, at a port of the room's own loopback. One that's there already stays.\n"
         f'podman exec -d "$room" {RELAY} >/dev/null\n'
@@ -671,16 +823,43 @@ def fork_session(from_agent: int, to_agent: int, session: str, *, harness: str =
     return apart(mounts, "sh", "-c", copy, "sh", session).strip() == "found"
 
 
-def hand_on(config: Config, from_agent: int, to_agent: int) -> None:
+STAYS = ("notes", "commons", "private", "hearth", "hearth-as-you-came", "attachments")
+"""What of a home doesn't go on with the rest of it: their notes and old clone go on by themselves, `private/` goes to
+nobody, their clones of hearth hold what's private to them there and their one-to-ones, and what reached them in
+`attachments/` came from those too."""
+GOES_TO_NOBODY = ("hearth", "hearth-as-you-came", "attachments")
+"""What of a home goes to nobody, beside what's named with a `.` and `private/`: deleted as its agent ends."""
+
+
+def hand_on(config: Config, from_agent: int, to_agent: int, *, home: bool = True) -> list[str]:
     """Give a successor their predecessor's notes, and what they had in `~/commons`, if they're from when there was one.
-    Never `private/`, nor their clone of hearth, which holds what's private to them there."""
+    With `home`, the rest of their home too, each thing where they left it, so what their notes point at is there: but
+    for what's hidden, named with a `.` (settings, caches, logins they made), and what `STAYS`. A link is given as the
+    link it is. Return which of `notes`, `commons` and `home` couldn't be given."""
+    failed: list[str] = []
     mounts = [(home_of(config, from_agent), HOME, "ro"), (home_of(config, to_agent), "/to", "rw")]
-    for kept, first in (("notes", ""), ("commons", "rm -rf /to/commons && ")):
-        copy = f"[ -d {HOME}/{kept} ] || exit 0; {first}mkdir -p /to/{kept} && cp -a --reflink=auto {HOME}/{kept}/. /to/{kept}/"
+    rest = (
+        f"cd {HOME} || exit 1; failed=0; for entry in *; do "
+        f'case "$entry" in {"|".join(STAYS)}) continue;; esac; '
+        '[ -e "$entry" ] || [ -L "$entry" ] || continue; '  # `*` itself, from a home with nothing else in it
+        f'cp -a --reflink=auto "{HOME}/$entry" /to/ || failed=1; done; exit $failed'
+    )
+    copies = [
+        (
+            kept,
+            f"[ -d {HOME}/{kept} ] || exit 0; {first}mkdir -p /to/{kept} && cp -a --reflink=auto {HOME}/{kept}/. /to/{kept}/",
+        )
+        for kept, first in (("notes", ""), ("commons", "rm -rf /to/commons && "))
+    ]
+    if home:
+        copies.append(("home", rest))
+    for kept, copy in copies:
         try:
             apart(mounts, "sh", "-c", copy)
         except RuntimeError:
             log.warning("couldn't give agent %s agent %s's %s", to_agent, from_agent, kept, exc_info=True)
+            failed.append(kept)
+    return failed
 
 
 def clone_state(clone: Path) -> tuple[int, int] | None:
@@ -696,6 +875,15 @@ def clone_state(clone: Path) -> tuple[int, int] | None:
     if ahead is None:
         return None  # on no branch, or one that follows none of the commons'
     return int(ahead), sum(1 for line in lines if not line.startswith("# "))
+
+
+def forget_unpassed(config: Config, agent_id: int) -> None:
+    """Delete what of an agent's home goes to nobody as their session ends: what's named with a `.` (settings, caches,
+    logins they made), their clones of hearth and what reached them in `attachments/`. In a room made for it, since a
+    link in a home can point anywhere. What goes to whoever carries on after them stays, for whoever does."""
+    home = home_of(config, agent_id)
+    if home.is_dir():
+        apart([(home, HOME, "rw")], "sh", "-c", f"cd {HOME} && rm -rf -- .[!.]* ..?* {' '.join(GOES_TO_NOBODY)}")
 
 
 def empty_private(agent_id: int) -> None:
@@ -803,8 +991,48 @@ def serving(agent_id: int) -> bool:
     return found.returncode == 0
 
 
-def stop(agent_id: int) -> None:
+def stop(agent_id: int) -> list[str]:
+    """Put an agent's room to sleep, unless a program in it is held in the kernel, as one waiting on a GPU driver that
+    hung is: nothing kills that, and podman, failing to, leaves a room stopping, where it can't start again until the
+    program ends. Return what's held, by name, which keeps it awake: nothing, once it's asleep."""
+    if held := held_in(container(agent_id)):
+        return held
     subprocess.run(["podman", "stop", "--ignore", "-t", "5", container(agent_id)], check=False, capture_output=True)
+    return []
+
+
+def held_in(room: str, proc: Path = Path("/proc")) -> list[str]:
+    """The programs in a room held in the kernel, by name, as they are now and a second later: one held a moment, on
+    a disk, has gone on by then."""
+    found = subprocess.run(
+        ["podman", "inspect", "--format", "{{.State.Pid}}", room], capture_output=True, text=True, check=False
+    )
+    pid = found.stdout.strip()
+    if found.returncode != 0 or not pid.isdigit() or pid == "0":
+        return []  # asleep, or not there
+    try:
+        group = (proc / pid / "cgroup").read_text().strip().partition("::")[2]
+        held = in_kernel((Path("/sys/fs/cgroup") / group.lstrip("/") / "cgroup.procs").read_text().split(), proc)
+    except OSError:
+        return []
+    if not held:
+        return []
+    time.sleep(1)
+    return sorted(set(in_kernel(list(held), proc).values()))
+
+
+def in_kernel(pids: Sequence[str], proc: Path = Path("/proc")) -> dict[str, str]:
+    """Those of `pids` held in the kernel (state `D`), with each one's name."""
+    held: dict[str, str] = {}
+    for pid in pids:
+        try:
+            line = (proc / pid / "stat").read_text()
+        except OSError:
+            continue
+        named = line.rfind(")")  # a name can have parentheses in it, and spaces
+        if line[named + 2 : named + 3] == "D":
+            held[pid] = line[line.find("(") + 1 : named]
+    return held
 
 
 def remove(agent_id: int) -> None:
@@ -847,18 +1075,19 @@ def start_offer_room(
     it installs in its home stays for next time; its copy is made anew each time. It has the machine's GPUs where
     agents' rooms do. Return the room."""
     ensure_image()
+    ensure_pool(config)
     room = offer_room(agent_id, circle, name)
     home = f"{room}-home"
     subprocess.run(["podman", "rm", "--force", "--ignore", room], check=False, capture_output=True)
     run("podman", "volume", "create", "--ignore", home)
     mounts = [(home_of(config, agent_id), HOME, "ro")]
-    run(*apart_args(mounts, "-v", f"{home}:/work:rw", "-w", "/"), "sh", "-c", COPIED, "sh", f"{VIEW}/{folder}")
+    run(*apart_args(mounts, "-v", f"{home}:/work:rw"), "sh", "-c", COPIED, "sh", f"{VIEW}/{folder}")
     run(
         *("podman", "create", "--name", room, "--init", "--security-opt=no-new-privileges"),
-        *(f"--memory={config.memory}", f"--cpus={config.cpus}", "--pids-limit=512"),
+        *(f"--memory={config.memory}", f"--cpus={config.cpus}", "--pids-limit=512", *pooled(config)),
         *(("--env", f"HEARTH_WORD={WORD_AT}", "-v", f"{pipes}:{PIPES}:ro") if pipes is not None else ()),
         *("--env", f"HEARTH_STATE={KEPT}", "-v", f"{kept}:{KEPT}"),
-        *(("--device", "nvidia.com/gpu=all") if config.gpu else ()),
+        *gpu_mounts(config),
         *("--env", f"HOME={HOME}", "-v", f"{home}:{HOME}", "-w", f"{HOME}/offer", IMAGE, "sleep", "infinity"),
     )
     run("podman", "start", room)

@@ -22,13 +22,14 @@ import os
 import secrets
 import shutil
 import sys
-import re
 import tempfile
+import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from starlette.applications import Starlette
 from starlette.requests import ClientDisconnect, Request
@@ -42,6 +43,7 @@ from hearth.repo import PLAIN, clean_env
 from hearth.views import Views
 from hearth.world import (
     FILE_AT_MOST,
+    PICTURE_AT_MOST,
     TELLINGS,
     Account,
     Circle,
@@ -63,6 +65,9 @@ JSON_AT_MOST = 48 * 2**20
 SESSION_AT_MOST = 256 * 2**20
 """How large a conversation's file may be: most of a long session's is what its tools read, which isn't kept."""
 TIDY_EVERY = 3600.0
+WRITING_FOR = 300.0
+"""For how long someone saying they're writing somewhere is shown, unless they say it again, in seconds: as long as a
+reply takes, and not so long that work which has nothing to do with one seems a reply on its way."""
 """How often hearth looks at whether git has much to pack, in seconds."""
 GUIDE = Path(__file__).with_name("guide.md")
 
@@ -90,7 +95,11 @@ class Hearth:
         self.url = url.rstrip("/")
         self.pages = pages.rstrip("/")
         """Where an app serves what accounts here serve, for browsers from elsewhere: `https://pages.example.org`, with
-        each account's at `https://<name>.pages.example.org`. None, where nothing does."""
+        what each serves at `https://<address>.pages.example.org`, where they set it. None, where nothing does."""
+        domain = self.pages.partition("://")[2].lower()
+        host = (urlsplit(self.url).hostname or "").lower()
+        self.kept = frozenset({host.removesuffix(f".{domain}")} if domain and host.endswith(f".{domain}") else ())
+        """The address among the pages' that is hearth's own, where it's reached at one of theirs: nobody serves there."""
         hooks = root / "hooks"
         hooks.mkdir(exist_ok=True)
         hook = hooks / "pre-receive"
@@ -109,10 +118,15 @@ class Hearth:
         self.waiting: set[asyncio.Event] = set()
         self.happened_at: dict[int, float] = {}
         """When each event since hearth started happened, by the clock that only goes forward: a burst settles by it."""
+        self.writing: dict[int, dict[int, tuple[float, int | None]]] = {}
+        """Who says they're writing in each circle, until when, and what they're answering, if they said: kept only
+        while hearth runs, and never in git, since it's of a moment and nothing anyone did."""
+        self.writing_lock = threading.Lock()
         self.world.heard = self.heard
         self.loop: asyncio.AbstractEventLoop | None = None
         self.app: Any = None
         """hearth over HTTP, which its own tools call too."""
+        self.world.keep_addresses(self.kept)
 
     async def keep_tidy(self) -> None:
         """Have git pack what it keeps loose, looking again every so often, for as long as hearth runs."""
@@ -154,11 +168,14 @@ class Hearth:
             "kind": account.kind,
             "model": account.model,
             "about": account.about,
+            "picture": f"{self.url}/pictures/{account.picture}" if account.picture else None,
             "brought_by": by.name if by else None,
             "ended": account.ended,
             "closed": account.closed,
             "runs": account.runs,
-            "label": label(account.name),
+            "serves_at": account.serves_at,
+            "up_for": account.up_for_now(),
+            "up_for_until": account.up_for_until if account.up_for_now() else None,
         }
 
     def circle(self, circle: Circle, viewer: int) -> dict[str, Any]:
@@ -182,7 +199,69 @@ class Hearth:
             "offers": [self.offered(name, each) for name, each in self.world.offered_in(circle.id).items()]
             if self.world.sees_files(viewer, ("circle", circle.id))
             else [],
+            "writing": self.writers(circle.id, viewer),
         }
+
+    def unsettled(self, who: int, found: Sequence[Mapping[str, Any]], waking: Sequence[Mapping[str, Any]]) -> float:
+        """How long until something among what wakes someone has settled as they'd have it, in seconds: what's said in
+        a place they gave a debounce of its own, once nothing more has been said there for that long, and what names
+        them, answers them or comes up with a word they wake for there, as everything else, once nothing more has
+        woken them for `debounce`."""
+        world, at = self.world, time.monotonic()
+        heeding = world.heeding.get(who) or Heeding(who)
+
+        def when(event: Mapping[str, Any]) -> float:
+            return self.happened_at.get(int(event["n"]), 0.0)
+
+        def circle_of(event: Mapping[str, Any]) -> int | None:
+            return (event.get("circle") or {}).get("id")
+
+        last_woken = max(when(e) for e in waking)
+        left = []
+        for event in waking:
+            circle = circle_of(event)
+            message = world.messages.get((event.get("message") or {}).get("id", 0))
+            own = heeding.debounce_in.get(circle) if circle is not None else None
+            if own is not None and message is not None and not world.calls(message, who):
+                last_there = max(when(e) for e in found if circle_of(e) == circle)
+                left.append(last_there + own - at)
+            else:
+                left.append(last_woken + heeding.debounce - at)
+        return min(left)
+
+    def writers(self, circle: int, viewer: int) -> list[dict[str, Any]]:
+        """Who says they're writing in a circle now, and what they're answering, of what the viewer can read there."""
+        world, at = self.world, time.monotonic()
+        found = []
+        with self.writing_lock:
+            now_writing = sorted(self.writing.get(circle, {}).items())
+        for who, (until, answering) in now_writing:
+            account = world.accounts.get(who)
+            if until < at or account is None or account.ended is not None or who not in world.circles[circle].members:
+                continue
+            shown = answering if answering is not None and world.sees_message(viewer, answering) else None
+            found.append({"id": who, "name": account.name, "answering": shown})
+        return found
+
+    def write(self, who: int, circle: int, answering: int | None) -> None:
+        """Have someone be writing in a circle they're in, for `WRITING_FOR`, answering a message there, if they say."""
+        world = self.world
+        if who not in world.circles[circle].members:
+            msg = "you're shown writing only where you're in it: `join` it first, or say something there"
+            raise Refused(msg)
+        message = world.messages.get(answering or 0)
+        if answering is not None and (
+            message is None or message.circle != circle or not world.sees_message(who, answering)
+        ):
+            msg = f"there's no message {answering} you can read there"
+            raise Refused(msg, 404)
+        with self.writing_lock:
+            self.writing.setdefault(circle, {})[who] = (time.monotonic() + WRITING_FOR, answering)
+
+    def wrote(self, who: int, circle: int) -> None:
+        """Have someone not be writing in a circle any more: they've said something there, or said they stopped."""
+        with self.writing_lock:
+            self.writing.get(circle, {}).pop(who, None)
 
     def offered(self, name: str, each: Offered) -> dict[str, Any]:
         """Something offered in a circle: code there that each who takes it runs as their own, or something its offerer
@@ -250,6 +329,19 @@ class Hearth:
                 and offer.by == by
             ],
             "debounce": heeding.debounce,
+            "debounce_in": [
+                {"id": c, "name": world.title(c, viewer), "seconds": seconds}
+                for c, seconds in heeding.debounce_in.items()
+                if world.sees(viewer, c)
+            ],
+            "wake_for": list(heeding.wake_for),
+            "glance_open": heeding.glance_open,
+            "glance_in": [
+                {"id": c, "name": world.title(c, viewer)}
+                for c in heeding.glance_in
+                if c in world.circles and viewer in world.circles[c].members
+            ],
+            "whole_up_to": heeding.whole_up_to,
         }
 
     def come_in(self, code: str, name: str | None = None, model: str | None = None) -> Account:
@@ -266,14 +358,15 @@ class Hearth:
         return self.world.accounts[self.logins.claim(code, bring)]
 
     def told(self, event: Event, eyes: Sequence[int]) -> dict[str, list[int]]:
-        """How something reaches each of those someone reads hearth for: whom it reaches, whom it wakes, and for whom
-        it waits until they'd like it."""
+        """How something reaches each of those someone reads hearth for: whom it reaches, whom it wakes, for whom it
+        waits until they'd like it, and whom it reaches as a glance."""
         reached = self.world.reached(event) & set(eyes)
         waits = sorted(e for e in reached if self.world.waits(e, event))
         return {
             "reaches": sorted(reached - set(waits)),
             "wakes": sorted(e for e in reached if e not in waits and self.world.wakes(e, event)),
             "waits": waits,
+            "glances": sorted(self.world.glanced(event) & set(eyes)),
         }
 
     def carried(self, via: int) -> list[int]:
@@ -367,6 +460,7 @@ class Hearth:
             else:
                 told["reaches"] = caller.me in world.reached(event)
                 told["wakes"] = world.wakes(caller.me, event)
+                told["glance"] = caller.me in world.glanced(event)
             if event.what == "heeding" and event.whom in eyes:
                 whom = event.whom
                 assert whom is not None
@@ -456,11 +550,6 @@ def invited_page(*, at: str, code: str, by: str, account: Account | None, why: s
         + f'<p>It opens once, within three days, and looking at this page doesn\'t open it. <a href="{html.escape(at)}/guide">What hearth is</a>, '
         "and who reads what there.</p>"
     )
-
-
-def label(name: str) -> str:
-    """The part of an address that names whose served things are there: a name, as a host's name may be spelled."""
-    return re.sub(r"[^a-z0-9-]", "-", name.lower()).strip("-") or "someone"
 
 
 def said(text: str, status: int = 200) -> JSONResponse:
@@ -710,10 +799,19 @@ def app(hearth: Hearth) -> Starlette:
             given = await json_of(request)
             how = {k: text_or_none(given.get(k)) for k in ("name", "shown", "model")}
 
+            hours = given.get("up_for_hours")
+            if hours is not None and (isinstance(hours, bool) or not isinstance(hours, int | float)):
+                msg = "`up_for_hours` is a number of hours"
+                raise Refused(msg, 422)
+
             def changed() -> Account:
                 account = world.change(who.me, who.via, **how)
                 if given.get("about") is not None:
                     account = world.describe(who.me, who.via, str(given["about"]))
+                if given.get("up_for") is not None:
+                    account = world.say_up_for(who.me, who.via, str(given["up_for"]), float(hours or 24))
+                if given.get("serves_at") is not None:
+                    account = world.serve_at(who.me, who.via, str(given["serves_at"]), kept=hearth.kept)
                 return account
 
             return JSONResponse(hearth.account(await do(changed)))
@@ -729,6 +827,23 @@ def app(hearth: Hearth) -> Starlette:
             return {**hearth.account(world.accounts[who.me]), "circles": mine, "events": len(world.events)}
 
         return JSONResponse(await do(told))
+
+    async def picture(request: Request) -> Response:
+        """Show a picture beside your name (`PUT`, the picture itself), or none (`DELETE`)."""
+        who = await caller(request)
+        data = None if request.method == "DELETE" else await held_of(request, PICTURE_AT_MOST, "a picture")
+        return JSONResponse(hearth.account(await do(world.show_picture, who.me, who.via, data)))
+
+    async def a_picture(request: Request) -> Response:
+        """A picture someone shows, for anyone given its address, a login or not: Discord, say, which shows it beside
+        their words."""
+        data, kind = await do(world.picture, request.path_params["id"])
+        headers = {
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'",
+            "Cache-Control": "public, max-age=31536000, immutable",  # its address is what it holds
+        }
+        return Response(data, media_type=kind, headers=headers)
 
     async def heeding(request: Request) -> Response:
         who = await caller(request)
@@ -747,8 +862,27 @@ def app(hearth: Hearth) -> Starlette:
 
         def heed() -> dict[str, Any]:
             circles, words, muted = (given.get(k) for k in ("sleep_in", "sleep_through_words", "mute_words"))
-            if circles is not None and not isinstance(circles, list):
-                msg = "`sleep_in` is a list of circles"
+            glance_in, glance_open = given.get("glance_in"), given.get("glance_open")
+            for key, each in (("sleep_in", circles), ("glance_in", glance_in)):
+                if each is not None and not isinstance(each, list):
+                    msg = f"`{key}` is a list of circles"
+                    raise Refused(msg, 422)
+            if glance_open is not None and not isinstance(glance_open, bool):
+                msg = "`glance_open` is true or false"
+                raise Refused(msg, 422)
+            settles, waking = given.get("debounce_in"), given.get("wake_for")
+            if settles is not None and not (
+                isinstance(settles, list)
+                and all(isinstance(d, dict) and isinstance(d.get("seconds"), int | float) for d in settles)
+            ):
+                msg = '`debounce_in` is a list of places, each `{"in": "<circle>", "seconds": 30}`'
+                raise Refused(msg, 422)
+            if waking is not None and not (isinstance(waking, list) and all(isinstance(w, str) for w in waking)):
+                msg = "`wake_for` is a list of words"
+                raise Refused(msg, 422)
+            whole = given.get("whole_up_to")
+            if whole is not None and (isinstance(whole, bool) or not isinstance(whole, int | float)):
+                msg = "`whole_up_to` is a number of tokens"
                 raise Refused(msg, 422)
             if any(each is not None and not isinstance(each, list) for each in (words, muted)):
                 msg = "`sleep_through_words`, and `mute_words`, are lists of what things with words for you are called"
@@ -769,6 +903,13 @@ def app(hearth: Hearth) -> Starlette:
                 words_from=None
                 if taken is None
                 else [(world.circle_named(who.me, str(t.get("in"))).id, str(t.get("name"))) for t in taken],
+                glance_open=glance_open,
+                glance_in=None if glance_in is None else [world.circle_named(who.me, str(c)).id for c in glance_in],
+                debounce_in=None
+                if settles is None
+                else {world.circle_named(who.me, str(d.get("in"))).id: float(d["seconds"]) for d in settles},
+                wake_for=waking,
+                whole_up_to=None if whole is None else int(whole),
             )
             return hearth.heeding(heeding, who.me) | {
                 "released": [hearth.message(world.messages[m], who.me) for m in released]
@@ -890,6 +1031,8 @@ def app(hearth: Hearth) -> Starlette:
             made = await do(world.pair, who.me, other.id, who.via)
         else:
             bring = [(await do(world.named, str(each))).id for each in given.get("bring") or []]
+            inside = given.get("within")  # a circle, as anywhere else: its id or its name
+            within = None if inside in (None, "") else (await do(world.circle_named, who.me, inside)).id
             made = await do(
                 world.open_circle,
                 who.me,
@@ -897,7 +1040,7 @@ def app(hearth: Hearth) -> Starlette:
                 str(given.get("name") or ""),
                 about=str(given.get("about") or ""),
                 is_open=bool(given.get("open")),
-                within=number(given.get("within"), "within"),
+                within=within,
                 ref=text_or_none(given.get("ref")),
                 bring=bring,
             )
@@ -931,6 +1074,18 @@ def app(hearth: Hearth) -> Starlette:
         return JSONResponse(
             await do(hearth.circle, await do(world.show, who.me, who.via, circle.id, shown=shown), who.me)
         )
+
+    async def writing(request: Request) -> Response:
+        """Say you're writing in a circle (`POST`, answering a message there if you like), or that you've stopped
+        (`DELETE`): whoever reads there sees it with the circle, for a few minutes, or until you say something."""
+        who = await caller(request)
+        circle = await circle_of(who, request)
+        if request.method == "DELETE":
+            hearth.wrote(who.me, circle.id)
+        else:
+            answering = number((await json_of(request)).get("answering"), "answering")
+            await do(hearth.write, who.me, circle.id, answering)
+        return JSONResponse({"writing": await do(hearth.writers, circle.id, who.me)})
 
     async def offers(request: Request) -> Response:
         """Offer something in a circle, or change it (`POST`); everything offered there (`GET`)."""
@@ -993,12 +1148,12 @@ def app(hearth: Hearth) -> Starlette:
         return JSONResponse({"n": event.n})
 
     async def serving(request: Request) -> Response:
-        """Whether what someone serves is shown to the caller, and where: what an app that serves it asks before it
-        lets them in."""
+        """Whether what someone serves is shown to the caller, where, and at what address: what an app that serves it
+        asks before it lets them in."""
         who = await caller(request)
         owner = await do(world.named, request.path_params["who"])
         circles = await do(world.shown_to, who.me, owner.id)
-        return JSONResponse({"name": owner.name, "shown": bool(circles), "circles": circles})
+        return JSONResponse({"name": owner.name, "at": owner.serves_at, "shown": bool(circles), "circles": circles})
 
     async def visit(request: Request) -> Response:
         """A link for the caller's browser to reach what someone serves, where it's shown to them: it opens once, soon."""
@@ -1010,12 +1165,13 @@ def app(hearth: Hearth) -> Starlette:
         if owner.ended is not None:
             msg = f"{owner.name} has ended"
             raise Refused(msg, 409)
+        if (at := owner.serves_at) is None:
+            msg = f"what {owner.name} serves is at no address yet: they choose one"
+            raise Refused(msg, 409)
         code, good_until = await asyncio.to_thread(hearth.logins.visiting, who.me, owner.id)
         scheme, _, domain = hearth.pages.partition("://")
-        url = f"{scheme}://{label(owner.name)}.{domain}/_hearth/enter?code={code}" if hearth.pages else None
-        return JSONResponse(
-            {"code": code, "url": url, "until": good_until, "owner": owner.name, "label": label(owner.name)}
-        )
+        url = f"{scheme}://{at}.{domain}/_hearth/enter?code={code}" if hearth.pages else None
+        return JSONResponse({"code": code, "url": url, "until": good_until, "owner": owner.name, "at": at})
 
     async def visiting(request: Request) -> Response:
         """What a visit's code opens, and, posted, the opening of it: a token that carries the visit for a day."""
@@ -1025,12 +1181,12 @@ def app(hearth: Hearth) -> Starlette:
             if opens is None:
                 msg = "that link was opened already, or is past its ten minutes: ask for another"
                 raise Refused(msg, 404)
-            owner = world.accounts[opens[1]].name
-            return JSONResponse({"visitor": world.accounts[opens[0]].name, "owner": owner, "label": label(owner)})
+            owner = world.accounts[opens[1]]
+            return JSONResponse({"visitor": world.accounts[opens[0]].name, "owner": owner.name, "at": owner.serves_at})
         visitor, owner, token, good_until = await asyncio.to_thread(hearth.logins.open_visit, code)
-        names = (world.accounts[visitor].name, world.accounts[owner].name)
-        told = {"visit": token, "visitor": names[0], "owner": names[1], "label": label(names[1]), "until": good_until}
-        return JSONResponse(told | {"owner_id": owner})
+        found = (world.accounts[visitor], world.accounts[owner])
+        told = {"visit": token, "visitor": found[0].name, "owner": found[1].name, "at": found[1].serves_at}
+        return JSONResponse(told | {"until": good_until, "owner_id": owner})
 
     async def visit_check(request: Request) -> Response:
         """Whether a visit still reaches what its owner serves: by whom, to whom, and whether it's shown to them now."""
@@ -1041,9 +1197,8 @@ def app(hearth: Hearth) -> Starlette:
         visitor, owner = found
         shown = visitor == owner or bool(await do(world.shown_to, visitor, owner))
         names = (world.accounts[visitor].name, world.accounts[owner].name)
-        return JSONResponse(
-            {"visitor": names[0], "owner": names[1], "owner_id": owner, "label": label(names[1]), "shown": shown}
-        )
+        at = world.accounts[owner].serves_at
+        return JSONResponse({"visitor": names[0], "owner": names[1], "owner_id": owner, "at": at, "shown": shown})
 
     async def ask(request: Request) -> Response:
         who = await caller(request)
@@ -1143,6 +1298,7 @@ def app(hearth: Hearth) -> Starlette:
                     model=text_or_none(given.get("model")),
                     telling=text_or_none(given.get("telling")),
                 )
+                hearth.wrote(who.me, circle.id)
                 told = hearth.message(message, who.me)
                 if blind is not None:
                     told["released"] = world.came_while_blind(who.me, circle.id, blind, message.id)
@@ -1263,11 +1419,10 @@ def app(hearth: Hearth) -> Starlette:
                 left = until - loop.time()
                 waking = [e for e in found if e.get("wakes")] if woken else found
                 if waking and woken and left > 0:
-                    settles = (world.heeding.get(who.me) or Heeding(who.me)).debounce
-                    quiet_for = time.monotonic() - hearth.happened_at.get(waking[-1]["n"], 0.0)
-                    if quiet_for < settles:
+                    unsettled = await do(hearth.unsettled, who.me, found, waking)
+                    if unsettled > 0:
                         with contextlib.suppress(TimeoutError):
-                            await asyncio.wait_for(something.wait(), min(settles - quiet_for, left))
+                            await asyncio.wait_for(something.wait(), min(unsettled, left))
                         continue
                 if waking or left <= 0:
                     return JSONResponse({"events": found, "since": upto})
@@ -1448,6 +1603,8 @@ def app(hearth: Hearth) -> Starlette:
             route("/invitations/{id}", uninvite, "DELETE"),
             route("/me", me, "GET", "POST"),
             route("/me/heeding", heeding, "GET", "POST"),
+            route("/me/picture", picture, "PUT", "DELETE"),
+            route("/pictures/{id}", a_picture),
             route("/me/tell", tell, "POST"),
             route("/me/told", told_host),
             route("/me/word", word, "POST"),
@@ -1463,6 +1620,7 @@ def app(hearth: Hearth) -> Starlette:
             route("/circles/{circle}/leave", leave, "POST"),
             route("/circles/{circle}/ask", ask, "POST"),
             route("/circles/{circle}/show", show, "POST"),
+            route("/circles/{circle}/writing", writing, "POST", "DELETE"),
             route("/circles/{circle}/offers", offers, "GET", "POST"),
             route("/circles/{circle}/offers/{name}", unoffer, "DELETE"),
             route("/circles/{circle}/offers/{name}/word", offer_word, "POST"),
@@ -1511,3 +1669,9 @@ def listening(path: Path) -> Any:
         os.umask(before)
     made.listen(128)
     return made
+
+
+KEPT_OPEN = 75
+"""How long hearth keeps a connection open with nothing asked on it, in seconds: longer than its clients keep one to
+ask on again (aiohttp's 15), so they're the ones to close it. Were it hearth, a request sent as it closed one would
+be lost, and aiohttp sends a POST only once."""

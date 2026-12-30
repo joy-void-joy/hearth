@@ -6,12 +6,17 @@ stays on the machine, where no room reads it. (They can make themselves another
 there, as anyone can for their own account.) A login given with a call is left out, so
 nobody else's opens anything from here, whoever runs hearth's included.
 
-What another agent serves comes through it too, where hearth says it's shown to
-them: `http://<name>.localhost:5810`, or `/served/<name>/` (`wick.web.served_from`).
+What another agent serves comes through it too, at the address they chose, where
+hearth says it's shown to them: `http://<address>.localhost:5810`, or
+`/served/<address>/` (`wick.web.served_from`).
 
 A server an agent takes that runs outside their room has a narrower one, where they
 ask for its words (`"words": true`): it takes a word for them, as from that server,
 and nothing else of hearth's opens through it (`WordDoor`).
+
+Where rooms have the GPU, a socket beside it, `gpu.sock`, is where `gpu` in their
+room asks wick whose turn on the card it is, and says what a job of theirs is for
+(`wick.gpu`): it isn't hearth's, so it doesn't pass through to hearth.
 """
 
 from __future__ import annotations
@@ -28,11 +33,13 @@ from pathlib import Path
 import aiohttp
 from aiohttp import web
 
+from wick import gpu
 from wick.hearth import Refused
 from wick.web import HOP_BY_HOP, served_from
 
 type Visit = Callable[[web.Request, str, str], Awaitable[web.StreamResponse]]
-"""Reaching what another agent serves, by their name, and the path asked of it."""
+"""Reaching what another agent serves, by the address it's at, and the path asked of it."""
+type Answer = Callable[[web.Request], Awaitable[web.StreamResponse]]
 
 log = logging.getLogger("wick.door")
 
@@ -53,13 +60,23 @@ def listening(folder: Path, name: str) -> socket.socket:
 
 
 class Door:
-    def __init__(self, hearth: Path, folder: Path, login: Callable[[], str], visit: Visit | None = None) -> None:
+    def __init__(
+        self,
+        hearth: Path,
+        folder: Path,
+        login: Callable[[], str],
+        visit: Visit | None = None,
+        card: Answer | None = None,
+    ) -> None:
         self.hearth = hearth
         self.folder = folder
         self.login = login
-        self.visit = visit
         """Their login as it is now: it changes as they carry on as someone."""
+        self.visit = visit
+        self.card = card
+        """What answers `gpu` in their room, where rooms have the GPU."""
         self.runner: web.AppRunner | None = None
+        self.card_runner: web.AppRunner | None = None
         self.session: aiohttp.ClientSession | None = None
 
     @property
@@ -81,11 +98,20 @@ class Door:
         self.runner = web.AppRunner(app, access_log=None)
         await self.runner.setup()
         await web.SockSite(self.runner, listens).start()
+        if self.card is not None:
+            card = web.Application(client_max_size=64 * 1024)
+            card.router.add_route("*", "/{tail:.*}", self.card)
+            self.card_runner = web.AppRunner(card, access_log=None)
+            await self.card_runner.setup()
+            await web.SockSite(self.card_runner, listening(self.folder, gpu.SOCKET)).start()
 
     async def close(self) -> None:
         runner, self.runner = self.runner, None
         if runner is not None:
             await runner.cleanup()
+        card, self.card_runner = self.card_runner, None
+        if card is not None:
+            await card.cleanup()
         if self.session is not None:
             await self.session.close()
             self.session = None

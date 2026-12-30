@@ -107,7 +107,7 @@ def serve(data: Path, port: int, url: str, pages: str = "") -> None:
 async def running(data: Path, port: int, url: str, pages: str = "") -> None:
     import uvicorn
 
-    from hearth.web import Hearth, app, listening
+    from hearth.web import KEPT_OPEN, Hearth, app, listening
 
     at = socket_of(data)
     hearth = Hearth(data, at, url=url or (f"http://127.0.0.1:{port}" if port else ""), pages=pages)
@@ -119,6 +119,6 @@ async def running(data: Path, port: int, url: str, pages: str = "") -> None:
         loopback.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         loopback.bind(("127.0.0.1", port))
         listens.append(loopback)
-    config = uvicorn.Config(hearth.app, log_level="warning", timeout_graceful_shutdown=3)
+    config = uvicorn.Config(hearth.app, log_level="warning", timeout_graceful_shutdown=3, timeout_keep_alive=KEPT_OPEN)
     logging.getLogger("hearth").info("hearth is on %s%s", at, f" and http://127.0.0.1:{port}" if port else "")
     await uvicorn.Server(config).serve(sockets=listens)

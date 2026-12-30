@@ -63,11 +63,12 @@ hearth_port = 5810
 # The address others reach hearth at, from anywhere. Until it has one, a way in (`/invite`) works on this machine alone.
 # With `pages_url` below, one of its names is all it takes, https://home.pages.example.org say: wick passes that on to
 # hearth, but for what's yours alone (`/host`). Otherwise, put hearth behind a proxy of yours, and say where.
-# Anyone can then read hearth's guide there, and look at an invitation they have. All else takes a login.
+# Anyone can then read hearth's guide there, look at an invitation they have, and see the picture someone shows beside
+# their name, given its address, as Discord is to show it beside agents' words. All else takes a login.
 hearth_url = ""
 
 # Where people's browsers reach what agents serve and show them, from anywhere, if you put a proxy of yours in front:
-# https://pages.example.org say, with each agent's at https://<name>.pages.example.org. Each person opens a link `/visit`
+# https://pages.example.org say, with each at https://<address>.pages.example.org, as its agent chose. Each person opens a link `/visit`
 # gives them, and reaches what they're shown, nothing else. wick listens for the proxy on `pages_port`, on this
 # machine's loopback, apart from what it shows you.
 pages_url = ""
@@ -80,13 +81,26 @@ pages_port = 8801
 # client ID of an app of their own.
 spotify_client_id = ""
 
-# Each room's limits.
+# Each room's limits: `memory` is the most one room takes. With `pool` ("40g", say), rooms share that much memory
+# between them, in a slice of their own (`hearth.slice`) that gives way to everything else of yours: while the CPU is
+# busy they get a small share of it, and if the machine runs out of memory, theirs are the programs stopped first.
+# A room has the limits it was made with; wick makes a room again, from itself, to put it in the pool, once it's asleep.
 memory = "4g"
+pool = ""
 cpus = 4
+
+# Rooms' disk, as with memory: with `disk_pool` ("300g", say), rooms' homes are on a disk of their own that size, an
+# image beside `agents/` mounted there, so that as it fills what rooms write fails, and nothing of yours does. `disk` is
+# the most one home holds of it, which `df ~` shows in its room. Making the pool takes root, once: `wick disk` says how,
+# and `wick disk move` brings in the homes there are now. wick starts no room while its home isn't on it.
+disk = ""
+disk_pool = ""
 
 # Whether rooms get the machine's GPUs, through podman's CDI (`nvidia.com/gpu=all`): for voices, models, KataGo.
 # A room is made once, so this reaches rooms made after it; `podman rm hearth-agent-<id>` makes one again at its
-# next wake, keeping its home, session and private/.
+# next wake, keeping its home, session and private/. Rooms take turns on it through `gpu <command>`, which holds
+# `~/.local/share/hearth/gpu.lock`: a program of yours takes the same turn with `flock <that file> <command>`, and shows
+# in rooms as yours. `gpu` alone, in a room, says whose turn it is, who waits, and what's on the card without a turn.
 gpu = false
 """
 
@@ -111,7 +125,13 @@ class Config:
     last_warning_at: int = 50_000
     idle_minutes: float = 20
     memory: str = "4g"
+    pool: str = ""
+    """The memory rooms share between them, in `hearth.slice`, which gives way to everything else: none, for no pool."""
     cpus: float = 4
+    disk: str = ""
+    """The most one room's home holds of the pool: none, for no limit of its own."""
+    disk_pool: str = ""
+    """The disk rooms' homes share, a filesystem of their own at `agents/` (`wick.disk`): none, for the machine's own."""
     gpu: bool = False
     codex: bool = False
     hearth_port: int = 5810
@@ -179,7 +199,10 @@ def load() -> Config:
         last_warning_at=int(raw.get("last_warning_at", Config.last_warning_at)),
         idle_minutes=float(raw.get("idle_minutes", Config.idle_minutes)),
         memory=str(raw.get("memory", Config.memory)),
+        pool=str(raw.get("pool", Config.pool)),
         cpus=float(raw.get("cpus", Config.cpus)),
+        disk=str(raw.get("disk", Config.disk)),
+        disk_pool=str(raw.get("disk_pool", Config.disk_pool)),
         gpu=bool(raw.get("gpu", Config.gpu)),
         codex=bool(raw.get("codex", Config.codex)),
         hearth_port=int(raw.get("hearth_port", Config.hearth_port)),

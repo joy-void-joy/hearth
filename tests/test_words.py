@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from types import SimpleNamespace
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,7 @@ import aiohttp
 import pytest
 import pytest_asyncio
 from claude_agent_sdk import create_sdk_mcp_server
-from test_hub import account, hub, items, on_hearth, spawn, until  # noqa: F401
+from test_hub import MadeUpQuery, account, hub, items, on_hearth, spawn, until  # noqa: F401
 
 from hearth.repo import PLAIN
 from hearth.world import WORDS_AN_HOUR, WORDS_IN_ALL
@@ -79,7 +80,8 @@ class Agent:
 
     async def begins(self, **servers: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         found = await self.runner.start_offered(self.has(**servers))
-        self.runner.client = object()
+        self.runner.client = SimpleNamespace(_query=MadeUpQuery())  # a session that's begun with them
+        self.runner.mcp_seen = room.mcp_stamp(self.hub.config, self.id)
         return found
 
     async def rests(self) -> None:
@@ -337,6 +339,7 @@ async def test_what_another_agent_serves_has_a_word_for_who_asked_and_says_whose
     tomatoes = hub.store.place(21)
     assert tomatoes is not None
     circle = await hub.circle_of(21)
+    await hub.serve_at(kit, "boards")
     await hub.offer(kit, tomatoes, "board", about="", folder=None, command=[])
     send = lambda: hub.hearth.ask(  # noqa: E731
         "POST", f"/circles/{circle}/offers/board/word", {"to": "ada", "text": "your move"}, by=account(hub, kit)
@@ -365,7 +368,7 @@ async def test_a_word_says_nobody_else_is_behind_something_of_their_own(ada: Age
 
 
 def test_the_guide_says_how_to_ask_for_words_and_that_servers_stop_otherwise() -> None:
-    said = guide(host=None, warn_at=2, last_warning_at=1)
+    said = guide(warn_at=2, last_warning_at=1)
     assert "Your servers stop as you go idle" in said and '`"words": true`' in said and "HEARTH_WORD" in said
     assert (
         '`{"text": "your turn"}`' in said
@@ -422,11 +425,13 @@ async def test_stopping_what_someone_else_serves_ends_its_words(ada: Agent) -> N
     kit = await spawn(hub, name="kit")
     tomatoes = hub.store.place(21)
     assert tomatoes is not None
+    await hub.serve_at(kit, "boards")
     await hub.offer(kit, tomatoes, "board", about="", folder=None, command=[])
     await ada.begins(board=OFFERED)
     assert len((await hub.heeding_of(ada.id))["words_from"]) == 1
     said = await ada.runner.stop_server("board")
-    assert "out of your session from your next turn on" in said and ada.runner.wants_restart()
+    assert "`board` is out of your session" in said and not ada.runner.servers_changed()  # at once, mid-turn too
+    assert "board" not in ada.runner.client._query.told[-1]
     assert (await hub.heeding_of(ada.id))["words_from"] == []
     _, unstarted = await ada.begins(board=OFFERED)
     assert "stays stopped" in unstarted[0] and (await hub.heeding_of(ada.id))["words_from"] == []

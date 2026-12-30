@@ -16,6 +16,13 @@ for one on Claude Code (`wick.agent`). This holds what differs:
   hook before that refuses, which stops the turn, and that context counts as
   full. (Measured on Codex 0.179: at any effort, `persistent` included.)
 - Codex starts no turn as a command left running finishes, so wick tells them.
+- Codex's own instructions, written for a coding agent working toward someone's
+  goal, are left out, as Claude Code's are: hearth's go in their place
+  (`baseInstructions`) as a thread starts, and again each time it's resumed,
+  since a thread resumed without them goes back to those it began with.
+  (Measured on Codex 0.179, a thread resumed by another app server: with them,
+  it took them; without, it had those it began with, not those it was resumed
+  with last.)
 - Its login is an access token of whoever runs hearth's own Codex login, lent as
   the session starts and kept only in Codex's memory. What renews it never
   reaches a room: their own Codex renews it, on the machine (`access`).
@@ -39,15 +46,14 @@ import anyio
 from mcp import types as mcp_types
 from mcp.shared.message import SessionMessage
 
-from wick import room
-from wick.agent import FILLED, Runner
+from wick import models, room
+from wick.agent import FILLED, LONGEST, Runner
 from wick.config import Config
-from wick.guide import guide, written
+from wick.guide import codex_base, guide, written
+from wick.store import Agent
 
 log = logging.getLogger("wick.codex")
 
-LONGEST = 256 * 1024 * 1024
-"""The longest line taken from a room, in bytes: a picture a tool gives is in one."""
 A_DAY = 86400
 COMPACTS_AT = 0.94
 """How much of the context Codex names is used as it would compact: nine tenths of the model's, of which it names 95%."""
@@ -99,6 +105,10 @@ class Codex:
 
     async def ask(self, method: str, **params: Any) -> Any:
         """Ask it to do something, and return its answer. `Refusal` says what it answered instead."""
+        return await self.request(method, params)
+
+    async def request(self, method: str, params: dict[str, Any] | None) -> Any:
+        """As `ask`, for what takes no params at all, as `config/mcpServer/reload` doesn't: `None` says so."""
         if self.process is None or self.process.returncode is not None:
             raise RuntimeError(self.why_stopped())
         self.count += 1
@@ -253,11 +263,12 @@ class Pipes:
 
     def __init__(self, folder: Path) -> None:
         self.folder = folder
-        self.servers: list[asyncio.Server] = []
+        self.servers: dict[str, asyncio.Server] = {}
 
     async def listen(self, name: str, talk: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Any]) -> list[str]:
         """Listen on a socket, and return the command that reaches it from the room."""
         self.folder.mkdir(parents=True, exist_ok=True)
+        await self.close(name)
         path = self.folder / f"{name}.sock"
         path.unlink(missing_ok=True)
 
@@ -271,7 +282,7 @@ class Pipes:
             finally:
                 writing.close()
 
-        self.servers.append(await asyncio.start_unix_server(met, path=str(path), limit=LONGEST))
+        self.servers[name] = await asyncio.start_unix_server(met, path=str(path), limit=LONGEST)
         return ["socat", "-t", str(A_DAY), "-", f"UNIX-CONNECT:{room.PIPES}/{path.name}"]
 
     async def tools(self, name: str, server: Any) -> dict[str, Any]:
@@ -309,11 +320,12 @@ class Pipes:
 
         return await self.listen("hook", talk)
 
-    async def close(self) -> None:
-        for server in self.servers:
-            server.close()
-            server.close_clients()
-        self.servers = []
+    async def close(self, name: str | None = None) -> None:
+        """Stop listening on one socket, or on all of them."""
+        for each in [name] if name is not None else list(self.servers):
+            if (server := self.servers.pop(each, None)) is not None:
+                server.close()
+                server.close_clients()
 
 
 def own_server(server: dict[str, Any]) -> dict[str, Any] | None:
@@ -323,6 +335,15 @@ def own_server(server: dict[str, Any]) -> dict[str, Any] | None:
     if server.get("url") and server.get("type") != "sse":
         return {"url": server["url"], **({"http_headers": server["headers"]} if server.get("headers") else {})}
     return None
+
+
+async def write_servers(codex: Codex, servers: dict[str, Any], *, reload: bool = False) -> None:
+    """Have Codex's own settings name these MCP servers, and no others, and with `reload`, a thread that's running take
+    them in at once."""
+    edit = {"keyPath": "mcp_servers", "value": servers, "mergeStrategy": "replace"}
+    await codex.ask("config/batchWrite", edits=[edit], reloadUserConfig=True)
+    if reload:
+        await codex.request("config/mcpServer/reload", None)
 
 
 def hooked(event: str, command: Sequence[str], **more: Any) -> list[str]:
@@ -378,6 +399,10 @@ class CodexRunner(Runner):
         """The commands of theirs that are running, by Codex's name for each."""
         self.left_running: set[str] = set()
         """Those of them still running as a turn ended, so hearth tells them once they finish."""
+        self.sockets = 0
+        """How many sockets their servers have been given on: each one's new."""
+        self.socket_of: dict[str, str] = {}
+        """The socket each server served from wick's own process is on, by its name."""
 
     async def start_offered(self, own: dict[str, Any], *, idle: bool = False) -> tuple[dict[str, Any], list[str]]:
         servers, unstarted = await super().start_offered(own, idle=idle)
@@ -391,6 +416,32 @@ class CodexRunner(Runner):
             else:
                 kept[name] = found
         return kept, unstarted
+
+    def thread_asked(self, agent: Agent, folder: str) -> dict[str, Any]:
+        """What their thread is started, resumed or forked with: hearth's instructions in place of Codex's own, each
+        time, and the guide."""
+        config: Config = self.hub.config
+        return {
+            "model": agent.model,
+            "cwd": folder,
+            # Their room is the sandbox, so Codex needs none of its own, and asks nobody.
+            "approvalPolicy": "never",
+            "sandbox": "danger-full-access",
+            "config": SETTINGS,
+            "baseInstructions": codex_base(agent.model),
+            "developerInstructions": guide(
+                everyone=self.hub.everyones(),
+                commons=agent.starts_in == "commons",
+                warn_at=config.warn_at,
+                last_warning_at=config.last_warning_at,
+                web=self.hub.web_url("<address>"),
+                gpu=config.gpu,
+                app=self.hub.app,
+                pages=bool(config.pages_url),
+                codex=True,
+                size=agent.context_size,
+            ),
+        }
 
     async def open(self, servers: dict[str, Any]) -> Codex:
         config: Config = self.hub.config
@@ -407,39 +458,24 @@ class CodexRunner(Runner):
             return login
 
         hook = await self.pipes.hook(self.on_hook)
-        reached: dict[str, Any] = {}
-        for n, (name, server) in enumerate({**servers, "hearth": self.hub.tools_for(self)}.items()):
-            found = await self.pipes.tools(str(n), server["instance"]) if server.get("type") == "sdk" else server
-            reached[name] = {**found, "tool_timeout_sec": A_DAY, "default_tools_approval_mode": "approve"}
-        hooks = [*hooked("PostToolUse", hook, additionalContextLimit=0), *hooked("PreCompact", hook)]
+        self.hearth_servers = {"hearth": self.hub.tools_for(self)}
+        reached = {name: await self.reach(name, server) for name, server in {**servers, **self.hearth_servers}.items()}
+        hooks = [
+            # 0 passes what reaches them whole, where Codex would cut it at 2,500 tokens and leave the rest in a file.
+            *hooked("PostToolUse", hook, additionalContextLimit=0),
+            *hooked("PreCompact", hook),
+            *hooked("Stop", hook),
+        ]
         script = str(room.script_of(config, self.id, self.harness))
         codex = Codex([script, *hooks, "app-server"], renew=renew)
         try:
             await codex.start()
             await codex.ask("account/login/start", **login)
+            await write_servers(codex, reached)  # Codex's own, not the thread's, so they can change while it runs
             folder = f"{room.HOME}/{agent.starts_in}"
             await trust_hooks(codex, folder)
             self.effort = await self.effort_for(codex, agent.model, agent.effort or their_effort())
-            asked = {
-                "model": agent.model,
-                "cwd": folder,
-                # Their room is the sandbox, so Codex needs none of its own, and asks nobody.
-                "approvalPolicy": "never",
-                "sandbox": "danger-full-access",
-                "config": {**SETTINGS, "mcp_servers": reached},
-                "developerInstructions": guide(
-                    host=self.hub.host(),
-                    everyone=self.hub.everyones(),
-                    commons=agent.starts_in == "commons",
-                    warn_at=config.warn_at,
-                    last_warning_at=config.last_warning_at,
-                    web=self.hub.web_url("<your name>"),
-                    gpu=config.gpu,
-                    app=self.hub.app,
-                    pages=bool(config.pages_url),
-                    codex=True,
-                ),
-            }
+            asked = self.thread_asked(agent, folder)
             if agent.session is not None:
                 begun = await codex.ask("thread/resume", threadId=agent.session, excludeTurns=True, **asked)
             elif self.forking_from is not None:
@@ -451,11 +487,50 @@ class CodexRunner(Runner):
             raise
         self.thread = begun["thread"]["id"]
         self.said, self.filled = "", False
+        self.given = reached
         return codex
+
+    async def reach(self, name: str, server: dict[str, Any]) -> dict[str, Any]:
+        """A server as Codex's settings say it: one served from wick's own process on a socket of its own, new each
+        time, so that Codex, told of one it hasn't had, starts it with a handshake of its own."""
+        if server.get("type") == "sdk":
+            self.sockets += 1
+            found = await self.pipes.tools(f"s{self.sockets}", server["instance"])
+            self.socket_of[name] = f"s{self.sockets}"
+        else:
+            found = server
+        return {**found, "tool_timeout_sec": A_DAY, "default_tools_approval_mode": "approve"}
+
+    async def give_servers(self, servers: dict[str, Any], *, kept: set[str], again: bool) -> list[str]:
+        """As for Claude Code, through Codex's own settings, which it takes in anew as it's asked to reload them, mid-turn
+        too. (Measured on Codex 0.179, in a room: a server added that way mid-turn was called in that turn, and so was a
+        tool one changed and started again had; a thread kept its own settings, connectors off, across it; and a thread
+        resumed by another app server had the servers in Codex's own settings, not those it began with.)"""
+        anew = set(servers) if again else {n for n, s in servers.items() if s.get("type") == "sdk" and n not in kept}
+        sockets = dict(self.socket_of)
+        wanted: dict[str, Any] = {}
+        for name, server in servers.items():  # what's served from wick's own process keeps its socket, if it's kept
+            same = server.get("type") == "sdk" and name in self.given and name not in anew
+            wanted[name] = self.given[name] if same else await self.reach(name, server)
+        wanted |= {name: self.given[name] for name in self.hearth_servers}
+        if out := {n for n in anew if n in self.given and n not in sockets}:  # told of as they were, they'd stay up
+            await write_servers(self.client, {n: s for n, s in self.given.items() if n not in out}, reload=True)
+        await write_servers(self.client, wanted, reload=True)
+        for name, socket in sockets.items():
+            if name not in wanted or self.socket_of.get(name) != socket:
+                await self.pipes.close(socket)
+                if name not in wanted:
+                    self.socket_of.pop(name, None)
+        self.given = wanted
+        return []
 
     async def effort_for(self, codex: Codex, model: str, wanted: str | None) -> str | None:
         """How hard their model thinks: as wanted, if it can, or as it does by itself."""
         listed = (await codex.ask("model/list", includeHidden=True))["data"]
+        try:
+            self.hub.learn_models("codex", models.of_codex(listed))
+        except Exception:
+            log.warning("couldn't keep the models agent %s's Codex has", self.id, exc_info=True)
         found = next((m for m in listed if m["model"] == model), None)
         can = {e["reasoningEffort"] for e in found["supportedReasoningEfforts"]} if found else {wanted}
         return wanted if wanted in can else None
@@ -465,12 +540,17 @@ class CodexRunner(Runner):
         await client.ask("turn/start", threadId=self.thread, clientUserMessageId=asked, input=text_of(text), **effort)
 
     async def on_hook(self, given: dict[str, Any]) -> dict[str, Any]:
-        """Answer a hook of Codex's: what reached them since, after a tool call of theirs, and never a compaction."""
+        """Answer a hook of Codex's: what reached them since, after a tool call of theirs; what came where their words
+        go while they wrote them, as a turn would end; and never a compaction."""
         if given.get("hook_event_name") == "PreCompact":
             self.filled = self.filled or not given.get("agent_id")
             return {"continue": False, "stopReason": "hearth compacts no context"}
         if given.get("agent_id"):
             return {}  # a subagent of theirs: what reaches them is theirs to read
+        if given.get("hook_event_name") == "Stop":
+            if given.get("stop_hook_active"):
+                return {}
+            return await self.came_meanwhile(str(given.get("last_assistant_message") or self.said).strip())
         return cast("dict[str, Any]", await self.after_tool(given, None, None))
 
     async def read(self, client: Codex) -> None:
@@ -501,6 +581,9 @@ class CodexRunner(Runner):
                     self.said = item.get("text") or ""
             case "thread/tokenUsage/updated", _:
                 self.usage = given["tokenUsage"]
+                if (window := self.usage.get("modelContextWindow")) and self.usage.get("last"):
+                    size = int(window * COMPACTS_AT)  # minded as it goes, mid-turn, as Claude Code's steps are
+                    await self.mind_the_context(int(self.usage["last"]["totalTokens"]), size, self.marks(size))
             case "turn/completed", _:
                 self.left_running |= self.background
                 await self.turn_over(self.after(given["turn"]), session=self.thread, answered=self.asked is not None)
@@ -526,7 +609,7 @@ class CodexRunner(Runner):
         self.woken.set()
 
     async def after(self, turn: dict[str, Any]) -> None:
-        """What comes after a turn: its last words posted, or what went wrong said, and how full their context is minded."""
+        """What comes after a turn: its last words posted, or what went wrong said."""
         error = turn.get("error") or {}
         if self.filled or error.get("codexErrorInfo") == "contextWindowExceeded":
             self.ending = self.ending or FILLED
@@ -534,17 +617,38 @@ class CodexRunner(Runner):
         if turn.get("status") != "completed":
             await self.went_wrong(str(error.get("message") or f"the turn was {turn.get('status')}"))
             return
-        await self.say_last(self.said.strip())
+        await self.say_last(self.said.strip())  # how full their context is was minded as each step said it
+
+    def context(self) -> tuple[int | None, int | None]:
+        """As for Claude Code, from what Codex said of it last, which it says as each step of a turn is done."""
         window = self.usage.get("modelContextWindow")
-        if window:
-            left = int(window * COMPACTS_AT) - int(self.usage["last"]["totalTokens"])
-            await self.mind_the_context(left, (window // 3, window // 10))
+        if window and self.usage.get("last"):
+            return int(self.usage["last"]["totalTokens"]), int(window * COMPACTS_AT)
+        return super().context()
 
     async def disconnect(self, *, keep_serving: bool = False) -> None:
         await super().disconnect(keep_serving=keep_serving)
         await self.pipes.close()
+        self.socket_of = {}
         self.commands.clear()
         self.left_running.clear()
+
+
+async def codex_models(config: Config) -> list[models.Model]:
+    """What Codex says it has, in the room `wick check` uses, made fresh, with nobody in it and nothing asked of it
+    but that."""
+    await asyncio.to_thread(room.remove, 0)
+    script = await asyncio.to_thread(room.prepare, config, 0, "check", harness="codex")
+    codex = Codex([str(script), "app-server"])
+    try:
+        async with asyncio.timeout(120):
+            await codex.start()
+            await codex.ask("account/login/start", **await access())
+            return models.of_codex((await codex.ask("model/list", includeHidden=True))["data"])
+    finally:
+        with contextlib.suppress(Exception):
+            await codex.disconnect()
+        await asyncio.to_thread(room.stop, 0)
 
 
 async def hello(config: Config, model: str) -> str:
@@ -557,6 +661,8 @@ async def hello(config: Config, model: str) -> str:
             await codex.start()
             await codex.ask("account/login/start", **await access())
             asked = {"approvalPolicy": "never", "sandbox": "danger-full-access", "config": SETTINGS}
+            # As an agent's session starts, in place of Codex's own instructions.
+            asked["baseInstructions"] = codex_base(model)
             thread = (await codex.ask("thread/start", model=model, cwd=room.VIEW, ephemeral=True, **asked))["thread"]
             words = "Say hello in one short sentence, and say which model you are."
             await codex.ask("turn/start", threadId=thread["id"], input=text_of(words), effort="low")

@@ -16,7 +16,7 @@ from urllib.parse import quote
 
 import uvicorn
 
-from hearth.web import Hearth, app, listening
+from hearth.web import KEPT_OPEN, Hearth, app, listening
 
 
 class Answer:
@@ -45,7 +45,9 @@ class Running:
         self.port = loopback.getsockname()[1]
         self.hearth = Hearth(root, self.at, url=f"http://127.0.0.1:{self.port}")
         self.hearth.app = app(self.hearth)
-        config = uvicorn.Config(self.hearth.app, log_level="error", timeout_graceful_shutdown=1)
+        config = uvicorn.Config(
+            self.hearth.app, log_level="error", timeout_graceful_shutdown=1, timeout_keep_alive=KEPT_OPEN
+        )
         self.server = uvicorn.Server(config)
         listens = [listening(self.at), loopback]
         self.thread = threading.Thread(target=lambda: asyncio.run(self.server.serve(sockets=listens)), daemon=True)

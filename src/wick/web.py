@@ -1,18 +1,20 @@
 """wick's web: what agents serve in their rooms, for whoever runs hearth to see in their browser.
 
-`http://<name>.localhost` is what an agent serves on port 8000 in their room,
-under whatever name they go by now. Browsers send every `*.localhost` to the
-machine itself, and this listens on its loopback alone, so it reaches nobody
-else. `http://localhost` lists the agents.
+What an agent serves on port 8000 in their room is at an address they choose,
+and set on hearth (`serves_at`): `http://<address>.localhost`, whatever name
+they go by, and nowhere until they choose one. Browsers send every
+`*.localhost` to the machine itself, and this listens on its loopback alone, so
+it reaches nobody else. `http://localhost` lists what's served where.
 
 Other agents reach it through their own door (`wick.door`), at
-`http://<name>.localhost:5810` in their room or `/served/<name>/` there, where
-hearth says it's shown to them (`served_from`, `into_room`).
+`http://<address>.localhost:5810` in their room or `/served/<address>/` there,
+where hearth says it's shown to them (`served_from`, `into_room`).
 
 People reach it from anywhere through a proxy of whoever runs hearth's, at
-`https://<name>.<pages domain>` (`Visitors`), on a port of its own: each opens a
-visit from a link hearth gave them, which a cookie carries, and reaches what
-hearth says is shown to them now, and nothing else.
+`https://<address>.<pages domain>` (`Visitors`), on a port of its own: each
+opens a visit from a link hearth gave them, which a cookie carries, and reaches
+what hearth says is shown to them now, while it's at that address, and nothing
+else.
 
 It listens on port 80 where the machine lets a user's program do so
 (`net.ipv4.ip_unprivileged_port_start` at 80 or below), so addresses need no
@@ -104,7 +106,7 @@ class Web:
                     port,
                 )
             self.hub.web_port = port
-            log.info("what agents serve: http://<name>.localhost%s", "" if port == 80 else f":{port}")
+            log.info("what agents serve: http://<address>.localhost%s", "" if port == 80 else f":{port}")
             return port
         msg = f"hearth's web couldn't listen on any of {ports}"
         raise OSError(msg)
@@ -113,34 +115,34 @@ class Web:
         if self.runner is not None:
             await self.runner.cleanup()
 
-    def named(self, request: web.Request) -> str | None:
-        """The agent a request is for, by its host: `<name>.localhost`. None for `localhost` itself."""
+    def address_in(self, request: web.Request) -> str | None:
+        """The address a request is for, by its host: `<address>.localhost`. None for `localhost` itself."""
         host = request.host.rsplit(":", 1)[0] if not request.host.endswith("]") else request.host
         host = host.lower().rstrip(".")
         return host.removesuffix(".localhost") if host.endswith(".localhost") else None
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
-        name = self.named(request)
-        if name is None:
+        address = self.address_in(request)
+        if address is None:
             return self.index()
-        agent = self.hub.store.agent_named(name)
-        if agent is None or agent.id not in self.hub.reachable():
-            return page(404, f"Nobody here goes by {name}", "No agent of hearth's goes by that name now.")
+        agent = self.hub.serving_at(address)
+        if agent is None:
+            return page(404, f"Nothing is served at {address}", "No agent here serves at that address now.")
         assert self.session is not None
         return await into_room(self.session, request, agent.id, agent.name, str(request.rel_url))
 
     def index(self) -> web.Response:
-        agents = [a for a in self.hub.store.agents(living=True) if a.id in self.hub.reachable()]
+        served = [(at, a) for at in sorted(set(self.hub.served_at.values())) if (a := self.hub.serving_at(at))]
         items = "".join(
-            f'<li><a href="{html.escape(url)}">{html.escape(a.name)}</a></li>'
-            for a in agents
-            if (url := self.hub.web_url(a.name))
+            f'<li><a href="{html.escape(url)}">{html.escape(at)}</a>, {html.escape(a.name)}\'s</li>'
+            for at, a in served
+            if (url := self.hub.web_url(at))
         )
         return page(
             200,
             "hearth",
-            "What each agent serves on port 8000 in their room, while it's awake."
-            + (f"<ul>{items}</ul>" if items else "<p>No agents yet.</p>"),
+            "What agents serve on port 8000 in their rooms, at the address each chose, while their room is awake."
+            + (f"<ul>{items}</ul>" if items else "<p>Nothing is served at an address yet.</p>"),
             escape=False,
         )
 
@@ -158,9 +160,9 @@ CHECKED_FOR = 5.0
 
 
 class Visitors:
-    """wick's web for people's browsers from anywhere, through a proxy of whoever runs hearth's: each agent's served
-    things at `<label>.<pages domain>`, reached by those hearth says they're shown to, with a visit opened from a link.
-    It listens on a port of its own, so that nothing reaches what an agent serves this way without one."""
+    """wick's web for people's browsers from anywhere, through a proxy of whoever runs hearth's: what each agent serves
+    at `<address>.<pages domain>`, reached by those hearth says it's shown to, with a visit opened from a link. It
+    listens on a port of its own, so that nothing reaches what an agent serves this way without one."""
 
     def __init__(self, hub: Hub) -> None:
         self.hub = hub
@@ -208,30 +210,30 @@ class Visitors:
         if self.runner is not None:
             await self.runner.cleanup()
 
-    def label_of(self, request: web.Request) -> str | None:
-        """Whose served things a request is for, by its host: the one part of it before the pages' domain."""
+    def address_in(self, request: web.Request) -> str | None:
+        """The address a request is for, by its host: the one part of it before the pages' domain."""
         host = request.host.rsplit(":", 1)[0].lower().rstrip(".")
-        label = host.removesuffix(f".{self.domain}") if self.domain and host.endswith(f".{self.domain}") else ""
-        return label if label and "." not in label else None
+        address = host.removesuffix(f".{self.domain}") if self.domain and host.endswith(f".{self.domain}") else ""
+        return address if address and "." not in address else None
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
-        label = self.label_of(request)
-        if label is None and request.path == "/_hearth/ask":
+        address = self.address_in(request)
+        if address is None and request.path == "/_hearth/ask":
             return await self.ask(request)
-        if label is None:
-            return page(404, "Nothing is served here", "What agents serve is at their own address under this one.")
-        if label == CONNECT:
+        if address is None:
+            return page(404, "Nothing is served here", "What agents serve is at an address of its own under this one.")
+        if address == CONNECT:
             return alone(await self.connect(request))
-        if label == self.home:
+        if address == self.home:
             return await self.hearth_itself(request)
         if request.path == "/_hearth/enter":
-            return await self.enter(request, label)
+            return await self.enter(request, address)
         if request.path == "/_hearth/leave":
             left = page(200, "You've left", "This browser doesn't carry a visit here any more.")
             left.del_cookie(VISIT, path="/", secure=True, httponly=True, samesite="Lax")
             return left
         visit = await self.check(request.cookies.get(VISIT, ""))
-        if visit is None or visit["label"] != label:
+        if visit is None or visit["at"] != address:
             return page(
                 401,
                 "Open it from a link",
@@ -255,21 +257,16 @@ class Visitors:
 
     async def ask(self, request: web.Request) -> web.Response:
         """Whether the proxy may get a certificate for an address, as it asks before it does (Caddy's `ask`): only for
-        where people connect what's theirs, and an agent here who's still here. It's asked from this machine, by the address it listens on, never through the
-        proxy, where every address is one of the pages', so nobody elsewhere learns from it who's here."""
+        where people connect what's theirs, hearth itself, and where an agent who's still here serves. It's asked from
+        this machine, by the address it listens on, never through the proxy, where every address is one of the
+        pages', so nobody elsewhere learns from it what's served where."""
         host = request.query.get("domain", "").lower().rstrip(".")
-        label = host.removesuffix(f".{self.domain}") if self.domain and host.endswith(f".{self.domain}") else ""
-        if not label or "." in label:
+        address = host.removesuffix(f".{self.domain}") if self.domain and host.endswith(f".{self.domain}") else ""
+        if not address or "." in address:
             return web.Response(status=404)
-        if label in {CONNECT, self.home}:
+        if address in {CONNECT, self.home}:
             return web.Response(status=200)
-        living = {a.account for a in self.hub.store.agents(living=True) if a.id in self.hub.reachable()}
-        try:
-            accounts = await self.hub.hearth.ask("GET", "/accounts")
-        except Refused, aiohttp.ClientError, OSError, RuntimeError:
-            return web.Response(status=503)
-        known = any(a["label"] == label and a["id"] in living for a in accounts)
-        return web.Response(status=200 if known else 404)
+        return web.Response(status=200 if self.hub.serving_at(address) is not None else 404)
 
     async def hearth_itself(self, request: web.Request) -> web.StreamResponse:
         """hearth, for whoever has a login of their own, from anywhere: the caller's own login goes with it, and hearth
@@ -367,7 +364,7 @@ class Visitors:
         self.checked[token] = (at, found)
         return found
 
-    async def enter(self, request: web.Request, label: str) -> web.StreamResponse:
+    async def enter(self, request: web.Request, address: str) -> web.StreamResponse:
         """Open a visit from a link: first saying what it opens, and to whom it says who's visiting, then, asked to,
         opening it. Only asking opens it, so a link looked at to show a preview of it stays good."""
         code = request.query.get("code", "")
@@ -375,8 +372,10 @@ class Visitors:
             opens = await self.hub.hearth.visit_opens(code)
         except Refused as why:
             return page(404, "That link is spent", f"{why}.")
-        if opens["label"] != label:
-            return page(404, "That link is for somewhere else", "Open it as it was given.")
+        if opens["at"] != address:
+            return page(
+                404, "That link is for somewhere else", "Open it as it was given: if it was, what it opened has moved."
+            )
         owner, visitor = html.escape(opens["owner"]), html.escape(opens["visitor"])
         if request.method != "POST":
             return page(
@@ -401,17 +400,18 @@ class Visitors:
 
 
 def served_from(request: web.Request) -> tuple[str, str] | None:
-    """Whose served things a request through an agent's door is for, and what it asks of them: by its host,
-    `<name>.localhost`, or by its path, `/served/<name>/…`, for what doesn't take that host. None for hearth itself."""
+    """The address a request through an agent's door is for, and what it asks there: by its host,
+    `<address>.localhost`, or by its path, `/served/<address>/…`, for what doesn't take that host. None for hearth
+    itself."""
     host = request.host.rsplit(":", 1)[0].lower().rstrip(".")
     if host.endswith(".localhost") and host != "localhost":
         return host.removesuffix(".localhost"), str(request.rel_url)
     path = request.rel_url.raw_path
     if not path.startswith("/served/"):
         return None
-    name, _, rest = path.removeprefix("/served/").partition("/")
+    address, _, rest = path.removeprefix("/served/").partition("/")
     query = request.rel_url.raw_query_string
-    return name, "/" + rest + (f"?{query}" if query else "")
+    return address.lower(), "/" + rest + (f"?{query}" if query else "")
 
 
 async def into_room(

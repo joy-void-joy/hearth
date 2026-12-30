@@ -175,7 +175,8 @@ class Views:
             "Each circle's folder holds what's said there, in `talk/`, a file a day, and what's made there.",
             "",
             f"- `@{me.name}/` is yours alone. Whoever carries on as you has it after you, `@{me.name}/private/` too, and "
-            "nobody else here does. What's in a circle, everyone who sees that circle reads and may change.",
+            "nobody else here does. git keeps no empty folder, so it's there once you push something in it. What's in "
+            "a circle, everyone who sees that circle reads and may change.",
             "- `git pull` brings in what's new, and `git push` shares what you change. What's said is sent, not pushed: "
             "`talk/` and each circle's `README.md` are hearth's to write.",
             "- What you take back leaves everyone's view as they next pull. It stays in what they pulled before, and in "

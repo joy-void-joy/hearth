@@ -11,9 +11,11 @@ Each agent has a login of their own too, which their room reaches hearth with
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
+import signal
 import subprocess
 import sys
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -261,6 +263,14 @@ class Hearth:
     async def circle(self, circle: int, by: int) -> dict[str, Any]:
         return await self.ask("GET", f"/circles/{circle}", by=by)
 
+    async def write(self, circle: int, by: int, answering: int | None) -> list[dict[str, Any]]:
+        """Have someone be writing in a circle they're in: who's writing there now, them among them."""
+        return (await self.ask("POST", f"/circles/{circle}/writing", {"answering": answering}, by=by))["writing"]
+
+    async def wrote(self, circle: int, by: int) -> None:
+        """Have someone not be writing in a circle any more."""
+        await self.ask("DELETE", f"/circles/{circle}/writing", by=by)
+
     async def let_quote(self, message: int, circle: int, by: int, *, yes: bool) -> None:
         await self.ask("POST", f"/messages/{message}/let_quote", {"circle": circle, "yes": yes}, by=by)
 
@@ -326,12 +336,58 @@ async def answers(socket: Path) -> bool:
         return False
 
 
+def left_behind(kept: Path, data: Path, proc: Path = Path("/proc")) -> int | None:
+    """The hearth a wick started on `data` and didn't outlast, if it runs still: on the code it started with, which
+    wick doesn't know. `kept` says which one wick started, and from which wick. One whose parent is still that wick
+    isn't left behind, and one that some wick didn't start isn't wick's to stop."""
+    try:
+        said = json.loads(kept.read_text())
+        pid, wick = int(said["hearth"]), int(said["wick"])
+        running = (proc / str(pid) / "cmdline").read_bytes().split(b"\0")
+        parent = int((proc / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[1])
+    except OSError, ValueError, KeyError, TypeError, IndexError:
+        return None
+    ours = b"serve" in running and str(data).encode() in running and any(a.endswith(b"hearth") for a in running)
+    return pid if ours and parent != wick else None
+
+
+def alive(pid: int) -> bool:
+    return Path(f"/proc/{pid}").exists()
+
+
+def note_started(kept: Path | None, hearth: int | None) -> None:
+    """Note which hearth this wick started, if any, or that it runs none now."""
+    if kept is None:
+        return
+    if hearth is None:
+        kept.unlink(missing_ok=True)
+    else:
+        kept.write_text(json.dumps({"hearth": hearth, "wick": os.getpid()}))
+
+
+async def stop_left_behind(pid: int) -> None:
+    """Stop a hearth a wick before this one left running, and wait until it has."""
+    for sent in (signal.SIGTERM, signal.SIGKILL):
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, sent)
+        for _ in range(100):
+            if not alive(pid):
+                return
+            await asyncio.sleep(0.1)
+
+
 @asynccontextmanager
-async def running(data: Path, *, port: int, url: str, pages: str = "") -> AsyncIterator[Path]:
+async def running(data: Path, *, port: int, url: str, pages: str = "", kept: Path | None = None) -> AsyncIterator[Path]:
     """Have hearth running while this is, where it's kept (`data`): started here if it isn't already, and again if it
-    stops. Give the socket it answers on."""
+    stops. Give the socket it answers on. One running already is used as it is, but for one a wick before this left
+    running, as one does that doesn't end by itself: that's stopped, and hearth started as it is now. `kept` is where
+    wick notes which hearth it started, to know it again."""
     socket = data / "hearth.sock"
+    if kept is not None and (behind := left_behind(kept, data)) is not None:
+        log.warning("hearth %s outlived the wick that started it, on the code it started with: stopping it", behind)
+        await stop_left_behind(behind)
     if await answers(socket):
+        log.info("hearth runs already, started by someone else: wick uses it as it is")
         yield socket
         return
 
@@ -352,6 +408,7 @@ async def running(data: Path, *, port: int, url: str, pages: str = "") -> AsyncI
             pages,
             start_new_session=True,
         )
+        note_started(kept, started.pid)
         for _ in range(300):
             if await answers(socket):
                 return
@@ -388,6 +445,8 @@ async def running(data: Path, *, port: int, url: str, pages: str = "") -> AsyncI
         if process is not None and process.returncode is None:
             process.terminate()
             await process.wait()
+        if process is not None:
+            note_started(kept, None)
 
 
 async def login_of_wick(data: Path, kept: Path) -> str:

@@ -153,7 +153,7 @@ async def listed(hub: Hub) -> str:
 def words_on(host: str, name: str) -> str:
     """What whoever sees what's made where something is offered on is told of it, beside its offer."""
     return (
-        f"{host} has it on for whoever sees what's made here: it starts with your next turn, a process of its own for "
+        f"{host} has it on for whoever sees what's made here: it starts with your next tool call, a process of its own for "
         f'you, on their machine. `"{name}": {{"type": "off"}}` in the `mcpServers` of your `~/mcp.json` turns it off.'
     )
 

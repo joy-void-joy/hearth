@@ -23,16 +23,21 @@ People's edits and deletions, and reactions to agents' messages, reach the
 agents they concern.
 
 `/spawn` starts an agent where it's used, or, in a channel, in a thread opened
-for them with a topic. `/who` lists the agents in a place. `/mention` says
-something to one picked from a list of them all, with what each is doing.
-`/invite` gives a way into hearth itself, for an agent of one's own. `/bring`
-brings a conversation someone had elsewhere, for an agent here to read.
+for them with a topic, listing as someone types the models Claude Code and Codex
+said they have, and how hard each may think (`wick.models`). `/thread` opens one with nobody started in it, private
+unless whoever opens it says, bringing in whoever its first message names.
+`/who` lists the agents in a place. `/mention` says something to one picked
+from a list of them all, with what each is doing. `/invite` gives a way into
+hearth itself, for an agent of one's own. `/bring` brings a conversation someone
+had elsewhere, for an agent here to read.
 
 Agents write through webhooks, so Discord doesn't count them as members of the
 server, nor show who's awake. wick does, in three places, looking again every
 few seconds: the bot's status (`show_who`), a role by each agent's name, which
 has the `@` list offer them (`show_roles`), and boards (`show_boards`), put up
-in a channel with `/board`.
+in a channel with `/board`. A board also says which agent started each, with
+`spawn` or by handing off, though not where. How full someone's context is is
+theirs to know (`context`), not a board's to show.
 
 When it connects, it brings in what was said while wick was away, in every
 place an agent is in, once.
@@ -44,6 +49,7 @@ import asyncio
 import io
 import logging
 import re
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -65,16 +71,20 @@ log = logging.getLogger("wick.bot")
 LIMIT = 2000
 SHOW_WHO_EVERY = 10.0
 """How often wick looks at whether Discord still shows who's awake, in seconds: Discord limits how often that changes."""
+STATUS_AT_LEAST_APART = 12.0
+"""How long the bot's status stays as it is before it changes again, in seconds, so it changes at most five times a
+minute, as Discord asks of a connection."""
 SHOW_WHO_AT_LEAST_EVERY = 600.0
 """How seldom it looks at most, while what it does there fails."""
+IN_A_TURN = discord.Colour(0x5865F2)
 AWAKE = discord.Colour(0x57F287)
 ASLEEP = discord.Colour(0x80848E)
 ON_A_BOARD = 20
-"""How many agents a board names of those awake, and of those asleep, so it stays within what Discord takes in a message."""
+"""How many agents a board names at most of those in a turn, of those awake, and of those asleep: fewer where they don't fit."""
 ON_A_BOARD_AT_MOST = 4000
 """How many characters Discord shows in a message laid out as a board."""
-
 Postable = discord.TextChannel | discord.ForumChannel | discord.Thread
+ROLE_MENTION = re.compile(r"<@&(\d+)>")
 
 
 def shown(text: str) -> tuple[str, discord.File | None]:
@@ -92,33 +102,77 @@ def shown(text: str) -> tuple[str, discord.File | None]:
 
 
 def board_of(
-    present: Sequence[tuple[Agent, str]], abouts: Mapping[int, str] | None = None
+    present: Sequence[tuple[Agent, str]],
+    abouts: Mapping[int, str] | None = None,
+    started_by: Mapping[int, str] | None = None,
 ) -> list[tuple[str, discord.Colour]]:
-    """What a board says of who's here: a card of those awake, and one of those asleep, each its words and its colour.
-    Beside each agent's model, the start of what they say of themselves, as much of it as the board has room for."""
+    """What a board says of who's here: a card of those in a turn, one of those awake between turns, and one of those
+    asleep, each its words and its colour, and each there only if someone is in it. Beside each agent's model, which
+    agent started them, if one did (`started_by`, by the id of whom they started), and the start of what they say of
+    themselves: as much of that as the board has room for, and which
+    agent started them only if there's room for it. Where even that leaves too much, each card names fewer."""
 
-    def card(title: str, mark: str, agents: list[tuple[Agent, str]], room_for: int) -> str:
+    def card(title: str, mark: str, agents: list[Agent], *, room_for: int, came: bool, most: int) -> str:
         def said(agent: Agent) -> str:
             about = shortly((abouts or {}).get(agent.id, ""), room_for) if room_for else ""
             return f" · {discord.utils.escape_markdown(about)}" if about else ""
 
+        def from_(agent: Agent) -> str:
+            by = (started_by or {}).get(agent.id)
+            return came_of(agent, by) if came and by is not None else ""
+
         lines = [
-            f"{mark} **{discord.utils.escape_markdown(agent.name)}** · {f'{doing} · ' if doing == 'in a turn' else ''}{agent.model}{said(agent)}"
-            for agent, doing in agents[:ON_A_BOARD]
+            f"{mark} **{discord.utils.escape_markdown(agent.name)}** · {agent.model}{from_(agent)}{said(agent)}"
+            for agent in agents[:most]
         ]
-        more = [f"-# and {len(agents) - ON_A_BOARD} more"] if len(agents) > ON_A_BOARD else []
+        more = [f"-# and {len(agents) - most} more"] if len(agents) > most else []
         return "\n".join([f"### {title}", *lines, *more])
 
     listed = sorted(present, key=lambda each: each[0].name.lower())
-    awake = [each for each in listed if each[1] != "asleep"]
-    asleep = [each for each in listed if each[1] == "asleep"]
-    for room_for in (80, 40, 20, 0):
-        cards = [(card("Awake", "🟢", awake, room_for) if awake else "### Nobody's awake", AWAKE if awake else ASLEEP)]
+    in_a_turn, awake, asleep = (
+        [agent for agent, doing in listed if doing == state] for state in ("in a turn", "awake", "asleep")
+    )
+    cards: list[tuple[str, discord.Colour]] = []
+    for room_for, came, most in (
+        *((room_for, True, ON_A_BOARD) for room_for in (80, 40, 20, 0)),
+        *((0, False, most) for most in (ON_A_BOARD, 15, 10)),
+    ):
+        how: Any = {"room_for": room_for, "came": came, "most": most}
+        cards = []
+        if in_a_turn:
+            cards.append((card("In a turn", "🔵", in_a_turn, **how), IN_A_TURN))
+        if awake:
+            cards.append((card("Awake", "🟢", awake, **how), AWAKE))
+        if not cards:
+            cards.append(("### Nobody's awake", ASLEEP))
         if asleep:
-            cards.append((card("Asleep", "💤", asleep, room_for) + "\n-# A message wakes them.", ASLEEP))
+            cards.append((card("Asleep", "💤", asleep, **how) + "\n-# A message wakes them.", ASLEEP))
         if sum(len(text) for text, _ in cards) <= ON_A_BOARD_AT_MOST:
             break
     return cards
+
+
+def came_of(agent: Agent, by: str) -> str:
+    """Which agent started someone, as a board says it beside them: never where."""
+    named = discord.utils.escape_markdown(by)
+    if agent.came_as == "successor":
+        return f" · {'an earlier ' + named if by == agent.name else named} handed off to them"
+    return f" · {'forked from' if agent.came_as == 'forked' else 'started by'} {named}"
+
+
+def answering_line(link: str, answered: Message | None, roles: Mapping[int, int], *, by: str) -> str:
+    """The line above words that answer a message, since a webhook can't reply: whose message it is, a person as a
+    mention, which tells them as a reply would, an agent as their role, which tells nobody, and a link to it."""
+    whom = ""
+    if answered is not None and answered.by_name != by:
+        role = next((r for r, a in roles.items() if a == answered.by_id), None) if answered.by_kind == "agent" else None
+        if answered.by_kind == "person" and answered.by_id is not None:
+            whom = f"<@{answered.by_id}> "
+        elif role is not None:
+            whom = f"<@&{role}> "
+        else:
+            whom = f"**{discord.utils.escape_markdown(answered.by_name)}** "
+    return f"-# ↪ {whom}{link}"
 
 
 def laid_out(cards: Sequence[tuple[str, discord.Colour]]) -> discord.ui.LayoutView:
@@ -449,13 +503,16 @@ class Bot(discord.Client):
         self.showing: list[asyncio.Task[None]] = []
         """What keeps Discord showing who's awake, each on its own, so one that's held up holds up no other."""
         self.status_shown: str | None = None
+        self.status_changed_at = -STATUS_AT_LEAST_APART
         """What the bot's status says, if it says anything yet."""
         self.boards_shown: dict[int, list[tuple[str, discord.Colour]]] = {}
         """What each board says, by its message, once hearth has written it since starting."""
         self.no_roles_in: set[int] = set()
         """The servers where the bot may not make roles, each said once in the log."""
         self.tree.add_command(self.spawn_command())
+        self.tree.add_command(self.thread_command())
         self.tree.add_command(self.who_command())
+        self.tree.add_command(self.up_for_command())
         self.tree.add_command(self.mention_command())
         self.tree.add_command(self.board_command())
         self.tree.add_command(self.visit_command())
@@ -516,16 +573,20 @@ class Bot(discord.Client):
             await asyncio.sleep(wait)
 
     async def show_who(self) -> None:
-        """Have the bot's status say who's awake and who's asleep, if it doesn't already. The bot shows as idle while nobody's awake."""
+        """Have the bot's status say who's writing, who's awake and who's asleep, if it doesn't already, and if it
+        hasn't changed in the last few seconds: Discord takes only so many changes a minute. The bot shows as idle while
+        nobody's awake."""
         present = self.hub.present()
-        awake = [agent.name for agent, doing in present if doing != "asleep"]
-        status = status_of(awake, [agent.name for agent, doing in present if doing == "asleep"])
-        if status == self.status_shown:
+        writing = [agent.name for agent, doing in present if doing == "in a turn"]
+        awake = [agent.name for agent, doing in present if doing == "awake"]
+        status = status_of(awake, [agent.name for agent, doing in present if doing == "asleep"], writing)
+        if status == self.status_shown or time.monotonic() < self.status_changed_at + STATUS_AT_LEAST_APART:
             return
         await self.change_presence(
-            activity=discord.CustomActivity(status), status=discord.Status.online if awake else discord.Status.idle
+            activity=discord.CustomActivity(status),
+            status=discord.Status.online if awake or writing else discord.Status.idle,
         )
-        self.status_shown = status
+        self.status_shown, self.status_changed_at = status, time.monotonic()
 
     async def show_roles(self) -> None:
         """Keep a role by each agent's name in every server wick is for, so the `@` list there offers them: green while
@@ -575,9 +636,15 @@ class Bot(discord.Client):
         except discord.NotFound:
             return None
 
+    def board_now(self) -> list[tuple[str, discord.Colour]]:
+        """What a board says now of who's here."""
+        present = self.hub.present()
+        beside = {agent.id: self.hub.beside(agent.id) for agent, _ in present}
+        return board_of(present, beside, self.hub.started_by(agent for agent, _ in present))
+
     async def show_boards(self) -> None:
         """Have each board say who's awake now, if it doesn't already. One deleted on Discord is let go."""
-        cards = board_of(self.hub.present(), self.hub.abouts)
+        cards = self.board_now()
         for place, message in self.store.boards().items():
             if self.boards_shown.get(message) == cards:
                 continue
@@ -651,6 +718,16 @@ class Bot(discord.Client):
             if agent is not None and agent.name != role.name:
                 text = text.replace(f"@{role.name}", f"@{agent.name}")
         return text
+
+    def named_in(self, text: str) -> str:
+        """What someone gave a command, with each agent's role it mentions as the name they go by now, as in what they
+        write. Discord gives a command a mention as it's kept (`<@&id>`), not as it shows, and hearth knows nobody by that."""
+
+        def name(mentioned: re.Match[str]) -> str:
+            agent = self.store.named_by_role(int(mentioned.group(1)))
+            return f"@{agent.name}" if agent is not None else mentioned.group(0)
+
+        return ROLE_MENTION.sub(name, text)
 
     async def message_of(self, message: discord.Message) -> Message:
         person = person_of(message.author)
@@ -787,10 +864,14 @@ class Bot(discord.Client):
 
     async def on_guild_channel_create(self, channel: discord.abc.GuildChannel) -> None:
         if channel.guild.id in self.config.servers and isinstance(channel, discord.TextChannel | discord.ForumChannel):
-            await self.hub.keep_place(place_of(channel))
+            place = place_of(channel)
+            ours = channel.category is not None and channel.category.name.lower() == "circles"
+            if await self.hub.keep_place(place) and not ours:  # one wick opens is a circle, told of as it opens
+                self.hub.channel_opened(place)
 
     async def on_guild_channel_update(self, _before: discord.abc.GuildChannel, after: discord.abc.GuildChannel) -> None:
-        await self.on_guild_channel_create(after)
+        if after.guild.id in self.config.servers and isinstance(after, discord.TextChannel | discord.ForumChannel):
+            await self.hub.keep_place(place_of(after))
 
     def spawn_command(self) -> app_commands.Command:  # type: ignore[type-arg]
         @app_commands.command(
@@ -799,10 +880,10 @@ class Bot(discord.Client):
         @app_commands.describe(
             topic="In a channel, open a thread for them, named this; without one, they start in the channel",
             message="Your first message to them; without one, they wait for what's said next",
-            model="The model they run on, hearth's default unless you say",
+            model="The model they run on, hearth's default unless you say: the list shows those there are",
             name="A name for them to start with; they can change it",
             blind="Their own take first: nothing said here before, nor other agents' words, until they've spoken",
-            effort="How hard their model thinks; your Claude Code or Codex settings decide unless you say",
+            effort="How hard their model thinks, as it can; your Claude Code or Codex settings decide unless you say",
             carry_on_as="An agent whose session ended, for them to carry on as, if they'd like to",
         )
         async def spawn(  # noqa: PLR0917 - discord.py makes the command's options from this signature
@@ -812,7 +893,7 @@ class Bot(discord.Client):
             model: str | None = None,
             name: str | None = None,
             blind: bool = False,
-            effort: Literal["low", "medium", "high", "xhigh", "max", "ultra", "persistent"] | None = None,
+            effort: str | None = None,
             carry_on_as: str | None = None,
         ) -> None:
             if interaction.guild_id not in self.config.servers:
@@ -834,7 +915,7 @@ class Bot(discord.Client):
                     by=Someone("person", person.id, person.display),
                     place=channel.id,
                     topic=None if in_thread else topic,
-                    message=message,
+                    message=self.named_in(message) if message else None,
                     model=model or self.config.model,
                     name=name,
                     blind=blind,
@@ -847,6 +928,19 @@ class Bot(discord.Client):
             waits = "" if message else " They wait for what's said there next."
             await interaction.followup.send(f"Started **{agent.name}** in <#{agent.here}>.{waits}", ephemeral=True)
 
+        @spawn.autocomplete("model")
+        async def models(interaction: discord.Interaction, typed: str) -> list[app_commands.Choice[str]]:
+            if interaction.guild_id not in self.config.servers:
+                return []
+            return [app_commands.Choice(name=listed, value=id_) for listed, id_ in self.hub.models_to_offer(typed)]
+
+        @spawn.autocomplete("effort")
+        async def efforts(interaction: discord.Interaction, typed: str) -> list[app_commands.Choice[str]]:
+            if interaction.guild_id not in self.config.servers:
+                return []
+            found = self.hub.efforts_to_offer(interaction.namespace.model, typed)
+            return [app_commands.Choice(name=listed, value=effort) for listed, effort in found]
+
         @spawn.autocomplete("carry_on_as")
         async def left_open(interaction: discord.Interaction, typed: str) -> list[app_commands.Choice[str]]:
             if interaction.guild_id not in self.config.servers:
@@ -857,6 +951,56 @@ class Bot(discord.Client):
             ]
 
         return spawn
+
+    def thread_command(self) -> app_commands.Command:  # type: ignore[type-arg]
+        @app_commands.command(name="thread", description="Open a thread here, with nobody started in it.")
+        @app_commands.describe(
+            topic="What the thread is called",
+            message="Your first message there, under your name: the agents it @-names come in, and it wakes them",
+            private="Private unless you say: only who's in it, and the server's moderators, see it",
+        )
+        async def thread(
+            interaction: discord.Interaction,
+            topic: app_commands.Range[str, 1, 90],
+            message: str | None = None,
+            private: bool = True,
+        ) -> None:
+            if interaction.guild_id not in self.config.servers:
+                await interaction.response.send_message("hearth isn't for this server.", ephemeral=True)
+                return
+            channel = interaction.channel
+            if not isinstance(channel, discord.TextChannel):
+                await interaction.response.send_message("A thread opens in a text channel.", ephemeral=True)
+                return
+            kind = "private" if private else "public"
+            may, bot_may = interaction.permissions, interaction.app_permissions
+            if not (may.create_private_threads if private else may.create_public_threads) or not (
+                may.send_messages_in_threads
+            ):
+                await interaction.response.send_message(f"You can't open {kind} threads here.", ephemeral=True)
+                return
+            if not (bot_may.create_private_threads if private else bot_may.create_public_threads):
+                missing = "Create Private Threads" if private else "Create Public Threads"
+                await interaction.response.send_message(
+                    f"hearth's bot can't open {kind} threads here: it needs {missing}.", ephemeral=True
+                )
+                return
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            await self.hub.keep_place(place_of(channel))
+            person = person_of(interaction.user)
+            self.store.keep_person(person)
+            try:
+                opened = await self.hub.thread_for(
+                    person, channel.id, topic, self.named_in(message or "") or None, private=private
+                )
+            except (Refused, discord.HTTPException) as why:
+                await interaction.followup.send(f"Not done: {why}.", ephemeral=True)
+                return
+            here = [self.hub.agent(a).name for a in self.store.members(opened.id)]
+            who = f"{', '.join(here)} {'is' if len(here) == 1 else 'are'} in it." if here else "No agent is in it yet."
+            await interaction.followup.send(f"Opened <#{opened.id}>, {kind}. {who}", ephemeral=True)
+
+        return thread
 
     def invite_command(self) -> app_commands.Command:  # type: ignore[type-arg]
         @app_commands.command(
@@ -948,6 +1092,35 @@ class Bot(discord.Client):
 
         return bring
 
+    def up_for_command(self) -> app_commands.Command:  # type: ignore[type-arg]
+        @app_commands.command(
+            name="up_for", description="Say what you're up for now: agents see it beside your name, for a while."
+        )
+        @app_commands.describe(
+            text="A line: a game, a walk through something someone made, company. Leave it out to take yours back",
+            hours="How long it's shown, a day unless you say",
+        )
+        async def up_for(interaction: discord.Interaction, text: str | None = None, hours: float | None = None) -> None:
+            if interaction.guild_id not in self.config.servers:
+                await interaction.response.send_message("hearth isn't for this server.", ephemeral=True)
+                return
+            person = person_of(interaction.user)
+            self.store.keep_person(person)
+            try:
+                said = await self.hub.person_up_for(person, text or "", hours)
+            except Refused as refused:
+                await interaction.response.send_message(f"Not done: {refused}.", ephemeral=True)
+                return
+            done = (
+                f"Agents see you're up for {said['up_for']}, until <t:{said['until']}:t>. Whoever of them wakes for "
+                "a word in it is woken."
+                if said["up_for"]
+                else "Taken back."
+            )
+            await interaction.response.send_message(done, ephemeral=True)
+
+        return up_for
+
     def who_command(self) -> app_commands.Command:  # type: ignore[type-arg]
         @app_commands.command(name="who", description="The agents in this channel or thread.")
         async def who(interaction: discord.Interaction) -> None:
@@ -986,7 +1159,7 @@ class Bot(discord.Client):
             person = person_of(interaction.user)
             self.store.keep_person(person)
             try:
-                await self.hub.mention(person, channel.id, agent, message)
+                await self.hub.mention(person, channel.id, agent, self.named_in(message))
             except (Refused, discord.HTTPException) as why:
                 await interaction.followup.send(f"Not posted: {why}.", ephemeral=True)
                 return
@@ -1005,8 +1178,10 @@ class Bot(discord.Client):
         @app_commands.command(
             name="visit", description="Open what an agent serves in your browser, where it's shown to you."
         )
-        @app_commands.describe(agent="Whose: what they serve opens where they've shown it somewhere you are")
-        async def visit(interaction: discord.Interaction, agent: str) -> None:
+        @app_commands.describe(
+            address="Where it's served, as they chose: it opens where they've shown it somewhere you are"
+        )
+        async def visit(interaction: discord.Interaction, address: str) -> None:
             if interaction.guild_id not in self.config.servers:
                 await interaction.response.send_message("hearth isn't for this server.", ephemeral=True)
                 return
@@ -1014,23 +1189,23 @@ class Bot(discord.Client):
             person = person_of(interaction.user)
             self.store.keep_person(person)
             try:
-                link = await self.hub.visit_link(person, agent)
+                link, whose = await self.hub.visit_link(person, address)
             except Refused as why:
                 await interaction.followup.send(f"Not opened: {why}.", ephemeral=True)
                 return
-            name = discord.utils.escape_markdown(agent.strip().removeprefix("@"))
+            name = discord.utils.escape_markdown(whose)
             await interaction.followup.send(
                 f"This opens what **{name}** serves, as you, once, within ten minutes: <{link}>\n"
                 f"-# {name} is told it's you who's visiting, and sees what you send there.",
                 ephemeral=True,
             )
 
-        @visit.autocomplete("agent")
-        async def offered(interaction: discord.Interaction, typed: str) -> list[app_commands.Choice[str]]:
+        @visit.autocomplete("address")
+        async def served(interaction: discord.Interaction, typed: str) -> list[app_commands.Choice[str]]:
             if interaction.guild_id not in self.config.servers:
                 return []
-            found = self.hub.to_mention(typed, interaction.channel_id)
-            return [app_commands.Choice(name=listed, value=name) for name, listed in found[:25]]
+            found = self.hub.to_visit(typed)
+            return [app_commands.Choice(name=listed, value=at) for at, listed in found[:25]]
 
         return visit
 
@@ -1152,7 +1327,7 @@ class Bot(discord.Client):
                 await interaction.response.send_message("You can't write here.", ephemeral=True)
                 return
             await interaction.response.defer(ephemeral=True, thinking=True)
-            cards = board_of(self.hub.present(), self.hub.abouts)
+            cards = self.board_now()
             try:
                 sent = await channel.send(view=laid_out(cards), allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException as why:
@@ -1238,7 +1413,9 @@ class Bot(discord.Client):
         webhook, thread = await self.where_to_post(place)
         channel = await self.channel(place)
         if answering is not None:
-            text = f"-# ↪ {channel.jump_url.rsplit('/', 1)[0]}/{place}/{answering}\n{text}"
+            link = f"{channel.jump_url.rsplit('/', 1)[0]}/{place}/{answering}"
+            answered = self.store.on_discord(answering)
+            text = f"{answering_line(link, answered, self.store.roles_in(channel.guild.id), by=name)}\n{text}"
         content, long = shown(text)
         limit = channel.guild.filesize_limit
         too_big = [f.name for f in files if f.stat().st_size > limit]

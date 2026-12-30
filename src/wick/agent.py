@@ -10,11 +10,25 @@ Each agent has one task (`Runner.run`) that owns their session:
   said, and what reaches them ends by saying where that is.
 - Whatever reaches them during a turn comes with their next tool call
   (`after_tool`), and whatever comes after their last one starts another turn.
+- However much has waited, only so much of it comes whole at once: what they
+  take whole (`whole_up_to`, kept on hearth), and never more than half of what
+  their context has left before it's full. What's to them comes first, then
+  the newest, and the rest of each place as a glance (`folded`), so a long
+  sleep can't fill their context before they've chosen what to read.
 - A turn's last words are posted where they go, but `…` alone, or nothing.
+  If something was said there while they wrote them, they're shown it first,
+  as their turn would end (`before_stop`), and choose: post them as they were
+  (`=`), other words, or nothing.
+- A turn woken by something said has them writing there, on hearth, which
+  whoever reads there sees, and they're shown who else is (`<writing>`).
 - While a turn runs that something said woke, Discord shows typing where its
   last words will go (`show_typing`), for `TYPING_FOR` at most.
-- After each turn, wick looks at how full their context is, and tells them
-  once at each of the two marks. A context that's full ends them.
+- As each step of their model's is done, mid-turn, wick looks at how full
+  their context is, keeps it for boards to show, and tells them once at each
+  of the two marks, with their next tool call: a turn that fills it can be
+  long. A context that's full ends them as that turn ends, and they're told,
+  since `hand_off` still has room then. `context` says the same whenever they
+  ask.
 - A room idle for a while is stopped. Nothing is lost: the conversation is
   kept, the room keeps what they put in it, and the next thing that wakes them
   resumes it. A room serving on port 8000 stays awake, their Claude Code
@@ -27,10 +41,12 @@ Each agent has one task (`Runner.run`) that owns their session:
   themselves in `~/mcp.json`, what's offered on hearth that they take among
   them (`wick.offering`): what whoever runs hearth serves runs on the machine,
   what another agent serves is reached through their door, and the rest runs in
-  their room. After a turn in which that changed, or what they took was
-  offered anew, or once they ask, it stops, so their next turn starts it again
-  with them. Of hearth's tools, one that has changed since their session
-  loaded it comes under a new name (`wick.tools`).
+  their room. Once that changes, what they took is offered anew, or they ask,
+  their session is given them anew while it runs, mid-turn too, with their
+  next tool call (`renew_servers`): what's new starts, what's left out stops,
+  and nothing else of the session starts again. Of hearth's tools, one that
+  has changed since their session loaded it comes under a new name
+  (`wick.tools`), which takes a session of its own.
 - A session that fails is tried again on the next thing that reaches them, or
   a while later for a reminder, and its places are told once, not each time.
 
@@ -57,7 +73,9 @@ from typing import TYPE_CHECKING, Any, cast
 
 from claude_agent_sdk import (
     TERMINAL_TASK_STATUSES,
+    AssistantMessage,
     ClaudeAgentOptions,
+    CLIJSONDecodeError,
     ClaudeSDKClient,
     HookJSONOutput,
     HookMatcher,
@@ -68,9 +86,23 @@ from claude_agent_sdk import (
     TaskUpdatedMessage,
 )
 
-from wick import offering, room
+from claude_agent_sdk._internal.sdk_mcp_bridge import SdkMcpBridge
+
+from wick import models, offering, room
 from wick.door import Door, WordDoor
-from wick.guide import guide, render, replies_to
+from wick.guide import (
+    MEANWHILE,
+    WHOLE_UP_TO,
+    Fold,
+    base,
+    fold,
+    guide,
+    marks_for,
+    render,
+    replies_to,
+    tokens_in,
+    writing_now,
+)
 from wick.hearth import Refused
 from wick.offering import Running
 from wick.spotify import Connected, offered_as
@@ -79,15 +111,29 @@ from wick.store import Item, Someone
 if TYPE_CHECKING:
     from claude_agent_sdk.types import EffortLevel
 
+    from wick.config import Config
     from wick.hub import Hub
 
 log = logging.getLogger("wick.agent")
 
 SILENT = {"", "…", "..."}
 """Last words that post nothing."""
+AS_WRITTEN = "="
+"""Last words that post what they'd written before they were shown what came meanwhile, as they wrote it."""
+
+LONGEST = 256 * 1024 * 1024
+"""The longest line wick reads from what runs an agent, Claude Code or Codex: one message, as each writes them. A
+picture an agent looks at comes in one, as base64, and the Agent SDK's own limit, a megabyte, ended sessions on it."""
+
+LAST_WORDS = 10
+"""How many lines their Claude Code last wrote to stderr are kept, for the log to say as its session fails."""
 
 FULL = 10_000
 """Tokens left at which a context counts as full: the next turn would most likely not fit."""
+
+WHOLE_AT_LEAST = 1_000
+"""About how many tokens of what has waited comes whole however little room is left: the least hearth takes for
+`whole_up_to`, and too little to fill a context that isn't full already."""
 
 TYPING_AGAIN = 8.0
 """How often typing is shown again, in seconds: Discord shows it for about ten."""
@@ -97,6 +143,57 @@ TYPING_FOR = 120.0
 
 FILLED = "their context filled before they handed off"
 """Why an agent ends whose context filled."""
+
+RENEWS_WITHIN = 60.0
+"""How long what comes after a tool call waits for their servers to be as they now have them, in seconds: past that,
+it comes without the word on it, which follows once they are."""
+
+
+def as_told(server: Mapping[str, Any]) -> dict[str, Any]:
+    """A server as Claude Code is told of it: for one served from wick's own process, all but that, as the SDK does."""
+    return {k: v for k, v in server.items() if k != "instance"}
+
+
+async def set_servers(query: Any, servers: dict[str, Any]) -> list[str]:
+    """Tell Claude Code every MCP server its session has now, which it takes in at once, mid-turn too: what it isn't
+    told of stops, what's new or told of otherwise starts, and the rest stay as they are. Return what went wrong.
+    (Measured on Claude Code 2.1.358, in a room: a server given this way mid-turn was found by searching, and called,
+    in that turn; one left out stopped, cutting off a call to it.)"""
+    said = await query._send_control_request({"subtype": "mcp_set_servers", "servers": servers})
+    errors = (said or {}).get("errors") or {}
+    return [f"`{name}` didn't start: {why}." for name, why in errors.items()]
+
+
+async def serve_in(query: Any, name: str, instance: Any | None) -> None:
+    """Have the SDK serve `instance` to Claude Code as `name`, or nothing, closing what it served as that before. The
+    SDK takes them only as a session begins, so this is done as it does it."""
+    was = query._sdk_mcp_bridges.pop(name, None)
+    query.sdk_mcp_servers.pop(name, None)
+    if instance is not None:
+        query.sdk_mcp_servers[name] = instance
+        query._sdk_mcp_bridges[name] = SdkMcpBridge(name, instance)
+    if was is not None:
+        await was.aclose()
+
+
+def in_context(usage: Mapping[str, Any]) -> int:
+    """How many tokens are in a context once a step of the model's is done, as that step's usage says: what it read,
+    cached or not, and what it wrote."""
+    read = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
+    return sum(int(usage.get(each) or 0) for each in read)
+
+
+def how_full(used: int | None, size: int | None) -> str:
+    """What `context` says of a context, as far as wick knows it."""
+    if used is None:
+        return "hearth doesn't know yet how full your context is: it learns as your model takes its next step."
+    if not size:
+        return f"About {used:,} tokens are in your context. How many it holds, hearth learns as this turn ends."
+    left = size - used
+    return (
+        f"About {used:,} of the {size:,} tokens your context holds are in it, {round(100 * used / size)}%, "
+        f"so about {left:,} are left. It counts as full with {FULL:,} left, since a turn most likely wouldn't fit then."
+    )
 
 
 def answers(result: ResultMessage, asked: str) -> bool:
@@ -118,6 +215,17 @@ async def prompt(text: str, asked: str) -> AsyncIterator[dict[str, Any]]:
     yield {"type": "user", "message": {"role": "user", "content": text}, "parent_tool_use_id": None, "uuid": asked}
 
 
+def why_failed(error: BaseException, not_awake: str | None) -> str | None:
+    """What a session's failing is put down to, for whoever's where its agent speaks: why their room stayed asleep, as
+    the script that wakes it said, outside the room, or a message from their Claude Code too long to read. Nothing,
+    where wick can't tell: what their Claude Code wrote to stderr goes to the log alone, being anything at all."""
+    if not_awake:
+        return not_awake
+    if isinstance(error, CLIJSONDecodeError):
+        return f"their Claude Code sent a message longer than wick reads, {LONGEST // 2**20} MiB"
+    return None
+
+
 class Runner:
     harness = "claude"
     """What runs their model in their room: Claude Code, or Codex (`wick.codex`)."""
@@ -132,28 +240,36 @@ class Runner:
         self.woken = asyncio.Event()
         self.arrived = asyncio.Event()
         """Set whenever anything reaches them, for `wait_inbox`."""
+        self.last_woken = 0.0
+        """When something last woke them, by the clock that only goes forward: a burst settles by it (`debounce`)."""
+        self.last_in: dict[int, float] = {}
+        """When something said in each place last reached them, as a glance too: what's said in a place with a
+        `debounce` of its own settles by it."""
         self.asked: str | None = None
         """The id of the prompt hearth sent them that no turn has answered yet."""
         self.answered = asyncio.Event()
         self.in_turn = False
         """Whether their Claude Code is in a turn: one hearth started, or one of its own."""
+        self.context_now: int | None = None
+        """Tokens in their context as of their model's last step in this turn, if it has taken one."""
         self.door = Door(
             hub.hearth.socket,
             room.pipes(hub.config, agent_id),
             lambda: hub.login_of(agent_id),
             lambda request, name, path: hub.visit(agent_id, request, name, path),
+            (lambda request: card.answer(agent_id, request)) if (card := hub.card) is not None else None,
         )
-        """Where their room reaches hearth, with their login, while it's awake."""
+        """Where their room reaches hearth, with their login, while it's awake, and asks whose turn on the GPU it is."""
         self.background: set[str] = set()
         """What they started in the background that's still running: their room stays awake for it."""
         self.restart_servers = False
-        """Whether they asked for their own MCP servers to start again, with their Claude Code, before their next turn."""
+        """Whether they asked for their MCP servers to start again, as their session next takes them in."""
         self.running: list[Running] = []
         """What they have that wick runs, rather than their Claude Code: what's offered that they took, while their
         session lasts, and whatever they asked for words from, while they're idle too."""
         self.taken: dict[str, tuple[int, str]] = {}
-        """Where what they took is offered, and as what, by the name it has in their session: a change there starts
-        their servers again."""
+        """Where what they took is offered, and as what, by the name it has in their session: a change there gives
+        them their servers anew."""
         self.on_at_start: set[tuple[int, str]] = set()
         """What was on for them, offered by whoever runs hearth, as their session started."""
         self.offers_moved = False
@@ -161,6 +277,13 @@ class Runner:
         self.ending: str | None = None
         """Why they end once this turn does, if they will."""
         self.handing_to: int | None = None
+        self.draft: str | None = None
+        """What they'd written to end a turn with, kept as they're shown what came meanwhile where it goes."""
+        self.writing_in: int | None = None
+        """The place hearth shows them writing in, during a turn something said there woke."""
+        self.unposted = False
+        """Whether what they said last couldn't be posted. They're woken to hear so the first time, and not again until
+        something of theirs is posted, or each turn that couldn't be would start another."""
         self.forking_from: str | None = None
         """The session a fork starts from, until their first turn has its own."""
         self.task: asyncio.Task[None] | None = None
@@ -169,9 +292,31 @@ class Runner:
         self.last_active = time.monotonic()
         self.failures = 0
         self.failed_at = 0.0
+        self.failure_told: str | None = None
+        """What their session's failing was put down to as it was last said, so a failure that comes again for the same
+        reason isn't said again, and one for another is."""
+        self.last_words: list[str] = []
+        """What their Claude Code last wrote to stderr, since it started."""
+        self.awake_until = 0.0
+        """Until when their room stays awake though nothing in it needs it: for a while after their session failed,
+        so what they left running in it goes on."""
+        self.held: list[str] = []
+        """What in their room couldn't be stopped as it was last put to sleep, which keeps it awake."""
         self.mcp_seen: bytes | None = None
-        """What their `~/mcp.json` held as their session started, to start it again once it's changed."""
+        """What their `~/mcp.json` held as their session last took it in, to give it the servers anew once it's changed."""
+        self.given: dict[str, Any] = {}
+        """The MCP servers their session reaches now, by name, as it was told of them: what `renew_servers` changes."""
+        self.hearth_servers: dict[str, Any] = {}
+        """hearth's tools as their session began with them, which renewing their own servers leaves as they are: Claude
+        Code keeps a tool as a session first loaded it (`wick.tools`)."""
+        self.renewing = asyncio.Lock()
+        self.mcp_told_now: str | None = None
+        """What they were last told of how their servers are, as they were given anew."""
+        self.renewals: set[asyncio.Task[None]] = set()
+        """What gives their session its servers anew, kept until it's done though what waited for it didn't."""
         self.mcp_told: str | None = None
+        self.servers_up: list[str] = []
+        """The MCP servers of theirs, or offered, that their session started with, by name."""
         """What they were last told was wrong with it, so it's said once, not on every start."""
         self.serving = False
         """Whether their room stays awake while they're idle, because something in it serves on port 8000."""
@@ -195,8 +340,20 @@ class Runner:
             self.task = asyncio.create_task(self.run(), name=f"agent-{self.id}")
 
     def wake(self) -> None:
+        """Something woke them."""
+        self.last_woken = time.monotonic()
+        self.poke()
+
+    def poke(self) -> None:
+        """Have them look again at what's reached them, as though something had, though nothing new did: a reminder
+        that's come due, say."""
         self.arrived.set()
         self.woken.set()
+
+    def came_in(self, place: int | None) -> None:
+        """Something said in a place reached them, waking them or not."""
+        if place is not None:
+            self.last_in[place] = time.monotonic()
 
     def may_retry(self) -> bool:
         """Whether a reminder may start a failed session again yet: a minute after the first failure, doubling, up to an hour."""
@@ -212,13 +369,44 @@ class Runner:
 
     async def take(self, items: list[Item]) -> str:
         """Give them what reached them: marked read, with the files of each message put in their home, and each as
-        hearth shows it to them, quotes and all."""
+        hearth shows it to them, quotes and all. Where more has waited than comes whole at once, the rest comes as a
+        glance (`folded`), its files put in their home as they `read` it."""
         self.store.mark_read(items)
-        for item in items:
+        folded = await self.folded(items)
+        whole = [i for i in items if folded is None or i.id not in folded.items]
+        for item in whole:
             if item.kind == "message" and item.message is not None and (message := self.store.message(item.message)):
                 room.give_files(self.hub.config, self.id, message.id, message.attachments)
-        read = await self.hub.as_read_by(self.id, [i.message for i in items if i.kind == "message" and i.message])
-        return render(items, self.store, read)
+        read = await self.hub.as_read_by(self.id, [i.message for i in whole if i.kind == "message" and i.message])
+        return render(items, self.store, read, folded)
+
+    async def folded(self, items: list[Item]) -> Fold | None:
+        """What of what reached them comes as a glance, where all of it whole would take more than they take whole at
+        once (`whole_up_to`), or than half of what their context has left before it's full, so that what had waited
+        through a long sleep can't fill it before they've chosen what to read. Nothing, where it all fits."""
+        sizes = {i.id: tokens_in(render([i], self.store)) for i in items}
+        waiting = sum(sizes.values())
+        if waiting <= WHOLE_AT_LEAST:
+            return None  # without asking hearth: whatever they take whole is more
+        asked = int((await self.hub.heeding_of(self.id)).get("whole_up_to") or WHOLE_UP_TO)
+        used, size = self.context()
+        left = max(0, size - used - FULL) if used is not None and size else None
+        up_to = asked if left is None else max(WHOLE_AT_LEAST, min(asked, left // 2))
+        if waiting <= up_to:
+            return None
+        ids = fold(items, sizes, up_to, self.theirs)
+        if not ids:
+            return None  # what's too long is what can't be glanced at
+        to_them = frozenset(i.id for i in items if i.id in ids and self.theirs(i))
+        return Fold(items=ids, sizes=sizes, to_them=to_them, waiting=waiting, up_to=up_to, asked=asked, left=left)
+
+    def theirs(self, item: Item) -> bool:
+        """Whether something said is to them: it names them, answers them, or was said in a one-to-one of theirs."""
+        place = self.store.place(item.place) if item.place is not None else None
+        message = self.store.message(item.message) if item.message is not None else None
+        return (place is not None and place.one_to_one) or (
+            message is not None and self.hub.addressed(message, self.id)
+        )
 
     def where_words_go(self) -> str:
         agent = self.store.agent(self.id)
@@ -240,10 +428,9 @@ class Runner:
                     return
                 if self.client is None and self.offers_moved and self.running:
                     await self.keep_up()  # what's taken back stops, though they're idle
-                if self.wants_restart():
-                    await self.disconnect(keep_serving=True)  # their own MCP servers start with Claude Code again
-                    await self.keep_up()  # but for those they have words from, which are up without it
-                if self.busy or not any(i.wakes for i in self.deliverable()):
+                if not self.busy and self.servers_changed():
+                    await self.renew_and_tell()  # their session stays as it is, as a turn would have it
+                if self.busy or self.hub.draining or not any(i.wakes for i in self.deliverable()):
                     self.woken.clear()
                     sleepy = self.client is not None and not self.busy and not self.background
                     try:
@@ -253,39 +440,59 @@ class Runner:
                     continue
                 await self.settle()
                 items = self.deliverable()
-                if self.busy or not any(i.wakes for i in items):
-                    continue
+                if self.busy or self.hub.draining or not any(i.wakes for i in items):
+                    continue  # what wakes them waits while wick is about to start again, as it would while it's away
                 await self.turn(items)
                 self.failures = 0
         except asyncio.CancelledError:
             await self.disconnect()
             raise
-        except Exception:
-            log.exception("agent %s's session failed", self.id)
+        except Exception as error:
+            said = "".join(f"\n  {line}" for line in self.last_words)
+            log.exception("agent %s's session failed%s", self.id, f", its last words on stderr:{said}" if said else "")
             self.failures += 1
             self.failed_at = time.monotonic()
             self.store.update_agent(self.id, state="idle")
+            self.awake_until = self.failed_at + idle  # what they left running goes on, as it would while they idled
             await self.disconnect()
-            if self.failures == 1:
+            why = why_failed(error, room.why_not_awake(self.hub.config, self.id))
+            if self.failures == 1 or why != self.failure_told:
                 agent = self.store.agent(self.id)
                 where = self.hub.posts_to(agent) if agent else None
                 if agent is not None and where is not None:
+                    because = f": {why}" if why else ""
                     await self.hub.note(
                         where,
-                        f"Something went wrong running **{agent.name}**'s session. It starts again with the next thing that reaches them.",
+                        f"Something went wrong running **{agent.name}**'s session{because}. It's tried again with the next thing that reaches them.",
                     )
+            self.failure_told = why
 
     async def settle(self) -> None:
-        """Wait, if they asked to, until nothing more has reached them for a while."""
-        silence = float((await self.hub.heeding_of(self.id))["debounce"])
-        if silence <= 0:
+        """Wait, if they asked to, until nothing more has woken them for a while (`debounce`): or, for what's said in a
+        place they gave a debounce of its own, until nothing more has been said there for that long, but for what names
+        them or answers them there. A turn starts once anything that woke them has settled."""
+        heeding = await self.hub.heeding_of(self.id)
+        overall = float(heeding["debounce"])
+        places = {int(d["id"]): float(d["seconds"]) for d in heeding.get("debounce_in", [])}
+        if overall <= 0 and not places:
             return
-        while True:
+        while (left := self.unsettled(overall, places)) > 0:
             self.arrived.clear()
-            try:
-                await asyncio.wait_for(self.arrived.wait(), timeout=silence)
-            except TimeoutError:
-                return
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self.arrived.wait(), timeout=left)
+
+    def unsettled(self, overall: float, places: Mapping[int, float]) -> float:
+        """How long until something that woke them has settled, in seconds: none, where something has."""
+        at, left = time.monotonic(), []
+        for item in (i for i in self.deliverable() if i.wakes):
+            place = self.store.place(item.place) if item.place is not None else None
+            own = places.get(place.circle) if place is not None and place.circle is not None else None
+            message = self.store.message(item.message) if item.message is not None else None
+            if own is not None and message is not None and not self.hub.addressed(message, self.id):
+                left.append(self.last_in.get(place.id, 0.0) + own - at)  # type: ignore[union-attr]
+            else:
+                left.append(self.last_woken + overall - at)
+        return min(left, default=0.0)
 
     def options(self, own: dict[str, Any] | None = None) -> ClaudeAgentOptions:
         """How their Claude Code starts: hearth's tools, and `own`, the MCP servers they gave themselves. No others: not the login's own."""
@@ -302,30 +509,42 @@ class Runner:
             effort=cast("EffortLevel | None", agent.effort),
             resume=resume,
             fork_session=fork,
-            system_prompt={
-                "type": "preset",
-                "preset": "claude_code",
-                "append": guide(
-                    host=self.hub.host(),
-                    everyone=self.hub.everyones(),
-                    commons=agent.starts_in == "commons",
-                    warn_at=config.warn_at,
-                    last_warning_at=config.last_warning_at,
-                    web=self.hub.web_url("<your name>"),
-                    gpu=config.gpu,
-                    app=self.hub.app,
-                    pages=bool(config.pages_url),
-                ),
-            },
-            mcp_servers={**(own or {}), **self.hub.tool_servers(self)},
+            # hearth's own instructions, in place of Claude Code's, which are for helping someone with their code.
+            system_prompt=base(agent.model)
+            + guide(
+                everyone=self.hub.everyones(),
+                commons=agent.starts_in == "commons",
+                warn_at=config.warn_at,
+                last_warning_at=config.last_warning_at,
+                web=self.hub.web_url("<address>"),
+                gpu=config.gpu,
+                app=self.hub.app,
+                pages=bool(config.pages_url),
+                size=agent.context_size,
+            ),
+            mcp_servers={**(own or {}), **self.hearth_tools()},
             strict_mcp_config=True,
             settings=room.claude_settings(),
             disallowed_tools=list(room.NOT_HERE),
             permission_mode="bypassPermissions",
             setting_sources=[],
-            hooks={"PostToolUse": [HookMatcher(hooks=[self.after_tool])]},
-            stderr=lambda line: log.debug("agent %s: %s", self.id, line),
+            hooks={
+                "PostToolUse": [HookMatcher(hooks=[self.after_tool])],
+                "Stop": [HookMatcher(hooks=[self.before_stop])],
+            },
+            stderr=self.overhear,
+            max_buffer_size=LONGEST,
         )
+
+    def hearth_tools(self) -> dict[str, Any]:
+        """hearth's tools for the session that's beginning, kept for as long as it lasts."""
+        self.hearth_servers = self.hub.tool_servers(self)
+        return self.hearth_servers
+
+    def overhear(self, line: str) -> None:
+        """Keep the last of what their Claude Code writes to stderr, for the log to say if their session fails."""
+        self.last_words = [*self.last_words[1 - LAST_WORDS :], line]
+        log.debug("agent %s: %s", self.id, line)
 
     async def connect(self) -> Any:
         """Their Claude Code, started in their room if it isn't running."""
@@ -333,7 +552,7 @@ class Runner:
             agent = self.store.agent(self.id)
             assert agent is not None
             config = self.hub.config
-            self.resting = False
+            self.resting, self.awake_until, self.last_words = False, 0.0, []
             await self.door.open()
             await asyncio.to_thread(
                 room.prepare,
@@ -341,15 +560,20 @@ class Runner:
                 harness=self.harness,
                 starts_in=agent.starts_in,
             )
+            # Woken before what runs them starts in it, which wakes it again at once: a room's first wake clones their
+            # view, which can take minutes with others made at once, and the SDK gives Claude Code one to answer.
+            await asyncio.to_thread(room.wake, config, self.id)
             self.mcp_seen = room.mcp_stamp(config, self.id)
             own, problem = room.own_mcp(config, self.id)
             servers, unstarted = await self.start_offered(own)
+            self.servers_up = sorted(servers)
             problem = " ".join([*([problem] if problem else []), *unstarted]) or None
             if problem is not None and problem != self.mcp_told:
                 self.store.reach(
                     self.id, kind="notice", from_name="hearth", from_kind="hearth", text=problem, wakes=False
                 )
             self.mcp_told = problem
+            self.mcp_told_now = self.servers_said([problem] if problem else [])  # as it begins, which they know
             self.client = await self.open(servers)
             self.reader = asyncio.create_task(self.read(self.client), name=f"agent-{self.id}-reader")
         return self.client
@@ -358,6 +582,19 @@ class Runner:
         """Start their Claude Code, with `servers` beside hearth's tools."""
         client = ClaudeSDKClient(self.options(servers))
         await client.connect()
+        self.given = {name: as_told(server) for name, server in {**servers, **self.hearth_servers}.items()}
+        try:
+            self.hub.learn_models("claude", models.of_claude(await client.get_server_info()))
+        except Exception:
+            log.warning("couldn't keep the models agent %s's Claude Code has", self.id, exc_info=True)
+        try:  # how much it holds, so their first turn is minded as it goes, as the rest are
+            async with asyncio.timeout(10):  # it's only to know sooner: their turn's end says it too
+                usage = await client.get_context_usage()
+            self.store.update_agent(
+                self.id, context_used=int(usage["totalTokens"]), context_size=int(usage["maxTokens"])
+            )
+        except Exception:
+            log.warning("couldn't learn how much agent %s's context holds", self.id, exc_info=True)
         return client
 
     async def ask(self, client: Any, text: str, asked: str) -> None:
@@ -402,14 +639,18 @@ class Runner:
             left = [{"in": str(w["in"]["id"]), "name": w["name"]} for w in from_others if w["name"] != name]
             await self.hub.heed(self.id, words_from=left)
         gone = self.store.let_go_of_words(self.id, [name])
+        if self.client is not None:
+            await self.renew_servers()  # out of their session now, mid-turn too
         if running:
             how = f"`{name}` is stopped."
-        else:  # their Claude Code runs it, or reaches it
-            self.offers_moved = True
+        elif self.client is not None:  # their session ran it, or reached it
             how = (
-                f"`{name}` is out of your session from your next turn on. If it runs in your room, `kill` ends it now; "
-                "if someone else serves it, it's theirs to stop, and has no more words for you."
+                f"`{name}` is out of your session, and stopped if it ran there; if someone else serves it, it's theirs "
+                "to stop, and has no more words for you."
             )
+        else:
+            self.offers_moved = True
+            how = f"`{name}` is out of your session from when it next starts."
         unread = f" {gone} of its messages you hadn't read won't come: `/events` on hearth has them." if gone else ""
         return f"{how}{unread} It stays that way until you `restart_servers`."
 
@@ -674,7 +915,13 @@ class Runner:
             return Running(found["name"], served.command, served.cwd, told, words=door, kept=words), ""
         behind = self.store.behind(by["id"])
         if behind is not None and behind.kind == "agent":
-            return {"type": "http", "url": f"http://localhost:{room.HEARTH_AT}/served/{by['name']}/mcp"}, ""
+            if (at := self.hub.served_at.get(by["id"])) is None:
+                return (
+                    None,
+                    f"{by['name']} serves it, but at no address yet, so nothing reaches it until they choose one: "
+                    "`restart_servers` then brings it in.",
+                )
+            return {"type": "http", "url": f"http://localhost:{room.HEARTH_AT}/served/{at}/mcp"}, ""
         return None, f"{by['name']} serves it, from somewhere no room here reaches."
 
     def lent_spotify(self, found: dict[str, Any]) -> tuple[str, Connected | None] | None:
@@ -687,12 +934,94 @@ class Runner:
             return None
         return by.name, self.hub.spotify.connected(found["by"]["id"])
 
-    def wants_restart(self) -> bool:
-        """Whether their Claude Code should start again before their next turn, for their own MCP servers to: once
-        `~/mcp.json` changed, or they asked, and only while nothing of theirs runs, since stopping it would stop that."""
-        if self.client is None or self.busy or self.background:
+    def servers_changed(self) -> bool:
+        """Whether their session's MCP servers should be given anew: once `~/mcp.json` changed, they asked, or what they
+        took, or might have on, was offered anew or taken back. In the middle of a turn too, since that changes nothing
+        else of their session."""
+        if self.client is None:
             return False
         return self.restart_servers or self.offers_moved or room.mcp_stamp(self.hub.config, self.id) != self.mcp_seen
+
+    async def renew_servers(self, *, again: bool = False) -> str:
+        """Give their session its MCP servers as `~/mcp.json` and what they took have them now, without starting it
+        again, so it holds in the middle of a turn: what's new starts, what's left out stops, and what changed starts
+        again. With `again`, or once they asked (`restart_servers`), all of theirs start again, what wick runs for them
+        included. hearth's tools stay as they are. Return what's up now, and what kept any from starting."""
+        async with self.renewing:
+            again = again or self.restart_servers
+            self.restart_servers = False
+            self.mcp_seen = room.mcp_stamp(self.hub.config, self.id)
+            own, problem = await asyncio.to_thread(room.own_mcp, self.hub.config, self.id)
+            if again:
+                going, self.running = self.running, []
+                await asyncio.gather(*(each.stop() for each in going))
+            had = list(self.running)
+            servers, unstarted = await self.start_offered(own)
+            kept = {each.name for each in self.running if each in had}
+            try:
+                unstarted += await self.give_servers(servers, kept=kept, again=again)
+            except Exception as error:  # their session keeps what it had
+                log.warning("couldn't give agent %s's session its servers anew", self.id, exc_info=True)
+                unstarted.append(f"Your session couldn't be given them, so it has what it had: {error}.")
+            self.servers_up = sorted(servers)
+            return self.servers_said([*([problem] if problem else []), *unstarted])
+
+    def servers_said(self, problems: list[str]) -> str:
+        """What they're told of how their servers are, as their session is given them anew."""
+        up = ", ".join(f"`{name}`" for name in self.servers_up)
+        now = (
+            f"Your MCP servers are as `~/mcp.json` and what you took have them now: {up}. Their tools are yours from "
+            "here on, in this turn too: one that isn't listed, searching for its server's name finds."
+            if up
+            else "None of your MCP servers is up now, as `~/mcp.json` and what you took have them."
+        )
+        return " ".join([now, *problems])
+
+    async def give_servers(self, servers: dict[str, Any], *, kept: set[str], again: bool) -> list[str]:
+        """Have their Claude Code reach `servers` beside hearth's tools, telling it all of them, since what it isn't told
+        of it stops. One served from wick's own process that's new, or with `again` any of theirs, goes from it first and
+        comes back, so it starts with a handshake of its own. Return what it said went wrong."""
+        query = self.client._query  # the SDK has no way yet to change servers but by its own requests
+        anew = set(servers) if again else {n for n, s in servers.items() if s.get("type") == "sdk" and n not in kept}
+        wanted = {**servers, **self.hearth_servers}
+        told = {name: as_told(server) for name, server in wanted.items()}
+        wrong: list[str] = []
+        if out := anew & set(self.given):
+            wrong += await set_servers(query, {n: s for n, s in self.given.items() if n not in out})
+        for name, server in wanted.items():
+            if server.get("type") == "sdk" and (name in anew or name not in query.sdk_mcp_servers):
+                await serve_in(query, name, server["instance"])
+        wrong += await set_servers(query, told)
+        for name in set(self.given) - set(told):
+            await serve_in(query, name, None)
+        self.given = told
+        return wrong
+
+    async def renew_and_tell(self, *, asked: bool = False) -> None:
+        """Give their session its servers anew, and tell them how they are, with their next tool call or turn, waking
+        nobody: always, if they changed `~/mcp.json` or `asked`; otherwise only if that's changed."""
+        theirs = asked or self.restart_servers or room.mcp_stamp(self.hub.config, self.id) != self.mcp_seen
+        before = self.mcp_told_now if self.mcp_told_now is not None else self.servers_said([])
+        text = await self.renew_servers()
+        if theirs or text != before:
+            self.store.reach(self.id, kind="notice", from_name="hearth", from_kind="hearth", text=text, wakes=False)
+            self.arrived.set()
+        self.mcp_told_now = text
+
+    async def renewed(self) -> None:
+        """Have their servers be as they now have them, if they aren't, before what reached them is given: for
+        `RENEWS_WITHIN` at most, after which it goes on by itself, and its word comes once it's done."""
+        if not self.servers_changed():
+            return
+        renewal = asyncio.ensure_future(self.renew_and_tell())
+        self.renewals.add(renewal)
+        renewal.add_done_callback(self.renewals.discard)
+        try:
+            await asyncio.wait_for(asyncio.shield(renewal), RENEWS_WITHIN)
+        except TimeoutError:
+            log.warning("agent %s's servers took over %.0fs to be given anew", self.id, RENEWS_WITHIN)
+        except Exception:  # what reached them comes all the same
+            log.warning("couldn't give agent %s's session its servers anew", self.id, exc_info=True)
 
     def check_reader(self) -> None:
         """Raise what stopped their reader, if something did: their Claude Code failed, or stopped by itself."""
@@ -716,8 +1045,12 @@ class Runner:
                     if status in TERMINAL_TASK_STATUSES:
                         self.background.discard(message.task_id)
                         self.woken.set()
+                elif isinstance(message, AssistantMessage) and message.parent_tool_use_id is None and message.usage:
+                    self.context_now = in_context(message.usage)  # a subagent's steps are in a context of its own
+                    await self.mind_as_it_goes(self.context_now)
                 elif isinstance(message, SystemMessage) and message.subtype == "init":
                     self.in_turn = True
+                    self.context_now = None
                     self.store.update_agent(self.id, state="running")
                     if session := message.data.get("session_id"):
                         self.store.update_agent(self.id, session=session)
@@ -762,6 +1095,7 @@ class Runner:
         keeping = keep_serving and not self.restart_servers
         self.in_turn, self.asked, self.restart_servers = False, None, False
         self.background.clear()
+        self.given, self.hearth_servers = {}, {}
         if self.client is not None:
             client, self.client = self.client, None
             with contextlib.suppress(Exception):
@@ -773,10 +1107,9 @@ class Runner:
         self.taken = {name: where for name, where in self.taken.items() if name in names}
         self.on_at_start = set()
         self.serving = keep_serving and await asyncio.to_thread(room.serving, self.id)
-        self.resting = self.serving or self.up_in_their_room
+        self.resting = self.serving or self.up_in_their_room or time.monotonic() < self.awake_until
         if not self.resting:
-            await asyncio.to_thread(room.stop, self.id)
-            await self.door.close()
+            await self.put_to_sleep()
 
     @property
     def up_in_their_room(self) -> bool:
@@ -786,10 +1119,21 @@ class Runner:
     async def let_sleep(self) -> None:
         """Let their room sleep once nothing in it serves, or is kept up, any more, while they're idle."""
         self.serving = self.serving and await asyncio.to_thread(room.serving, self.id)
-        if self.serving or self.up_in_their_room or not self.resting:  # a session may have begun meanwhile
-            return
+        if self.serving or self.up_in_their_room or not self.resting or time.monotonic() < self.awake_until:
+            return  # a session may have begun meanwhile
         self.resting = False
-        await asyncio.to_thread(room.stop, self.id)
+        await self.put_to_sleep()
+
+    async def put_to_sleep(self) -> None:
+        """Put their room to sleep, unless something in it can't be stopped: it rests then, and is tried again as rooms
+        that rest are, rather than left stopping, where it couldn't start again."""
+        held = await asyncio.to_thread(room.stop, self.id) or []
+        if held:
+            if held != self.held:
+                log.warning("agent %s's room stays awake, since %s in it can't be stopped", self.id, ", ".join(held))
+            self.held, self.resting = held, True
+            return
+        self.held = []
         await self.door.close()
 
     def woken_from(self, items: list[Item]) -> None:
@@ -831,19 +1175,37 @@ class Runner:
         """Start a turn with what woke them, and wait until a turn has answered it: theirs, or one of their Claude Code's own that took it in."""
         self.woken_from(items)
         self.start_typing(items)  # before their room starts, which can take most of the wait
+        others = await self.start_writing(items)
         try:
-            await self.answer(items)
+            await self.answer(items, others)
         finally:
             self.stop_typing()
+            await self.stop_writing()
 
-    async def answer(self, items: list[Item]) -> None:
+    async def start_writing(self, items: list[Item]) -> list[dict[str, Any]]:
+        """Have them writing where the latest of what woke them was said, if it was something said, as typing is
+        shown: who else is writing there."""
+        woke = [i for i in items if i.wakes and i.place is not None]
+        if not woke or woke[-1].kind not in {"message", "edited"} or woke[-1].place is None:
+            return []
+        self.writing_in = woke[-1].place
+        return await self.hub.start_writing(self.id, woke[-1].place, woke[-1].message)
+
+    async def stop_writing(self) -> None:
+        if self.writing_in is not None:
+            place, self.writing_in = self.writing_in, None
+            await self.hub.stop_writing(self.id, place)
+
+    async def answer(self, items: list[Item], others: list[dict[str, Any]] | None = None) -> None:
         client = await self.connect()
         asked = str(uuid.uuid4())
         self.asked = asked
         self.answered.clear()
+        self.draft = None
         self.store.update_agent(self.id, state="running")
         try:
-            await self.ask(client, f"{await self.take(items)}\n\n{self.where_words_go()}", asked)
+            given = f"{await self.take(items)}\n\n{writing_now(others or [])}{self.where_words_go()}"
+            await self.ask(client, given, asked)
             reader = self.reader
             assert reader is not None
             waiting = asyncio.ensure_future(self.answered.wait())
@@ -868,10 +1230,10 @@ class Runner:
             await self.went_wrong(told)
             return
         await self.say_last(said)
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception):  # Claude Code's own count, as the turn's steps were minded as they went
             usage = await client.get_context_usage()
-            left = int(usage["maxTokens"]) - int(usage["totalTokens"])
-            await self.mind_the_context(left, (self.hub.config.warn_at, self.hub.config.last_warning_at))
+            size = int(usage["maxTokens"])
+            await self.mind_the_context(int(usage["totalTokens"]), size, self.marks(size))
 
     async def went_wrong(self, told: str) -> None:
         """Say where their last words would have gone that a turn ended in an error."""
@@ -885,29 +1247,83 @@ class Runner:
             )
 
     async def say_last(self, said: str) -> None:
-        """Post a turn's last words where they go, or tell them they had nowhere to."""
+        """Post a turn's last words where they go, or tell them they had nowhere to, or weren't taken: they'd think
+        them said otherwise. `=`, after they were shown what came meanwhile, is what they'd written before."""
+        draft, self.draft = self.draft, None
+        if said == AS_WRITTEN and draft:
+            said = draft
+        if said in SILENT:
+            return
         agent = self.store.agent(self.id)
         where = self.hub.posts_to(agent) if agent else None
-        if said not in SILENT:
-            if where is not None:
-                await self.hub.say_as_agent(self.id, where, said)
-            else:
+        told: dict[str, Any] = {"kind": "notice", "from_name": "hearth", "from_kind": "hearth"}
+        if where is None:
+            text = (
+                "What you said last wasn't posted: it had nowhere to go, since you'd left where you last spoke, or hadn't "
+                f"spoken anywhere yet. `send` says it somewhere. It was:\n\n{said}"
+            )
+            self.store.reach(self.id, text=text, wakes=False, **told)
+            return
+        try:
+            await self.hub.say_as_agent(self.id, where, said)
+        except Exception as error:
+            log.warning("what agent %s said last couldn't be posted in place %s", self.id, where, exc_info=True)
+            why = next(iter(str(error).splitlines()), "")[:300] or type(error).__name__
+            woke = "" if self.unposted else " This woke you once for it; a turn that ends in `…` posts nothing."
+            text = (
+                f"What you said last in {self.store.where(where)} ({where}) wasn't posted, so nobody there has read it: "
+                f"{why}. `send` says it again.{woke} It was:\n\n{said}"
+            )
+            self.store.reach(self.id, text=text, wakes=not self.unposted, **told)
+            self.unposted = True
+        else:
+            self.unposted = False
+
+    def context(self) -> tuple[int | None, int | None]:
+        """How many tokens are in their context now, as far as wick knows, and how many it holds: as their model's
+        last step this turn left it, or else as their last turn ended."""
+        agent = self.store.agent(self.id)
+        used, size = (agent.context_used, agent.context_size) if agent else (None, None)
+        return (self.context_now if self.context_now is not None else used), size
+
+    def marks(self, size: int) -> tuple[int, int]:
+        """How many tokens are left in a context of `size` as they're told how much is, first and last."""
+        return marks_for(size, self.hub.config.warn_at, self.hub.config.last_warning_at)
+
+    async def mind_as_it_goes(self, used: int) -> None:
+        """Mind how full their context is as a step of their model's left it, of what their session last said it holds:
+        what they're told of it then comes with their next tool call, in the turn that's filling it, rather than after
+        one that may fill first."""
+        agent = self.store.agent(self.id)
+        if agent is not None and agent.context_size:
+            await self.mind_the_context(used, agent.context_size, self.marks(agent.context_size))
+
+    async def mind_the_context(self, used: int, size: int, marks: tuple[int, int]) -> None:
+        """Keep how full their context is, of the `size` it holds, for boards to show. Tell them once at each of two
+        marks how much of it is left, and end them once it's full: as this turn ends, if they're in one, which they're
+        told, since `hand_off` still has room then."""
+        agent = self.store.agent(self.id)
+        if agent is None:
+            return
+        self.store.update_agent(self.id, context_used=used, context_size=size)
+        if self.ending:
+            return
+        left = size - used
+        if left <= FULL:
+            self.ending = FILLED
+            if self.in_turn:
                 self.store.reach(
                     self.id,
                     kind="notice",
                     from_name="hearth",
                     from_kind="hearth",
-                    text=f"What you said last wasn't posted: it had nowhere to go, since you'd left where you last spoke. `send` says it somewhere. It was:\n\n{said}",
+                    text=(
+                        f"Your context is full: about {max(left, 0):,} tokens are left, too few for another turn, so "
+                        "your session ends as this one does. `hand_off` before then still gives every place you're in "
+                        "to a successor, starting from your words, your notes and your home."
+                    ),
                     wakes=False,
                 )
-
-    async def mind_the_context(self, left: int, marks: tuple[int, int]) -> None:
-        """Tell them once at each of two marks how much of their context is left, and end them once it's full."""
-        agent = self.store.agent(self.id)
-        if agent is None or self.ending:
-            return
-        if left <= FULL:
-            self.ending = FILLED
             return
         for n, mark in enumerate(marks, start=1):
             if left <= mark and agent.warned < n:
@@ -920,7 +1336,7 @@ class Runner:
                     from_kind="hearth",
                     text=(
                         f"About {left:,} tokens of your context are left. {last}"
-                        "`hand_off` gives every place you're in to a successor, starting from your words and your notes. "
+                        "`hand_off` gives every place you're in to a successor, starting from your words, your notes and your home. "
                         "If it fills first, your session ends. Nothing else changes until then."
                     ),
                     wakes=False,
@@ -928,15 +1344,40 @@ class Runner:
                 return
 
     async def after_tool(self, hook_input: Any, _tool_use_id: str | None, _context: Any) -> HookJSONOutput:
-        """Give them what reached them since, with the call's result: but after a call that hands it over itself."""
+        """Give them what reached them since, with the call's result: but after a call that hands it over itself. A
+        glance alone waits for what comes next, so it isn't given after every call."""
         tool = str(hook_input.get("tool_name", ""))
+        await self.renewed()  # a call that changed `~/mcp.json`, say, which the next one may want
         if tool.endswith(("__wait_inbox", "__quiet")):
             return {}
         items = self.deliverable()
-        if not items:
+        if all(i.kind == "glance" for i in items):
             return {}
         given = f"{await self.take(items)}\n\n{self.where_words_go()}"
         return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": given}}  # type: ignore[return-value]
+
+    async def before_stop(self, hook_input: Any, _tool_use_id: str | None, _context: Any) -> HookJSONOutput:
+        """As a turn would end, show them what was said where their words go while they wrote them, if anything was,
+        and have them choose what to post: once a turn, so it can't keep them from ending it."""
+        if hook_input.get("stop_hook_active"):
+            return {}
+        draft = str(hook_input.get("last_assistant_message") or "").strip()
+        return cast("HookJSONOutput", await self.came_meanwhile(draft))
+
+    async def came_meanwhile(self, draft: str) -> dict[str, Any]:
+        """What stops a turn ending, where something was said where their last words `draft` go while they wrote:
+        that, who else is writing there, and how to post what they'd written. Nothing, where nothing was."""
+        agent = self.store.agent(self.id)
+        where = self.hub.posts_to(agent) if agent else None
+        if draft in SILENT or where is None:
+            return {}
+        items = self.deliverable()
+        if not any(i.place == where and i.kind in {"message", "edited"} for i in items):
+            return {}
+        self.draft = draft
+        others = await self.hub.writing_there(self.id, where)
+        given = f"{await self.take(items)}\n\n{writing_now(others)}{self.where_words_go()}\n\n{MEANWHILE}"
+        return {"decision": "block", "reason": given}
 
     async def wait_inbox(self, who: dict[str, str], within: float | None) -> str:
         """Wait until something that wakes them comes from `who` (keys to the names they were asked for by), or from anyone, and give them all that's waiting."""
@@ -945,6 +1386,12 @@ class Runner:
             items = self.deliverable()
             if any(i.wakes and (not who or i.from_key in who) for i in items):
                 return f"{await self.take(items)}\n\n{self.where_words_go()}"
+            if self.hub.draining:  # which would keep wick from starting again until it's given up on this turn
+                given = f"{await self.take(items)}\n\n" if items else ""
+                return (
+                    f"{given}Nothing you were waiting for came yet, and hearth's app is about to start again: what "
+                    "comes meanwhile wakes you once it's back."
+                )
             self.stop_typing()  # they're waiting on someone else's words now
             self.arrived.clear()
             timeout = None if deadline is None else max(0.0, deadline - time.monotonic())
@@ -977,3 +1424,27 @@ def picked(offers: list[dict[str, Any]], name: str, where: Any) -> tuple[dict[st
         f"`{name}` in `~/mcp.json` isn't offered{there} where you see what's made, so it didn't start: "
         "`curl http://localhost:5810/offers` says what is."
     )
+
+
+async def claude_models(config: Config) -> list[models.Model]:
+    """What Claude Code says it has as it begins, in the room `wick check` uses, made fresh, with nobody in it and
+    nothing asked of it."""
+    await asyncio.to_thread(room.remove, 0)
+    script = await asyncio.to_thread(room.prepare, config, 0, "check")
+    client = ClaudeSDKClient(
+        ClaudeAgentOptions(
+            cli_path=str(script),
+            cwd=str(room.home_of(config, 0)),
+            setting_sources=[],
+            strict_mcp_config=True,
+            settings=room.claude_settings(),
+        )
+    )
+    try:
+        async with asyncio.timeout(120):
+            await client.connect()
+            return models.of_claude(await client.get_server_info())
+    finally:
+        with contextlib.suppress(Exception):
+            await client.disconnect()
+        await asyncio.to_thread(room.stop, 0)
